@@ -10098,13 +10098,32 @@ public final class DelayShard {
             final TimelineCandidate candidate,
             final NativeTimelineCandidate nativeCandidate,
             final LaneQuotaUsageProjection projectedLaneQuota) {
+        final LaneValue previousValue = readLaneValue(laneId);
+        final ActiveLaneState typed = previousValue == null ? null : previousValue.typedActiveState();
+        LaneRecord controlled = base;
+        if (typed != null
+                && typed.admissionGate() == AdmissionGate.OPEN
+                && base.admissionGate() == AdmissionGate.ADMIN_PAUSED
+                && base.runtimeReadiness() != typed.runtimeReadiness()) {
+            // Pause owns the admission gate only. Preserve the typed runtime evidence without renewing it.
+            controlled = new LaneRecord(
+                    base.laneId(),
+                    base.laneIncarnation(),
+                    base.laneControlVersion(),
+                    base.laneVersion(),
+                    base.admissionGate(),
+                    typed.runtimeReadiness(),
+                    base.weight(),
+                    base.nextEligibleAtEpochMs());
+        }
         final long nextEligibleAt = candidate == null
                 ? 0
                 : nativeCandidate == null
                         ? candidate.nextEligibleAtEpochMs()
                         : Math.min(candidate.nextEligibleAtEpochMs(), nativeCandidate.candidateAtEpochMs());
-        final LaneRecord projected =
-                base.nextEligibleAtEpochMs() == nextEligibleAt ? base : base.withNextEligibleAt(nextEligibleAt);
+        final LaneRecord projected = controlled.nextEligibleAtEpochMs() == nextEligibleAt
+                ? controlled
+                : controlled.withNextEligibleAt(nextEligibleAt);
         ReadyIndexValue ready = projected.schedulable() && candidate != null
                 ? new ReadyIndexValue(
                         laneId,
@@ -10129,7 +10148,6 @@ public final class DelayShard {
                         ? candidate.actionAtEpochMs()
                         : Math.min(candidate.actionAtEpochMs(), nativeCandidate.candidateAtEpochMs());
         final Long projectedNextEligibleAt = candidate == null ? null : nextEligibleAt;
-        final LaneValue previousValue = readLaneValue(laneId);
         final PublishAdmissionBody.ChargeVector laneUsage = previousValue == null || !previousValue.isActive()
                 ? projectedLaneQuota.usageFor(laneId, projected.laneIncarnation())
                 : projectedLaneQuota.usageFor(

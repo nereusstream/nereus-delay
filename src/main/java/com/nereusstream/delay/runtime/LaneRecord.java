@@ -25,8 +25,10 @@ public record LaneRecord(
         if (laneControlVersion <= 0 || laneVersion < 0 || weight <= 0 || nextEligibleAtEpochMs < 0) {
             throw new IllegalArgumentException("invalid lane record");
         }
-        if (runtimeReadiness == RuntimeReadiness.READY && admissionGate != AdmissionGate.OPEN) {
-            throw new IllegalArgumentException("READY lane must have an OPEN admission gate");
+        if (runtimeReadiness == RuntimeReadiness.READY
+                && admissionGate != AdmissionGate.OPEN
+                && admissionGate != AdmissionGate.ADMIN_PAUSED) {
+            throw new IllegalArgumentException("READY lane must have an OPEN or ADMIN_PAUSED admission gate");
         }
         laneIncarnation = Bytes.copy(laneIncarnation);
     }
@@ -199,6 +201,9 @@ public record LaneRecord(
     }
 
     public byte[] encode() {
+        if (runtimeReadiness == RuntimeReadiness.READY && admissionGate != AdmissionGate.OPEN) {
+            throw new IllegalArgumentException("legacy READY lane must have an OPEN admission gate");
+        }
         return ByteBuffer.allocate(4 + 32 + 16 + 8 + 8 + 1 + 1 + 4 + 8)
                 .putInt(1)
                 .put(laneId.bytes())

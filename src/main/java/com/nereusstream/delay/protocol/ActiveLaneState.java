@@ -123,8 +123,10 @@ public final class ActiveLaneState {
         }
         this.encodedReadyKey = optionalBytes(encodedReadyKey, "encodedReadyKey");
         this.readyKeySha256 = this.encodedReadyKey == null ? null : Bytes.sha256(this.encodedReadyKey);
-        if (runtimeReadiness == RuntimeReadiness.READY && admissionGate != AdmissionGate.OPEN) {
-            throw new IllegalArgumentException("READY Lane must have an OPEN admission gate");
+        if (runtimeReadiness == RuntimeReadiness.READY
+                && admissionGate != AdmissionGate.OPEN
+                && admissionGate != AdmissionGate.ADMIN_PAUSED) {
+            throw new IllegalArgumentException("READY Lane must have an OPEN or ADMIN_PAUSED admission gate");
         }
         final boolean hasAnyTimingProjection = earliestActionAtEpochMs != null || nextEligibleAtEpochMs != null;
         final boolean hasCompleteTimingProjection = earliestActionAtEpochMs != null && nextEligibleAtEpochMs != null;
@@ -134,8 +136,9 @@ public final class ActiveLaneState {
         if (runtimeReadiness == RuntimeReadiness.READY && readyCertificate == null) {
             throw new IllegalArgumentException("READY Lane must carry a Ready Certificate");
         }
-        if (runtimeReadiness != RuntimeReadiness.READY && encodedReadyKey != null) {
-            throw new IllegalArgumentException("non-READY Lane cannot carry a physical READY key");
+        if (encodedReadyKey != null
+                && (admissionGate != AdmissionGate.OPEN || runtimeReadiness != RuntimeReadiness.READY)) {
+            throw new IllegalArgumentException("physical READY key requires an OPEN and READY Lane");
         }
         if (encodedReadyKey != null && !hasCompleteTimingProjection) {
             throw new IllegalArgumentException("physical READY key requires action and eligibility times");

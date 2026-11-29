@@ -1,6 +1,7 @@
 package com.nereusstream.delay.runtime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.nereusstream.delay.protocol.DestinationLaneId;
 import org.junit.jupiter.api.Test;
@@ -71,13 +72,18 @@ class LaneRecordTest {
     }
 
     @Test
-    void directProjectionCannotPersistReadyLaneBehindAClosedAdmissionGate() {
+    void pausedTypedProjectionIsUnscheduledAndCannotWriteTheLegacyValue() {
         final DestinationLaneId lane = new DestinationLaneId(new byte[32]);
+        final LaneRecord paused =
+                new LaneRecord(lane, new byte[16], 1, 0, AdmissionGate.ADMIN_PAUSED, RuntimeReadiness.READY, 1, 0);
+        assertFalse(paused.schedulable());
+        assertThrows(IllegalArgumentException.class, paused::encode);
 
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> new LaneRecord(
-                        lane, new byte[16], 1, 0, AdmissionGate.ADMIN_PAUSED, RuntimeReadiness.READY, 1, 0));
+        final byte[] oldShape =
+                new LaneRecord(lane, new byte[16], 1, 0, AdmissionGate.OPEN, RuntimeReadiness.READY, 1, 0).encode();
+        oldShape[Integer.BYTES + DestinationLaneId.LENGTH + 16 + 2 * Long.BYTES] =
+                (byte) AdmissionGate.ADMIN_PAUSED.wireValue();
+        assertThrows(IllegalArgumentException.class, () -> LaneRecord.decode(oldShape));
         assertThrows(
                 IllegalArgumentException.class,
                 () -> new LaneRecord(lane, new byte[16], 1, 0, AdmissionGate.CLOSED, RuntimeReadiness.READY, 1, 0));

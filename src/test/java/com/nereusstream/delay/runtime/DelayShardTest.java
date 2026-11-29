@@ -127,6 +127,8 @@ import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class DelayShardTest {
     @TempDir
@@ -4561,76 +4563,247 @@ class DelayShardTest {
         }
     }
 
-    @Test
-    void configuredControlRegistrationAppliesExactRegisteredMarker() throws Exception {
+    @ParameterizedTest
+    @EnumSource(RuntimeReadiness.class)
+    void configuredControlRegistrationAppliesExactRegisteredMarker(final RuntimeReadiness initialReadiness)
+            throws Exception {
         final ShardStoreConfig config = ShardStoreConfig.defaults(tempDir.resolve("registered-control-marker"));
         final ShardId shardId = new ShardId(RouteIncarnation.random(), 67);
-        final DestinationLaneId lane = DestinationLaneId.derive(Bytes.utf8("registered-control-marker-lane"));
-        final PreparedCommand schedule = PreparedCommand.schedule(
-                shardId,
-                new com.nereusstream.delay.protocol.ScheduleIntent(
-                        lane, 2_000, 5_000, OrderingMode.BEST_EFFORT, Bytes.utf8("registered-control-marker")),
-                9_000);
-        final KeyPairGenerator generator = KeyPairGenerator.getInstance("Ed25519");
-        final KeyPair keyPair = generator.generateKeyPair();
-        final AuthorIdentity control = AuthorIdentity.control(
-                Bytes.sha256(Bytes.utf8("registered-control-actor")),
-                Bytes.sha256(Bytes.utf8("registered-control-roles")),
-                Bytes.sha256(Bytes.utf8("registered-control-scope")));
+        final ProfileRef destination =
+                new ProfileRef(Bytes.utf8("destination"), 1, bytes(32, 1), ProfileKind.DESTINATION);
+        final ProfileRef capability =
+                new ProfileRef(Bytes.utf8("capability"), 1, bytes(32, 2), ProfileKind.DELIVERY_CAPABILITY);
+        final byte[] tuple =
+                ProtocolTestFixtures.canonicalKafkaLaneTuple(destination, capability, OrderingMode.BEST_EFFORT);
+        final DestinationLaneId lane = DestinationLaneId.derive(tuple);
+        final CanonicalScheduleIntent intent = CanonicalScheduleIntent.create(
+                destination,
+                new RetryPolicyRef(Bytes.utf8("retry"), 1, bytes(32, 3)),
+                2_000,
+                5_000,
+                com.nereusstream.delay.protocol.DeliveryMode.MANAGED,
+                OrderingMode.BEST_EFFORT,
+                new byte[0],
+                Bytes.utf8("registered-control-marker"),
+                null,
+                com.nereusstream.delay.protocol.AdapterMetadata.kafka(
+                        new com.nereusstream.delay.protocol.KafkaMetadata(null, List.of())),
+                null,
+                null);
+        final PreparedCommand schedule = PreparedCommand.schedule(shardId, intent, 9_000);
+        final ScheduleResolver resolver = new ScheduleResolver() {
+            @Override
+            public ResolvedSchedule resolveSchedule(
+                    final ShardId shard,
+                    final DelayMessageId id,
+                    final CanonicalScheduleIntent input,
+                    final SourcePosition source) {
+                return new ResolvedSchedule(lane, tuple, input.inlinePayload(), null);
+            }
+
+            @Override
+            public ResolvedPrepare resolvePrepare(
+                    final ShardId shard,
+                    final DelayMessageId id,
+                    final PrepareLargeScheduleBody body,
+                    final SourcePosition source) {
+                throw new AssertionError("fixture only schedules an inline payload");
+            }
+        };
+        final KeyPair keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         final InMemoryControlTargetRegistrationAuthority authority = new InMemoryControlTargetRegistrationAuthority();
+        final ControlReason reason = new ControlReason(ControlReasonKind.OPERATOR_REQUEST, null, null);
         try (SharedRocksDbResources resources = new SharedRocksDbResources(config);
                 ShardStore store = ShardStore.open(config, shardId, resources)) {
             final DelayShard shard =
-                    new DelayShard(store, DelayShardConfig.defaults(), null, null, null, null, null, authority);
+                    new DelayShard(store, DelayShardConfig.defaults(), null, null, resolver, null, null, authority);
+            final KafkaSourcePosition schedulePosition = position(shardId, 0, 1_000);
             assertEquals(
                     StableCode.SCHEDULED,
-                    shard.apply(schedule, position(shardId, 0, 1_000)).stableCode());
-            final LaneRecord laneRecord = shard.getLane(lane);
-            final ControlReason reason = new ControlReason(ControlReasonKind.OPERATOR_REQUEST, null, null);
-            final ControlOperationRequest request = ControlOperationRequest.pauseDestinationLane(reason);
-            final byte[] operationId = Bytes.sha256(Bytes.utf8("registered-control-operation"));
-            final ControlRef controlRef =
-                    new ControlRef(operationId, PreparedControlOperation.requestHash(request.kind(), request), 0);
-            final byte[] body = applyShardControlBody(
-                    shardId, controlRef, 8, lane, laneRecord.laneIncarnation(), laneRecord.laneControlVersion());
-            final SystemMutation mutation = SystemMutation.signed(
-                    shardId,
-                    SystemMutationType.APPLY_SHARD_CONTROL,
-                    9_000,
-                    controlRef.logicalOperationIdentity(8),
-                    body,
-                    control.canonicalBytes(),
-                    1,
-                    keyPair.getPrivate());
-            final ControlTargetRef target = new ControlTargetRef(
-                    0,
-                    ControlTargetKind.LANE,
-                    new LaneControlTarget(lane.bytes(), laneRecord.laneIncarnation(), laneRecord.laneControlVersion()),
-                    mutation.systemMutationId(),
-                    mutation.mutationHash());
-            final PreparedControlOperation prepared = PreparedControlOperation.prepare(
-                    operationId,
-                    request.kind(),
-                    new ControlAuthor(
-                            Bytes.sha256(Bytes.utf8("registered-control-author")),
-                            Bytes.sha256(Bytes.utf8("registered-control-author-roles")),
-                            Bytes.sha256(Bytes.utf8("registered-control-author-scope"))),
-                    request,
-                    List.of(target),
-                    1,
-                    9_000,
-                    1,
-                    keyPair.getPrivate());
-            assertEquals(
-                    com.nereusstream.delay.ownership.ControlTargetRegistrationAuthority.RegistrationResult.RECORDED,
-                    authority.register(prepared));
+                    shard.apply(schedule, schedulePosition).stableCode());
+            final MessageRecord pending = shard.getMessage(schedule.delayMessageId());
+            final byte[] dueKey = pending.runtimeIndex().timeline().encodedTimelineKey();
+            final ActiveLaneState created = shard.getActiveLaneState(lane);
+            assertNotNull(created);
+            assertEquals(RuntimeReadiness.RECOVERING_EVIDENCE, created.runtimeReadiness());
 
-            final SystemMutationResult result =
-                    shard.applySystemMutation(mutation, position(shardId, 1, 1_001), keyPair.getPublic());
-            assertEquals(ApplyStatus.APPLIED, result.applyStatus());
-            assertEquals(StableCode.OK, result.stableCode());
-            assertEquals(AdmissionGate.ADMIN_PAUSED, shard.getLane(lane).admissionGate());
+            final LaneRuntimeBlockReason initialBlockReason =
+                    initialReadiness == RuntimeReadiness.BLOCKED ? LaneRuntimeBlockReason.CAPABILITY : null;
+            if (initialReadiness == RuntimeReadiness.READY) {
+                DelayShardTestSupport.activateTypedLaneReadinessForTest(shard, lane);
+            } else if (initialBlockReason != null) {
+                // Represent persisted capability evidence without changing Lane identity or its pending work.
+                final ActiveLaneState blocked = created.withLocalProjection(
+                        created.admissionGate(),
+                        initialReadiness,
+                        initialBlockReason,
+                        created.laneControlVersion(),
+                        created.laneVersion(),
+                        created.schedulerWeight(),
+                        created.laneUsage(),
+                        created.earliestActionAtEpochMs(),
+                        created.nextEligibleAtEpochMs(),
+                        null,
+                        null);
+                store.write(batch -> batch.putValue(
+                        ColumnFamily.META,
+                        2,
+                        KeyCodec.metaLane(lane),
+                        LaneRecordEnvelope.active(blocked).canonicalBytes()));
+            }
+
+            final ActiveLaneState before = shard.getActiveLaneState(lane);
+            assertEquals(initialReadiness, before.runtimeReadiness());
+            final byte[] oldReadyKey = before.encodedReadyKey();
+            final byte[] certificate = before.readyCertificate();
+            if (initialReadiness == RuntimeReadiness.READY) {
+                assertNotNull(oldReadyKey);
+                assertNotNull(certificate);
+                assertNotNull(store.get(ColumnFamily.TIMELINE, oldReadyKey));
+                assertEquals(
+                        schedule.delayMessageId(),
+                        shard.discoverReady(2_100, 1).getFirst().messageId());
+            }
+
+            final var pause = registerLaneGate(
+                    authority,
+                    shardId,
+                    shard.getLane(lane),
+                    ControlOperationRequest.pauseDestinationLane(reason),
+                    keyPair);
+            final KafkaSourcePosition pausePosition = position(shardId, 1, 1_001);
+            applyRegisteredLaneGate(store, shard, pause, pausePosition, keyPair);
+            final ActiveLaneState paused = shard.getActiveLaneState(lane);
+            assertEquals(AdmissionGate.ADMIN_PAUSED, paused.admissionGate());
+            assertEquals(before.laneControlVersion() + 1, paused.laneControlVersion());
+            assertTrue(paused.laneVersion() > before.laneVersion());
+            assertEquals(initialReadiness, paused.runtimeReadiness());
+            assertEquals(initialBlockReason, paused.runtimeBlockReason());
+            assertArrayEquals(certificate, paused.readyCertificate());
+            assertNull(paused.encodedReadyKey());
+            assertTrue(shard.discoverReady(2_100, 1).isEmpty());
+            assertTrue(store.scan(ColumnFamily.TIMELINE, new byte[] {3, 1}, new byte[] {3, 2}, 2)
+                    .isEmpty());
+            if (oldReadyKey != null) {
+                assertNull(store.get(ColumnFamily.TIMELINE, oldReadyKey));
+                assertThrows(
+                        IllegalStateException.class,
+                        () -> DelayShardTestSupport.activateTypedLaneReadinessForTest(shard, lane));
+            }
+            assertArrayEquals(
+                    pending.encode(),
+                    shard.getMessage(schedule.delayMessageId()).encode());
+            assertNotNull(store.get(ColumnFamily.TIMELINE, dueKey));
+
+            final var resume = registerLaneGate(
+                    authority,
+                    shardId,
+                    shard.getLane(lane),
+                    ControlOperationRequest.resumeDestinationLane(reason),
+                    keyPair);
+            final KafkaSourcePosition resumePosition = position(shardId, 2, 1_002);
+            applyRegisteredLaneGate(store, shard, resume, resumePosition, keyPair);
+
+            final ActiveLaneState resumed = shard.getActiveLaneState(lane);
+            assertEquals(AdmissionGate.OPEN, resumed.admissionGate());
+            assertEquals(paused.laneControlVersion() + 1, resumed.laneControlVersion());
+            assertTrue(resumed.laneVersion() > paused.laneVersion());
+            assertArrayEquals(before.laneIncarnation(), resumed.laneIncarnation());
+            assertEquals(initialReadiness, resumed.runtimeReadiness());
+            assertEquals(initialBlockReason, resumed.runtimeBlockReason());
+            assertArrayEquals(certificate, resumed.readyCertificate());
+            assertArrayEquals(
+                    pending.encode(),
+                    shard.getMessage(schedule.delayMessageId()).encode());
+            assertNotNull(store.get(ColumnFamily.TIMELINE, dueKey));
+            final var readyRows = store.scan(ColumnFamily.TIMELINE, new byte[] {3, 1}, new byte[] {3, 2}, 2);
+            if (oldReadyKey != null) {
+                final byte[] resumedReadyKey =
+                        KeyCodec.timelineReady(resumed.nextEligibleAtEpochMs(), lane, resumed.laneVersion());
+                assertArrayEquals(resumedReadyKey, resumed.encodedReadyKey());
+                assertEquals(1, readyRows.size());
+                assertArrayEquals(resumedReadyKey, readyRows.getFirst().key());
+                assertNull(store.get(ColumnFamily.TIMELINE, oldReadyKey));
+                assertEquals(
+                        schedule.delayMessageId(),
+                        shard.discoverReady(2_100, 1).getFirst().messageId());
+            } else {
+                assertNull(resumed.encodedReadyKey());
+                assertTrue(readyRows.isEmpty());
+                assertTrue(shard.discoverReady(2_100, 1).isEmpty());
+            }
         }
+    }
+
+    private static SystemMutation registerLaneGate(
+            final InMemoryControlTargetRegistrationAuthority authority,
+            final ShardId shardId,
+            final LaneRecord lane,
+            final ControlOperationRequest request,
+            final KeyPair keyPair) {
+        final int kind =
+                switch (request.kind()) {
+                    case PAUSE_DESTINATION_LANE -> 8;
+                    case RESUME_DESTINATION_LANE -> 9;
+                    default -> throw new AssertionError("fixture only registers Pause and Resume");
+                };
+        final byte[] operationId = Bytes.sha256(Bytes.u32be(kind));
+        final ControlRef ref =
+                new ControlRef(operationId, PreparedControlOperation.requestHash(request.kind(), request), 0);
+        final AuthorIdentity author = AuthorIdentity.control(
+                Bytes.sha256(Bytes.utf8("registered-control-actor")),
+                Bytes.sha256(Bytes.utf8("registered-control-roles")),
+                Bytes.sha256(Bytes.utf8("registered-control-scope")));
+        final byte[] body = applyShardControlBody(
+                shardId, ref, kind, lane.laneId(), lane.laneIncarnation(), lane.laneControlVersion());
+        final SystemMutation mutation = SystemMutation.signed(
+                shardId,
+                SystemMutationType.APPLY_SHARD_CONTROL,
+                9_000,
+                ref.logicalOperationIdentity(kind),
+                body,
+                author.canonicalBytes(),
+                1,
+                keyPair.getPrivate());
+        final ControlTargetRef target = new ControlTargetRef(
+                0,
+                ControlTargetKind.LANE,
+                new LaneControlTarget(lane.laneId().bytes(), lane.laneIncarnation(), lane.laneControlVersion()),
+                mutation.systemMutationId(),
+                mutation.mutationHash());
+        final PreparedControlOperation prepared = PreparedControlOperation.prepare(
+                operationId,
+                request.kind(),
+                new ControlAuthor(
+                        Bytes.sha256(Bytes.utf8("registered-control-author")),
+                        Bytes.sha256(Bytes.utf8("registered-control-author-roles")),
+                        Bytes.sha256(Bytes.utf8("registered-control-author-scope"))),
+                request,
+                List.of(target),
+                1,
+                9_000,
+                1,
+                keyPair.getPrivate());
+        assertEquals(ControlTargetRegistrationAuthority.RegistrationResult.RECORDED, authority.register(prepared));
+        return mutation;
+    }
+
+    private static void applyRegisteredLaneGate(
+            final ShardStore store,
+            final DelayShard shard,
+            final SystemMutation mutation,
+            final SourcePosition position,
+            final KeyPair keyPair) {
+        final SystemMutationResult result = shard.applySystemMutation(mutation, position, keyPair.getPublic());
+        assertEquals(StableCode.OK, result.stableCode());
+        assertEquals(ApplyStatus.APPLIED, result.applyStatus());
+        assertArrayEquals(position.canonicalBytes(), result.appliedSourcePosition());
+        assertEquals(result, shard.getSystemMutationResult(mutation.systemMutationId()));
+        assertArrayEquals(
+                mutation.systemMutationId(),
+                store.getValue(ColumnFamily.DEDUPE, KeyCodec.dedupePosition(position.canonicalBytes()), 3)
+                        .payload());
+        assertEquals(position, shard.lastAppliedSourcePosition());
     }
 
     @Test
