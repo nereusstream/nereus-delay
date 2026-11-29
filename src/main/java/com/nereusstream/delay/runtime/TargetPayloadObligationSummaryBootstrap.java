@@ -253,7 +253,13 @@ public final class TargetPayloadObligationSummaryBootstrap {
             return;
         }
         Objects.requireNonNull(first, "actual initialization first from the complete fold");
-        first.requireOwner(dependencies.root().root());
+        if (owner.summaryOrigin() == TargetQuotaPayloadOwner.SummaryOrigin.FRESH) {
+            final byte[] key = owner.primaryIdentity().key();
+            key[0] = TargetKeyCodec.QUOTA_INCARNATION_TAG;
+            first.requireOwner(Objects.requireNonNull(dependencies.incarnation(key), "fresh summary Target owner"));
+        } else {
+            first.requireOwner(dependencies.root().root());
+        }
         if (first.kind().position()
                 || !first.mutation().equals(owner.initializationSource())
                 || !first.appliedFirst()
