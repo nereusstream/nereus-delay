@@ -214,7 +214,6 @@ final class TargetNativePublicationTestPolicy implements AutoCloseable {
         reader = OxiaSyncTargetNativePolicyAuthority.connect(
                 endpoint, namespace, "native-v5-reader", Duration.ofSeconds(10), prefix, trust, proof);
         final var observed = currentPolicy().requireCurrent(scope.digest());
-        assertEquals(1, observed.revision());
         assertEquals(published, observed);
         assertEquals(snapshot, observed.head().snapshot());
         // A different signed snapshot for the same scope/generation has no Source activation.

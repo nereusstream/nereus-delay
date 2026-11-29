@@ -14,6 +14,7 @@ import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalProtobuf;
 import com.nereusstream.delay.protocol.CanonicalTargetPartition;
 import com.nereusstream.delay.protocol.CommandCodec;
+import com.nereusstream.delay.protocol.KafkaActivationBarrier;
 import com.nereusstream.delay.protocol.KafkaBrokerResourceIdentity;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.PreparedCommand;
@@ -118,12 +119,23 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
     /** Rechecks the exact original signed frame against a fresh guarded READ, including its canonical position. */
     public void requireOriginal(SystemMutation mutation, KafkaSourcePosition expected) throws Exception {
         requireOpen();
+        requireOriginalAndCaptureBarrier(mutation, expected);
+        requireOpen();
+    }
+
+    /** A fresh guarded read authenticates both the original frame and the Broker's exclusive read-committed cut. */
+    public KafkaActivationBarrier requireOriginalAndCaptureBarrier(
+            SystemMutation mutation, KafkaSourcePosition expected) throws Exception {
+        if (closeStarted) {
+            throw new IllegalStateException("Source history fixture is closed");
+        }
         assertEquals(shard, mutation.shardId());
         requireSource(expected);
-        final var original = read(sourceTopic, sourceId, shard.partition(), expected.offset());
-        assertArrayEquals(mutation.encodeFrame(), original.value());
-        assertArrayEquals(expected.canonicalBytes(), sourcePosition(original).canonicalBytes());
-        requireOpen();
+        final var observed = readGuarded(sourceTopic, sourceId, shard.partition(), expected.offset());
+        assertArrayEquals(mutation.encodeFrame(), observed.record().value());
+        assertArrayEquals(
+                expected.canonicalBytes(), sourcePosition(observed.record()).canonicalBytes());
+        return new KafkaActivationBarrier(shard, cluster, sourceId, observed.lastStableOffset());
     }
 
     /** The original business frame receives the same independent Source-history check as signed controls. */
@@ -144,7 +156,38 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
     }
 
     public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
-        final var appended = mutations.append(mutation);
+        return append(mutation, mutations);
+    }
+
+    /** The old producer must have reported actual native exit before the successor can append. */
+    public KafkaSourcePosition appendRecovery(SystemMutation mutation, Runnable requireCurrentOwner) throws Exception {
+        if (closeStarted || !sourceProducer.guardedResourcesTerminated()) {
+            throw new IllegalStateException("successor Source append requires old writer exit");
+        }
+        final var successor = producer("target-native-successor-source");
+        final var writer = new KafkaClientArtifactShardLogMutationAppender(
+                successor, shard, cluster, sourceTopic, sourceId, Duration.ofSeconds(10), null, requireCurrentOwner);
+        try {
+            return append(mutation, writer);
+        } finally {
+            closeWriter(successor, writer);
+        }
+    }
+
+    public void closeSourceWriter() {
+        closeWriter(sourceProducer, mutations);
+    }
+
+    private static void closeWriter(
+            KafkaProducer<byte[], byte[]> producer, KafkaClientArtifactShardLogMutationAppender writer) {
+        KafkaClientArtifactProducerCleanup.close(producer, Duration.ofSeconds(10));
+        writer.producerNativeClosed();
+        writer.retryExposureCleanup().join();
+    }
+
+    private KafkaSourcePosition append(SystemMutation mutation, KafkaClientArtifactShardLogMutationAppender writer)
+            throws Exception {
+        final var appended = writer.append(mutation);
         assertEquals(ShardLogMutationAppender.AppendDisposition.PERSISTED, appended.disposition());
         final var position = (KafkaSourcePosition) appended.sourcePosition();
         final var read = read(sourceTopic, sourceId, shard.partition(), position.offset());
@@ -239,6 +282,12 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
     }
 
     private ConsumerRecord<byte[], byte[]> read(String topic, UUID id, int partition, long offset) throws Exception {
+        return readGuarded(topic, id, partition, offset).record();
+    }
+
+    private record GuardedRead(ConsumerRecord<byte[], byte[]> record, long lastStableOffset) {}
+
+    private GuardedRead readGuarded(String topic, UUID id, int partition, long offset) throws Exception {
         final var guard = new ConsumerResourceGuard(cluster, topic, kafkaUuid(id), partition);
         final var config = new HashMap<String, Object>();
         config.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
@@ -273,7 +322,7 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
                     if (proof.lastStableOffset() <= offset) {
                         throw new IllegalStateException("read_committed does not cover the expected record");
                     }
-                    return record;
+                    return new GuardedRead(record, proof.lastStableOffset());
                 }
             }
         } finally {
@@ -323,7 +372,9 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
     public void close() {
         closeStarted = true;
         try {
-            mutations.close();
+            if (!sourceProducer.guardedResourcesTerminated()) {
+                mutations.close();
+            }
         } finally {
             admin.close(Duration.ofSeconds(10));
         }

@@ -137,6 +137,16 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         KafkaSourcePosition append(PreparedCommand command) throws Exception;
     }
 
+    @FunctionalInterface
+    interface OwnerOpening {
+        OwnerIdentity activate(
+                ShardStore store,
+                TargetStoreBootstrap.Initialized root,
+                SystemMutation image,
+                KafkaSourcePosition source)
+                throws Exception;
+    }
+
     private static final long WINDOW_MS = 240_000;
     private static final long CLOCK_DIVERGENCE_MS = 1_000;
     private static final long ENQUEUE_AGE_MS = 30_000;
@@ -189,7 +199,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     static TargetBaselinePublicationFixture open(
             Path root, CanonicalTargetPartition physical, ArtifactGenerationSet artifacts, Source source)
             throws Exception {
-        return open(root, physical, artifacts, source, null, null);
+        return open(root, physical, artifacts, source, null, null, null);
     }
 
     static TargetBaselinePublicationFixture openManagedPulsar(
@@ -205,7 +215,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 || managedCapability.outcomeCapability() != OutcomeCapability.PULSAR_BROKER_DEDUP) {
             throw new IllegalArgumentException("managed Pulsar fixture requires its bound Target/Journal capability");
         }
-        return open(root, physical, artifacts, source, managedCapability, null);
+        return open(root, physical, artifacts, source, managedCapability, null, null);
     }
 
     static TargetBaselinePublicationFixture openNative(
@@ -216,7 +226,19 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             DeliveryCapabilitySemantic managedCapability,
             TargetNativePublicationTestPolicy nativePolicy)
             throws Exception {
-        return open(root, physical, artifacts, source, managedCapability, nativePolicy);
+        return open(root, physical, artifacts, source, managedCapability, nativePolicy, null);
+    }
+
+    static TargetBaselinePublicationFixture openNative(
+            Path root,
+            CanonicalTargetPartition physical,
+            ArtifactGenerationSet artifacts,
+            Source source,
+            DeliveryCapabilitySemantic managedCapability,
+            TargetNativePublicationTestPolicy nativePolicy,
+            OwnerOpening owner)
+            throws Exception {
+        return open(root, physical, artifacts, source, managedCapability, nativePolicy, owner);
     }
 
     private static TargetBaselinePublicationFixture open(
@@ -225,7 +247,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             ArtifactGenerationSet artifacts,
             Source source,
             DeliveryCapabilitySemantic managedCapability,
-            TargetNativePublicationTestPolicy nativePolicy)
+            TargetNativePublicationTestPolicy nativePolicy,
+            OwnerOpening owner)
             throws Exception {
         final long deadline = Math.addExact(System.currentTimeMillis(), WINDOW_MS);
         final var fixture = new TargetProtocolStoreTestFixture(deadline, deadline);
@@ -235,7 +258,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         try {
             store = ShardStore.createTarget(config, fixture.scope.shard(), resources);
             return new TargetBaselinePublicationFixture(
-                    resources, store, fixture, physical, artifacts, source, managedCapability, nativePolicy);
+                    resources, store, fixture, physical, artifacts, source, managedCapability, nativePolicy, owner);
         } catch (Exception | Error failure) {
             try {
                 if (store != null) {
@@ -261,7 +284,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             ArtifactGenerationSet artifacts,
             Source source,
             DeliveryCapabilitySemantic managedCapability,
-            TargetNativePublicationTestPolicy nativePolicy)
+            TargetNativePublicationTestPolicy nativePolicy,
+            OwnerOpening ownerOpening)
             throws Exception {
         this.resources = resources;
         this.store = store;
@@ -284,7 +308,6 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 fixture.actor.actorIdHash(),
                 ControlRoleSet.of(ControlRole.TENANT_POLICY_ADMINISTRATOR, ControlRole.PLATFORM_OPERATOR),
                 fixture.actor.tenantResourceScopeHash());
-        owner = new OwnerIdentity(bytes(16, 0xd1), bytes(16, 0xd2), 1, bytes(32, 0xd3));
         final var rootAuthorization =
                 controlAuthorization(fixture.rootOperation.control(), fixture.actor, fixture.rootScopeProof);
         rootSource = source.append(fixture.rootOperation.mutation());
@@ -292,9 +315,12 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 new TargetCheckpointDependencies.ControlImage(rootSource, fixture.rootOperation.mutation()),
                 fixture.rootOperation.control(),
                 rootAuthorization));
-        backend = fixture.bootstrap(
-                        store, new TargetStoreBackend.WriteLimits(128, 4 << 20), rootSource, rootAuthorization.scope())
-                .backend();
+        final var initialized = fixture.bootstrap(
+                store, new TargetStoreBackend.WriteLimits(128, 4 << 20), rootSource, rootAuthorization.scope());
+        backend = initialized.backend();
+        owner = ownerOpening == null
+                ? new OwnerIdentity(bytes(16, 0xd1), bytes(16, 0xd2), 1, bytes(32, 0xd3))
+                : ownerOpening.activate(store, initialized, fixture.rootOperation.mutation(), rootSource);
         queue = createQueue(
                 fixture,
                 backend,
@@ -990,7 +1016,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         assertSystemResult(store, image, source, StableCode.OK);
     }
 
-    private static void assertSystemResult(
+    static void assertSystemResult(
             ShardStore store, SystemMutation image, KafkaSourcePosition source, StableCode code) {
         final var first = result(
                 store,
