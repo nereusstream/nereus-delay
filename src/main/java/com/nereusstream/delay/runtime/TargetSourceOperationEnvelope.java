@@ -1005,7 +1005,7 @@ public final class TargetSourceOperationEnvelope {
             case CLAIM -> {
                 reads.add(Row.CLAIM_CHARGE, 1).add(Row.MESSAGE, 1).add(Row.DESCRIPTOR, 1);
                 if (plan.nativeClaim) {
-                    reads.add(Row.NATIVE_SCOPE, 1).add(Row.BINDING, 1).add(Row.NATIVE_SNAPSHOT, 1);
+                    reads.add(Row.NATIVE_SCOPE, 1).add(Row.BINDING, 1).add(Row.NATIVE_CONTROL, 1);
                 }
             }
             case CLAIM_CHARGE -> reads.add(Row.CLAIM, 1).add(Row.MESSAGE, 1).add(Row.DESCRIPTOR, 1);

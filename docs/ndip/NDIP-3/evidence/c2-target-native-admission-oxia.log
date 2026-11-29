@@ -1,0 +1,25 @@
+# Target Native Claim activation history and v5 Admission
+
+Delay parent: 7c874f2978de26523ffebed6e9ddefbbf521cc15. Runtime: macOS 14.8.9 arm64, Amazon Corretto 21.0.10.
+Oxia: clean 37a17bef17202d5fd6e23282da5fd26d94865484, isolated e2e/docker-compose.oxia.yml project. Server reported 0.16.3-167-g37a17bef and image sha256:a922b07630683cb3d295d0ce6db4679e9bed402d573c889f905781453a210a75. Owned container, network and image tag removed at exit.
+Oxia client Gradle composite lock: a3700387fea392025b3ccbdba474c4479bcc4979. client-0.9.0.jar sha256 e19d31df8260d3f193f2ce57b61bf5f6316619d8bbcf4ebe3636d795b91ff7c5. client-api-0.9.0.jar sha256 7f5293569f41ebfc4b359abcceb4ae2de499082d86bbdae139c59c28b265f89b.
+
+Original red, with the signed Store Controls and a local current head: 1 failed, 0 skipped. Native candidate already passed selection. TargetClaimStore.prepareClaim -> TargetLocalClaimAccounting -> TargetRecordAccounting.charge raised "missing frozen accounting dependency" for the absent NV25 standalone snapshot. No test wrote a snapshot directly.
+
+Green command, with a healthy owned Oxia listening on the test endpoint:
+NEREUS_DELAY_OXIA_ENDPOINT=127.0.0.1:16691 NEREUS_DELAY_OXIA_NAMESPACE=default ./gradlew test --tests com.nereusstream.delay.runtime.TargetNativePublicationStoreTest --tests com.nereusstream.delay.runtime.TargetSourceOperationEnvelopeTest.nativeAdmissionBudgetsItsConsumedClaimActivationRecord --tests com.nereusstream.delay.runtime.TargetChannelControlStoreTest.baselineChannelCreateRenewAndStopSurvivePhysicalStoreReopen --no-daemon --max-workers=1 --console=plain
+
+Result: BUILD SUCCESSFUL in 18s. JUnit 3 tests, 0 skipped, 0 failures, 0 errors. Scoped Spotless/Checkstyle and compileTestJava separately passed.
+policy_revision=1, claim_version=2, admission_version=5, admission_offset=18
+action_at=1030000, deliver_at=1060000, work=PUBLISHING, ownership_sequence_delta=0
+
+Real policy publish and independent Oxia read return the same exact scope/revision/signed snapshot. The production Claim path rejects a second signed snapshot of the same scope/generation without changing the Store sequence. The original in-flight Native Claim survives a physical reopen and the bounded ledger fold without NV25. The original v5 signer/first application/readApplied verifies the Source first/POS, PUBLISHING and existing obligation. The Store's original first-ownership check uses the frozen policy and effective leases with no write.
+Source positions, Owner, credential, clock, Artifact and allowed commit inputs are fixture-supplied. The only external service is Oxia. Configured Worker lease, mTLS resource activation and the Managed final physical preflight, P1 SEND, Broker delay and HANDED_OFF are outside this run. The persisted NV42 proves the activated snapshot identity; Oxia supplies the observed publication revision.
+
+Measured-source SHA-256:
+7ae06f223d3446278d60df09f2e4595dc87d13a53a482d328724d5645cd0eb46  src/main/java/com/nereusstream/delay/runtime/TargetRecordAccounting.java
+59c8b422036fda0c5093c6a48fe4635ace3b5dbedb5eea0bf3a3af15f6e9d0a1  src/main/java/com/nereusstream/delay/runtime/TargetSourceOperationEnvelope.java
+7aa0861255e5f8d84553676c77585bfc3dad72c229b97a57a14a6c5efaa974a4  src/test/java/com/nereusstream/delay/runtime/TargetBaselinePublicationFixture.java
+f3f7d1cb2830b534acc4d3adca921c88ef0d651932e86beaa2d8831ff8df8a86  src/test/java/com/nereusstream/delay/runtime/TargetNativePublicationTestPolicy.java
+196c603953b46ad04ba31d72668ce79f9a13696e27ce19502ace87ef278a3809  src/test/java/com/nereusstream/delay/runtime/TargetNativePublicationStoreTest.java
+516a38ee70b943b5650849db23c052e3a04cc7a5dc181fa71be63c17be97feb8  src/test/java/com/nereusstream/delay/runtime/TargetSourceOperationEnvelopeTest.java

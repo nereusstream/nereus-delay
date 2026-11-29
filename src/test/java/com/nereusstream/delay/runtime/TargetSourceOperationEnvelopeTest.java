@@ -93,24 +93,49 @@ class TargetSourceOperationEnvelopeTest {
         assertTrue(historyReads(plans.get("command/cancel/PAYLOAD/1/true/true/no-sample"), defaults) >= 2);
     }
 
+    @Test
+    void nativeAdmissionBudgetsItsConsumedClaimActivationRecord() throws ReflectiveOperationException {
+        final var envelope = TargetSourceOperationEnvelope.class;
+        final var capabilities = Class.forName(envelope.getName() + "$Capabilities");
+        final var constructor = capabilities.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        final var defaults = constructor.newInstance();
+        final var admission =
+                envelope.getDeclaredMethod("attemptAdmission", capabilities, int.class, boolean.class, int.class);
+        admission.setAccessible(true);
+        final var plan = admission.invoke(null, defaults, 2, false, 0);
+        final var nativeClaim = plan.getClass().getDeclaredField("nativeClaim");
+        nativeClaim.setAccessible(true);
+        assertTrue(nativeClaim.getBoolean(plan));
+        final var withClaim = planReads(plan, defaults);
+        nativeClaim.setBoolean(plan, false);
+        final var withoutClaim = planReads(plan, defaults);
+        assertEquals(1, countReads(withClaim, "NATIVE_CONTROL") - countReads(withoutClaim, "NATIVE_CONTROL"));
+        assertEquals(0, countReads(withClaim, "NATIVE_SNAPSHOT"));
+    }
+
     private static long historyReads(Object plan, Object capabilities) throws ReflectiveOperationException {
+        return countReads(planReads(plan, capabilities), "HISTORY");
+    }
+
+    private static Object planReads(Object plan, Object capabilities) throws ReflectiveOperationException {
         final var planCost = TargetSourceOperationEnvelope.class.getDeclaredMethod(
                 "planCost", plan.getClass(), capabilities.getClass(), long.class);
         planCost.setAccessible(true);
-        return countHistoryReads(member(planCost.invoke(null, plan, capabilities, 0L), "reads"));
+        return member(planCost.invoke(null, plan, capabilities, 0L), "reads");
     }
 
-    private static long countHistoryReads(Object reads) throws ReflectiveOperationException {
+    private static long countReads(Object reads, String rowName) throws ReflectiveOperationException {
         long total = 0;
         for (var row : ((Map<?, ?>) member(reads, "rows")).entrySet()) {
-            if ("HISTORY".equals(((Enum<?>) row.getKey()).name())) {
+            if (rowName.equals(((Enum<?>) row.getKey()).name())) {
                 total = ((long[]) row.getValue())[1];
             }
         }
         for (var alternatives : (List<?>) member(reads, "alternatives")) {
             long maximum = 0;
             for (var choice : (Object[]) alternatives) {
-                maximum = Math.max(maximum, countHistoryReads(choice));
+                maximum = Math.max(maximum, countReads(choice, rowName));
             }
             total = Math.addExact(total, maximum);
         }

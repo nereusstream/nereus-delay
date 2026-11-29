@@ -896,7 +896,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         }
     }
 
-    private static TrustedUtcIntervalEvidence clock(long now) {
+    static TrustedUtcIntervalEvidence clock(long now) {
         return new TrustedUtcIntervalEvidence(
                 now,
                 now + 1,
@@ -917,7 +917,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 .payload());
     }
 
-    private static void assertSystemResult(ShardStore store, SystemMutation image, KafkaSourcePosition source) {
+    static void assertSystemResult(ShardStore store, SystemMutation image, KafkaSourcePosition source) {
         assertSystemResult(store, image, source, StableCode.OK);
     }
 
@@ -976,6 +976,16 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             DeliveryCapabilitySemantic managedCapability,
             String memberName)
             throws Exception {
+        return queueProfiles(physical, shard, managedCapability, memberName, 0);
+    }
+
+    static QueueProfiles queueProfiles(
+            CanonicalTargetPartition physical,
+            ShardId shard,
+            DeliveryCapabilitySemantic managedCapability,
+            String memberName,
+            long handoffLeadMs)
+            throws Exception {
         final String baseline =
                 switch (physical.resource().kind()) {
                     case KAFKA -> "kafka";
@@ -1008,7 +1018,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                         List.of((int) physical.physicalPartition()),
                         capability.ref(),
                         3,
-                        0,
+                        handoffLeadMs,
                         dispatch.authorizationScope(),
                         20_000,
                         10_000,
@@ -1108,8 +1118,6 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             long lifetime,
             RetryPolicyRef retry)
             throws Exception {
-        final var amounts = fixture.rootRequest.next().limit().resources().amounts();
-        Arrays.fill(amounts, 50, 55, 0);
         return createQueue(
                 fixture,
                 backend,
@@ -1127,12 +1135,18 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 deliverDelay,
                 lifetime,
                 retry,
-                new QueueSeed(
-                        new TargetQuotaUsage(new CapacityVector(amounts), 1, 64, 64, 64),
-                        bytes(32, 0x81),
-                        bytes(32, 0x82),
-                        bytes(32, 0x83),
-                        1));
+                defaultQueueSeed(fixture));
+    }
+
+    static QueueSeed defaultQueueSeed(TargetProtocolStoreTestFixture fixture) {
+        final var amounts = fixture.rootRequest.next().limit().resources().amounts();
+        Arrays.fill(amounts, 50, 55, 0);
+        return new QueueSeed(
+                new TargetQuotaUsage(new CapacityVector(amounts), 1, 64, 64, 64),
+                bytes(32, 0x81),
+                bytes(32, 0x82),
+                bytes(32, 0x83),
+                1);
     }
 
     record QueueSeed(
@@ -1160,6 +1174,47 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             long lifetime,
             RetryPolicyRef retry,
             QueueSeed seed)
+            throws Exception {
+        return createQueue(
+                fixture,
+                backend,
+                store,
+                actor,
+                physical,
+                dispatch,
+                controls,
+                destination,
+                capability,
+                source,
+                rootAt,
+                time,
+                commandWindow,
+                deliverDelay,
+                lifetime,
+                retry,
+                seed,
+                null);
+    }
+
+    static Queue createQueue(
+            TargetProtocolStoreTestFixture fixture,
+            TargetStoreBackend backend,
+            ShardStore store,
+            ControlAuthorizationContext actor,
+            CanonicalTargetPartition physical,
+            TargetDispatchCompatibility dispatch,
+            TargetControlScope controls,
+            ProfileSemanticEnvelope destination,
+            ProfileSemanticEnvelope capability,
+            Source source,
+            KafkaSourcePosition rootAt,
+            long time,
+            long commandWindow,
+            long deliverDelay,
+            long lifetime,
+            RetryPolicyRef retry,
+            QueueSeed seed,
+            TargetNativePublicationTestPolicy nativePolicy)
             throws Exception {
         final long sequenceBefore = store.shardMutationSequence();
         final var target = new TargetQuotaGrantControlRequest(
@@ -1277,6 +1332,10 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                         store.get(ColumnFamily.META, activationKey), TargetQuotaGrantActivation.VALUE_TYPE)
                 .payload());
         final byte[] allocation = activation.allocation().identity().accountingIncarnation();
+        final var nativeScope = nativePolicy == null
+                ? null
+                : nativePolicy.install(
+                        fixture, backend, store, actor, source, physical, allocation, dispatch, controls, membership);
         final var sample = TargetScheduleBinding.decode(vector("target-binding-channel", "binding.best"))
                 .intent();
         final var metadata =
@@ -1302,7 +1361,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 metadata,
                 null,
                 null,
-                NativeDeliveryPolicy.FORBID);
+                nativeScope == null ? NativeDeliveryPolicy.FORBID : NativeDeliveryPolicy.ALLOW_MANAGED_HANDOFF);
         final var command = PreparedCommand.schedule(
                 fixture.scope.shard(),
                 new UUID((time << 16) | 0x7001L, 0x8000000000000000L | seed.messageSuffix()),
@@ -1336,13 +1395,13 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                                 membership.offered().digest(),
                                 membership.controls().digest(),
                                 membership.digest(),
-                                null,
+                                nativeScope == null ? null : nativeScope.digest(),
                                 null),
                         physical,
                         destination,
                         capability,
                         profiles,
-                        0),
+                        nativeScope == null ? 0 : nativeScope.fixedLeadCapMs()),
                 TargetOrderState.OrderingContract.ADMISSION_WATERMARK);
         assertEquals(
                 StableCode.SCHEDULED,
@@ -1361,7 +1420,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                                 (a, b, c) -> guard())
                         .stableCode());
         assertEquals(scheduleAt, store.appliedShardLogPosition());
-        assertEquals(sequenceBefore + 3, store.shardMutationSequence());
+        assertEquals(sequenceBefore + (nativeScope == null ? 3 : 6), store.shardMutationSequence());
         return new Queue(
                 allocation,
                 command,

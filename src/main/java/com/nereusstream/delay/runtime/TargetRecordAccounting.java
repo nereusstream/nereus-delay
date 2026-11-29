@@ -3,6 +3,7 @@ package com.nereusstream.delay.runtime;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalTargetPartition;
 import com.nereusstream.delay.protocol.CapacityVector;
+import com.nereusstream.delay.protocol.ControlOperationKind;
 import com.nereusstream.delay.protocol.DelayMessageId;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.TargetChannelIdentity;
@@ -16246,8 +16247,8 @@ public final class TargetRecordAccounting {
                 claim.requireCharge(charge);
                 claim.requireCurrent(message(claim.work().locator().messageId()));
                 if (claim.policyHead() != null) {
-                    final byte[] scopeKey =
-                            TargetKeyCodec.nativePolicyScope(claim.policyHead().scopeDigest());
+                    final var head = claim.policyHead();
+                    final byte[] scopeKey = TargetKeyCodec.nativePolicyScope(head.scopeDigest());
                     final var nativeScope = TargetNativePolicyScope.decodeForStore(
                             scopeKey,
                             payload(ColumnFamily.META, scopeKey, TargetNativePolicyScope.VALUE_TYPE),
@@ -16259,13 +16260,20 @@ public final class TargetRecordAccounting {
                             payload(ColumnFamily.ID, bindingKey, TargetScheduleBinding.VALUE_TYPE),
                             scope.shard());
                     nativeScope.requireBinding(binding);
-                    final var snapshot = TargetNativePolicySnapshot.decode(payload(
-                            ColumnFamily.META,
-                            TargetKeyCodec.nativePolicySnapshot(
-                                    claim.policyHead().snapshotDigest()),
-                            TargetNativePolicySnapshot.VALUE_TYPE));
+                    final byte[] activationKey = TargetKeyCodec.nativeActivation(head.scopeDigest(), head.generation());
+                    final var activation = TargetNativePolicyControlRecord.decodeForStore(
+                            activationKey,
+                            payload(ColumnFamily.META, activationKey, TargetNativePolicyControlRecord.VALUE_TYPE),
+                            scope.shard(),
+                            lineage);
+                    TargetNativePolicyStoreAuthority.requireOperation(
+                            activation, ControlOperationKind.ACTIVATE_TARGET_NATIVE_POLICY);
+                    activation.mutation().requireAtOrBefore(claim.creation());
+                    final var request = activation.body().request();
+                    final var snapshot = request.snapshot();
                     snapshot.requireScope(nativeScope);
-                    if (!snapshot.headRef(claim.policyHead().oxiaVersion()).equals(claim.policyHead())) {
+                    if (!request.scope().equals(nativeScope)
+                            || !snapshot.headRef(head.oxiaVersion()).equals(head)) {
                         throw new IllegalStateException("Native Claim changes its retained snapshot/head reference");
                     }
                 }
