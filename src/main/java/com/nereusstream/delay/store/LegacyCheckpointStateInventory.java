@@ -1418,6 +1418,10 @@ public final class LegacyCheckpointStateInventory {
         public byte[] canonicalBytes() {
             return Bytes.concat(Bytes.u64be(ordinal), Bytes.u8(family.ordinal()), Bytes.lp32(key), Bytes.lp32(value));
         }
+
+        int canonicalLength() {
+            return Math.addExact(Long.BYTES + 1 + 2 * Integer.BYTES, Math.addExact(key.length, value.length));
+        }
     }
 
     public static final class CompleteView {

@@ -803,71 +803,18 @@ public final class TargetMigrationProcessDriver {
                         plan.oldManifest().resource().manifestSha256())) {
             throw new IllegalStateException("original checkpoint/material no longer matches durable migration C");
         }
-        final var mapping = LegacyMigrationBundle.readCompanion(
+        final var restored = LegacyMigrationBundle.verifyRecoveredCompanions(
+                material,
+                inputs,
+                inputs.bundleLimits(),
+                inputs.immutableObjects(),
+                configuration.maximumRetainedBytes(),
                 plan.mapping().resource(),
-                LegacyMigrationBundle.Section.MAPPING,
-                material,
-                inputs,
-                inputs.bundleLimits(),
-                inputs.immutableObjects());
-        final var custody = LegacyMigrationBundle.readCompanion(
                 plan.custody().resource(),
-                LegacyMigrationBundle.Section.CUSTODY,
-                material,
-                inputs,
-                inputs.bundleLimits(),
-                inputs.immutableObjects());
-        final var conservation = LegacyMigrationBundle.readCompanion(
-                plan.conservation().resource(),
-                LegacyMigrationBundle.Section.CONSERVATION,
-                material,
-                inputs,
-                inputs.bundleLimits(),
-                inputs.immutableObjects());
-        final List<byte[]> expectedMapping = new ArrayList<>();
-        for (var value : material.mappings()) {
-            expectedMapping.add(value.canonicalBytes());
-        }
-        final List<byte[]> expectedCustody = new ArrayList<>();
-        for (var value : material.view().entries()) {
-            expectedCustody.add(Bytes.concat(Bytes.u8(1), value.canonicalBytes()));
-        }
-        for (var value : material.dispositions()) {
-            expectedCustody.add(Bytes.concat(Bytes.u8(2), value.canonicalBytes()));
-        }
-        for (var value : material.entities()) {
-            expectedCustody.add(Bytes.concat(Bytes.u8(3), value.canonicalBytes()));
-        }
-        for (var value : material.externalRecords()) {
-            expectedCustody.add(Bytes.concat(Bytes.u8(4), value.canonicalBytes()));
-        }
-        final var mappingRecords = mapping.records();
-        final var custodyRecords = custody.records();
-        final var conservationRecords = conservation.records();
-        final var expectedConservation = List.of(Bytes.concat(
-                material.baseline().canonicalBytes(),
-                inputs.manifest().manifestSha256(),
-                material.conservation().canonicalBytes()));
-        long buffers = material.retainedBytes();
-        for (var records : List.of(mappingRecords, custodyRecords, conservationRecords)) {
-            for (var bytes : records) {
-                buffers = Math.addExact(buffers, Math.multiplyExact(2L, bytes.length));
-            }
-        }
-        for (var records : List.of(expectedMapping, expectedCustody, expectedConservation)) {
-            for (var bytes : records) {
-                buffers = Math.addExact(buffers, bytes.length);
-            }
-        }
-        if (buffers > configuration.maximumRetainedBytes() || buffers > inputs.retainedBytes()) {
-            throw new IllegalStateException(
-                    "fixed original companions and their comparison buffers exceed the original charged flight");
-        }
-        requireRecords(mappingRecords, expectedMapping);
-        requireRecords(custodyRecords, expectedCustody);
-        requireRecords(conservationRecords, expectedConservation);
+                plan.conservation().resource());
+        current.run();
         bundle = new LegacyMigrationBundle.Sealed(
-                material, mapping.companion(), custody.companion(), conservation.companion());
+                material, restored.mapping(), restored.custody(), restored.conservation());
         legacyCopy = ShardStore.openLegacyCheckpointReplayCopy(
                 graph.config().store(),
                 configuration.scope().shard(),
@@ -940,17 +887,6 @@ public final class TargetMigrationProcessDriver {
         minimumReplayCut = recoveredTargetCut;
         sourceHandoffComplete = true;
         state = State.COMPLETE;
-    }
-
-    private static void requireRecords(List<byte[]> actual, List<byte[]> expected) {
-        if (actual.size() != expected.size()) {
-            throw new IllegalStateException("fixed migration companion changed its complete original records");
-        }
-        for (int index = 0; index < actual.size(); index++) {
-            if (!Arrays.equals(actual.get(index), expected.get(index))) {
-                throw new IllegalStateException("fixed migration companion differs from protected original C material");
-            }
-        }
     }
 
     /** Rebuilds only the old shadow. Persisted Native68 or actual first/POS determines each historical owner. */

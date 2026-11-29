@@ -79,6 +79,12 @@ import java.util.TreeMap;
 public final class LegacyMigrationBundle {
     private static final String SCHEDULED_NO_FUTURE_PROOF_REQUIRED = "SCHEDULED_NO_FUTURE_PROOF_REQUIRED";
     private static final String SCHEDULED_LANE_CONTROL_REQUIRED = "SCHEDULED_ORIGINAL_LANE_CONTROL_MAPPING_REQUIRED";
+    private static final int CHUNK_HEADER_BYTES = Integer.BYTES + 1 + Long.BYTES;
+    private static final long INDEX_PARSE_COPIES = 16;
+    private static final long INDEX_RETAINED_COPIES = 4;
+    private static final long RECORD_ENCODING_COPIES = 4;
+    private static final long DECODED_RECORD_OVERHEAD = 64;
+    private static final long CHUNK_FIXED_SCRATCH = 512;
 
     private LegacyMigrationBundle() {}
 
@@ -485,6 +491,8 @@ public final class LegacyMigrationBundle {
         private final EnumSet<Audit> blockers;
         private final List<String> conflicts;
         private final long retainedBytes;
+        private final long companionRecordBytes;
+        private final int[] largestCompanionRecords;
         private final Map<String, Conversion> conversions;
         private final Map<String, ReservationConversion> reservationConversions;
 
@@ -500,6 +508,8 @@ public final class LegacyMigrationBundle {
                 EnumSet<Audit> blockers,
                 List<String> conflicts,
                 long retainedBytes,
+                long companionRecordBytes,
+                int[] largestCompanionRecords,
                 Map<String, Conversion> conversions,
                 Map<String, ReservationConversion> reservationConversions) {
             this.view = view;
@@ -513,6 +523,8 @@ public final class LegacyMigrationBundle {
             this.blockers = blockers.clone();
             this.conflicts = List.copyOf(conflicts);
             this.retainedBytes = retainedBytes;
+            this.companionRecordBytes = companionRecordBytes;
+            this.largestCompanionRecords = largestCompanionRecords.clone();
             this.conversions = Map.copyOf(conversions);
             this.reservationConversions = Map.copyOf(reservationConversions);
         }
@@ -2040,10 +2052,8 @@ public final class LegacyMigrationBundle {
         for (var entry : material.externalRecords()) {
             custody.add(Bytes.concat(Bytes.u8(4), entry.canonicalBytes()));
         }
-        final List<byte[]> conservation = List.of(Bytes.concat(
-                material.baseline().canonicalBytes(),
-                material.view().manifest().manifestSha256(),
-                material.conservation().canonicalBytes()));
+        final List<byte[]> conservation =
+                List.of(conservationRecord(material.view(), material.baseline(), material.conservation()));
         final var mappingChunks = encodeChunks(Section.MAPPING, mapping, limits);
         final var custodyChunks = encodeChunks(Section.CUSTODY, custody, limits);
         final var conservationChunks = encodeChunks(Section.CONSERVATION, conservation, limits);
@@ -2098,6 +2108,28 @@ public final class LegacyMigrationBundle {
             Held held,
             Limits limits,
             ImmutableObjects objects) {
+        final var index = loadCompanionIndex(manifest, expected, material, held, limits, objects);
+        index.reserveChunks(held, objects);
+        return index.companion();
+    }
+
+    private record LoadedIndex(Companion companion, long maximumBytes) {
+        void reserveChunks(Held held, ImmutableObjects objects) {
+            held.requireCurrent();
+            if (!companion.chunks().isEmpty()) {
+                objects.requireReserved(maximumBytes, companion.chunks().size());
+            }
+            held.requireCurrent();
+        }
+    }
+
+    private static LoadedIndex loadCompanionIndex(
+            CheckpointResource manifest,
+            Section expected,
+            Material material,
+            Held held,
+            Limits limits,
+            ImmutableObjects objects) {
         Objects.requireNonNull(manifest);
         Objects.requireNonNull(expected);
         Objects.requireNonNull(material);
@@ -2127,7 +2159,7 @@ public final class LegacyMigrationBundle {
             throw new IllegalArgumentException("companion record count exceeds finite bound");
         }
         final List<Chunk> chunks = new ArrayList<>();
-        final java.util.Set<String> identities = new java.util.HashSet<>();
+        final java.util.Set<CheckpointResource> identities = new java.util.HashSet<>();
         long maximumBytes = 0;
         while (reader.hasRemaining()) {
             if (chunks.size() == limits.maxChunks()) {
@@ -2151,7 +2183,7 @@ public final class LegacyMigrationBundle {
             if (resource.manifestLength() > limits.maxChunkBytes()
                     || !Arrays.equals(resource.recoveryLineageId(), manifest.recoveryLineageId())
                     || !Arrays.equals(resource.checkpointId(), manifest.checkpointId())
-                    || !identities.add(Bytes.hex(resource.exactResourceCanonicalBytes()))) {
+                    || !identities.add(resource)) {
                 throw new IllegalArgumentException(
                         "fixed companion inventory changed exact object scope or repeated an object");
             }
@@ -2163,10 +2195,153 @@ public final class LegacyMigrationBundle {
                         > held.retainedBytes()) {
             throw new IllegalStateException("original flight has no charged complete companion read buffers");
         }
-        final var companion = new Companion(expected, count, manifest, chunks);
-        objects.requireReserved(maximumBytes, chunks.size());
+        return new LoadedIndex(new Companion(expected, count, manifest, chunks), maximumBytes);
+    }
+
+    /** Original C indices after independent record verification. This grants no migration or replay rights. */
+    public record VerifiedCompanions(Companion mapping, Companion custody, Companion conservation) {}
+
+    public static VerifiedCompanions verifyRecoveredCompanions(
+            Material material,
+            Held held,
+            Limits limits,
+            ImmutableObjects objects,
+            long maximumRetainedBytes,
+            CheckpointResource mapping,
+            CheckpointResource custody,
+            CheckpointResource conservation) {
+        final var manifests = List.of(mapping, custody, conservation);
+        final var indices = new ArrayList<LoadedIndex>(manifests.size());
+        long retained = material.retainedBytes();
+        for (var section : Section.values()) {
+            final var manifest = manifests.get(section.ordinal());
+            // Encoded manifest, Reader and field copies, and resource decode scratch.
+            requireRecoveryBuffers(
+                    Math.addExact(retained, Math.multiplyExact(INDEX_PARSE_COPIES, manifest.manifestLength())),
+                    maximumRetainedBytes,
+                    held);
+            final var index = loadCompanionIndex(manifest, section, material, held, limits, objects);
+            if (index.companion().records() != originalRecordCount(material, section)) {
+                throw new IllegalStateException("fixed migration companion changed its complete original records");
+            }
+            indices.add(index);
+            // Keep decoded resource names/identities, chunk descriptors and list slots charged.
+            retained = Math.addExact(retained, Math.multiplyExact(INDEX_RETAINED_COPIES, manifest.manifestLength()));
+        }
+        long declaredRecordBytes = 0;
+        long peak = retained;
+        for (var loaded : indices) {
+            final var index = loaded.companion();
+            final long comparisonBytes = recoveryComparisonBuffers(material, index.section());
+            for (var chunk : index.chunks()) {
+                final long length = chunk.object().manifestLength();
+                final long payloadBytes = length - CHUNK_HEADER_BYTES - (long) Integer.BYTES * chunk.records();
+                if (payloadBytes < chunk.records()) {
+                    throw new IllegalArgumentException("fixed companion chunk cannot contain its declared records");
+                }
+                declaredRecordBytes = Math.addExact(declaredRecordBytes, payloadBytes);
+                peak = Math.max(peak, recoveryChunkBuffers(retained, comparisonBytes, chunk));
+            }
+        }
+        // Preserve the original complete-record ceiling even though records no longer coexist in memory.
+        final long complete = Math.addExact(
+                Math.addExact(material.retainedBytes(), Math.multiplyExact(2, declaredRecordBytes)),
+                material.companionRecordBytes);
+        requireRecoveryBuffers(Math.max(peak, complete), maximumRetainedBytes, held);
+        for (var loaded : indices) {
+            loaded.reserveChunks(held, objects);
+            final var index = loaded.companion();
+            final long comparisonBytes = recoveryComparisonBuffers(material, index.section());
+            for (int chunkIndex = 0; chunkIndex < index.chunks().size(); chunkIndex++) {
+                final var chunk = index.chunks().get(chunkIndex);
+                final long buffers = recoveryChunkBuffers(retained, comparisonBytes, chunk);
+                requireRecoveryBuffers(buffers, maximumRetainedBytes, held);
+                final var records = readCompanionChunk(index, chunkIndex, held, limits, objects);
+                for (int record = 0; record < records.size(); record++) {
+                    requireRecoveryBuffers(buffers, maximumRetainedBytes, held);
+                    if (!Arrays.equals(
+                            records.get(record),
+                            originalRecord(
+                                    material, index.section(), Math.toIntExact(chunk.firstOrdinal() + record)))) {
+                        throw new IllegalStateException(
+                                "fixed migration companion differs from protected original C material");
+                    }
+                }
+            }
+        }
         held.requireCurrent();
-        return companion;
+        return new VerifiedCompanions(
+                indices.get(0).companion(),
+                indices.get(1).companion(),
+                indices.get(2).companion());
+    }
+
+    private static long recoveryChunkBuffers(long retained, long comparisonBytes, Chunk chunk) {
+        // Raw chunk plus decoded bytes, individual byte arrays and the transient decoded list.
+        final long decoded = Math.addExact(
+                Math.multiplyExact(2, chunk.object().manifestLength()),
+                Math.multiplyExact(DECODED_RECORD_OVERHEAD, chunk.records()));
+        return Math.addExact(Math.addExact(retained, comparisonBytes), Math.addExact(CHUNK_FIXED_SCRATCH, decoded));
+    }
+
+    private static long recoveryComparisonBuffers(Material material, Section section) {
+        return Math.multiplyExact(RECORD_ENCODING_COPIES, material.largestCompanionRecords[section.ordinal()]);
+    }
+
+    private static void requireRecoveryBuffers(long bytes, long maximumRetainedBytes, Held held) {
+        held.requireCurrent();
+        if (bytes > maximumRetainedBytes || bytes > held.retainedBytes()) {
+            throw new IllegalStateException(
+                    "fixed original companions and their comparison buffers exceed the original charged flight");
+        }
+    }
+
+    private static int originalRecordCount(Material material, Section section) {
+        return switch (section) {
+            case MAPPING -> material.mappings().size();
+            case CUSTODY ->
+                Math.addExact(
+                        Math.addExact(
+                                material.view().entries().size(),
+                                material.dispositions().size()),
+                        Math.addExact(
+                                material.entities().size(),
+                                material.externalRecords().size()));
+            case CONSERVATION -> 1;
+        };
+    }
+
+    private static byte[] originalRecord(Material material, Section section, int ordinal) {
+        return switch (section) {
+            case MAPPING -> material.mappings().get(ordinal).canonicalBytes();
+            case CUSTODY -> originalCustodyRecord(material, ordinal);
+            case CONSERVATION -> conservationRecord(material.view(), material.baseline(), material.conservation());
+        };
+    }
+
+    private static byte[] originalCustodyRecord(Material material, int ordinal) {
+        final var entries = material.view().entries();
+        if (ordinal < entries.size()) {
+            return Bytes.concat(Bytes.u8(1), entries.get(ordinal).canonicalBytes());
+        }
+        ordinal -= entries.size();
+        final var dispositions = material.dispositions();
+        if (ordinal < dispositions.size()) {
+            return Bytes.concat(Bytes.u8(2), dispositions.get(ordinal).canonicalBytes());
+        }
+        ordinal -= dispositions.size();
+        final var entities = material.entities();
+        if (ordinal < entities.size()) {
+            return Bytes.concat(Bytes.u8(3), entities.get(ordinal).canonicalBytes());
+        }
+        return Bytes.concat(
+                Bytes.u8(4),
+                material.externalRecords().get(ordinal - entities.size()).canonicalBytes());
+    }
+
+    private static byte[] conservationRecord(
+            LegacyCheckpointStateInventory.CompleteView view, TargetQuotaMutation baseline, Conservation conservation) {
+        return Bytes.concat(baseline.canonicalBytes(), view.manifest().manifestSha256(), conservation.canonicalBytes());
     }
 
     public static LoadedCompanion readCompanion(
@@ -2195,7 +2370,7 @@ public final class LegacyMigrationBundle {
         final var chunk = companion.chunks().get(chunkIndex);
         final byte[] bytes = readExact(objects, chunk.object(), limits.maxChunkBytes());
         final var input = ByteBuffer.wrap(bytes);
-        if (input.remaining() < 13
+        if (input.remaining() < CHUNK_HEADER_BYTES
                 || input.getInt() != 1
                 || Byte.toUnsignedInt(input.get()) != companion.section().ordinal() + 1
                 || input.getLong() != chunk.firstOrdinal()) {
@@ -2639,24 +2814,46 @@ public final class LegacyMigrationBundle {
                 convertedReservedBytes,
                 reservedBytes - convertedReservedBytes);
         long retained = view.inventory().scannedBytes();
+        final int conservationLength = conservationRecord(view, baseline, conservation).length;
+        int largestCustodyRecord = 0;
+        int largestMappingRecord = 0;
+        long companionRecordBytes = conservationLength;
+        for (var original : view.entries()) {
+            final int length = Math.addExact(1, original.canonicalLength());
+            companionRecordBytes = Math.addExact(companionRecordBytes, length);
+            largestCustodyRecord = Math.max(largestCustodyRecord, length);
+        }
         for (var row : proposed.values()) {
             retained = Math.addExact(retained, row.canonicalBytes().length);
         }
         for (var mapping : mappings) {
-            retained = Math.addExact(retained, mapping.canonicalBytes().length);
+            final int length = mapping.canonicalBytes().length;
+            retained = Math.addExact(retained, length);
+            companionRecordBytes = Math.addExact(companionRecordBytes, length);
+            largestMappingRecord = Math.max(largestMappingRecord, length);
         }
         for (var record : external) {
-            retained = Math.addExact(retained, record.canonicalBytes().length);
+            final int length = Math.addExact(1, record.canonicalBytes().length);
+            retained = Math.addExact(retained, length - 1);
+            companionRecordBytes = Math.addExact(companionRecordBytes, length);
+            largestCustodyRecord = Math.max(largestCustodyRecord, length);
         }
         for (var entity : entities) {
-            retained = Math.addExact(retained, entity.canonicalBytes().length);
+            final int length = Math.addExact(1, entity.canonicalBytes().length);
+            retained = Math.addExact(retained, length - 1);
+            companionRecordBytes = Math.addExact(companionRecordBytes, length);
+            largestCustodyRecord = Math.max(largestCustodyRecord, length);
         }
         for (var disposition : dispositions) {
-            retained = Math.addExact(retained, disposition.canonicalBytes().length);
+            final int length = Math.addExact(1, disposition.canonicalBytes().length);
+            retained = Math.addExact(retained, length - 1);
+            companionRecordBytes = Math.addExact(companionRecordBytes, length);
+            largestCustodyRecord = Math.max(largestCustodyRecord, length);
         }
         if (retained > limits.maxRetainedBytes() || retained > held.retainedBytes()) {
             throw new IllegalStateException("migration material exceeds the original flight's reserved retained bytes");
         }
+        final int[] largestCompanionRecords = {largestMappingRecord, largestCustodyRecord, conservationLength};
         final var provisional = new Material(
                 view,
                 baseline,
@@ -2669,6 +2866,8 @@ public final class LegacyMigrationBundle {
                 blockers,
                 conflicts,
                 retained,
+                companionRecordBytes,
+                largestCompanionRecords,
                 conversions,
                 reservationConversions);
         audit(() -> held.requireConservation(provisional), blockers, Audit.CONSERVATION_NOT_AUDITED);
@@ -2685,6 +2884,8 @@ public final class LegacyMigrationBundle {
                 blockers,
                 conflicts,
                 retained,
+                companionRecordBytes,
+                largestCompanionRecords,
                 conversions,
                 reservationConversions);
     }
@@ -2859,6 +3060,8 @@ public final class LegacyMigrationBundle {
                 material.blockers,
                 material.conflicts,
                 retained,
+                material.companionRecordBytes,
+                material.largestCompanionRecords,
                 material.conversions,
                 material.reservationConversions);
         held.requireConservation(result);
