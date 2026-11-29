@@ -10,30 +10,60 @@ import com.nereusstream.delay.ownership.ReplayTurnBudget;
 import com.nereusstream.delay.ownership.SourceAssignment;
 import com.nereusstream.delay.ownership.SourceRecordConsumer;
 import com.nereusstream.delay.ownership.SourceReplayEntry;
+import com.nereusstream.delay.ownership.SourceReplayOutcome;
 import com.nereusstream.delay.ownership.SourceReplayRecord;
 import com.nereusstream.delay.ownership.SourceReplaySuccessor;
+import com.nereusstream.delay.protocol.AdapterMetadata;
+import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
+import com.nereusstream.delay.protocol.CanonicalProtobuf;
+import com.nereusstream.delay.protocol.CanonicalScheduleIntent;
+import com.nereusstream.delay.protocol.CapacityVector;
+import com.nereusstream.delay.protocol.CheckpointResource;
+import com.nereusstream.delay.protocol.CommandCodec;
+import com.nereusstream.delay.protocol.ControlReason;
+import com.nereusstream.delay.protocol.ControlReasonKind;
+import com.nereusstream.delay.protocol.ControlRef;
 import com.nereusstream.delay.protocol.DelayMessageId;
+import com.nereusstream.delay.protocol.DeliveryMode;
 import com.nereusstream.delay.protocol.DestinationLaneId;
 import com.nereusstream.delay.protocol.KafkaActivationBarrier;
+import com.nereusstream.delay.protocol.KafkaMetadata;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
+import com.nereusstream.delay.protocol.LaneControlTarget;
+import com.nereusstream.delay.protocol.LaneRecordEnvelope;
 import com.nereusstream.delay.protocol.NativeDeliveryPolicy;
 import com.nereusstream.delay.protocol.OrderingMode;
 import com.nereusstream.delay.protocol.OwnerIdentity;
+import com.nereusstream.delay.protocol.PayloadReservationReceipt;
+import com.nereusstream.delay.protocol.PrepareLargeScheduleBody;
 import com.nereusstream.delay.protocol.PreparedCommand;
+import com.nereusstream.delay.protocol.ProfileKind;
+import com.nereusstream.delay.protocol.ProfileRef;
+import com.nereusstream.delay.protocol.ProtocolTestFixtures;
 import com.nereusstream.delay.protocol.PublishAdmissionBody;
 import com.nereusstream.delay.protocol.PublishAdmissionBodyTest;
+import com.nereusstream.delay.protocol.RetryPolicyRef;
 import com.nereusstream.delay.protocol.RouteIncarnation;
+import com.nereusstream.delay.protocol.ScheduleBinding;
 import com.nereusstream.delay.protocol.ShardId;
+import com.nereusstream.delay.protocol.ShardSubject;
+import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.StableCode;
+import com.nereusstream.delay.protocol.SystemMutation;
+import com.nereusstream.delay.protocol.SystemMutationType;
+import com.nereusstream.delay.protocol.TargetQuotaMutation;
+import com.nereusstream.delay.runtime.AdmissionGate;
 import com.nereusstream.delay.runtime.DelayShard;
 import com.nereusstream.delay.runtime.DelayShardConfig;
 import com.nereusstream.delay.runtime.GenerationAggregateState;
 import com.nereusstream.delay.runtime.GenerationRuntimeIndex;
 import com.nereusstream.delay.runtime.MessageRecord;
 import com.nereusstream.delay.runtime.MessageStatus;
+import com.nereusstream.delay.runtime.PayloadReservation;
 import com.nereusstream.delay.runtime.PublishAttemptLedger;
 import com.nereusstream.delay.runtime.RetiredMessageIdentityRecord;
+import com.nereusstream.delay.runtime.ScheduleResolver;
 import com.nereusstream.delay.runtime.TerminalGenerationRecord;
 import com.nereusstream.delay.runtime.TimelineEntry;
 import com.nereusstream.delay.runtime.TimelineWorkKind;
@@ -50,6 +80,8 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.rocksdb.ColumnFamilyDescriptor;
 import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.ColumnFamilyOptions;
@@ -62,6 +94,325 @@ import org.rocksdb.RocksDBException;
 class LegacyCheckpointImageInspectorTest {
     @TempDir
     Path tempDir;
+
+    @ParameterizedTest
+    @EnumSource(PendingLane.class)
+    void pendingOrdinaryMessageWithoutConversionProofBlocksMigrationMaterial(PendingLane control) throws Exception {
+        final var shard = new ShardId(RouteIncarnation.random(), 0);
+        final var config = ShardStoreConfig.defaults(tempDir.resolve("pending-store"));
+        final var image = tempDir.resolve("pending-checkpoint");
+        final var checkpointId = bytes(16, 21);
+        final var destination =
+                new ProfileRef(Bytes.utf8("pending-destination"), 1, bytes(32, 22), ProfileKind.DESTINATION);
+        final var capability =
+                new ProfileRef(Bytes.utf8("pending-capability"), 1, bytes(32, 23), ProfileKind.DELIVERY_CAPABILITY);
+        final var tuple =
+                ProtocolTestFixtures.canonicalKafkaLaneTuple(destination, capability, OrderingMode.BEST_EFFORT);
+        final var lane = DestinationLaneId.derive(tuple);
+        final long now = System.currentTimeMillis();
+        final var intent = CanonicalScheduleIntent.create(
+                destination,
+                new RetryPolicyRef(Bytes.utf8("pending-retry"), 1, bytes(32, 24)),
+                now + 1_000,
+                now + 10_000,
+                DeliveryMode.MANAGED,
+                OrderingMode.BEST_EFFORT,
+                new byte[0],
+                Bytes.utf8("still needs delivery"),
+                null,
+                AdapterMetadata.kafka(new KafkaMetadata(null, List.of())),
+                null,
+                null);
+        final var command = PreparedCommand.schedule(shard, intent, now + 20_000);
+        final var source = new KafkaSourcePosition(shard, "pending-origin", UUID.randomUUID(), 1, null, now);
+        final var resolver = new ScheduleResolver() {
+            @Override
+            public ResolvedSchedule resolveSchedule(
+                    ShardId actualShard,
+                    DelayMessageId actualMessage,
+                    CanonicalScheduleIntent actualIntent,
+                    SourcePosition actualSource) {
+                assertEquals(shard, actualShard);
+                assertEquals(command.delayMessageId(), actualMessage);
+                assertEquals(destination, actualIntent.profile());
+                assertArrayEquals(source.canonicalBytes(), actualSource.canonicalBytes());
+                return new ResolvedSchedule(lane, tuple, actualIntent.inlinePayload(), null);
+            }
+
+            @Override
+            public ResolvedPrepare resolvePrepare(
+                    ShardId actualShard,
+                    DelayMessageId actualMessage,
+                    PrepareLargeScheduleBody body,
+                    SourcePosition actualSource) {
+                throw new AssertionError("fixture only applies a Schedule");
+            }
+        };
+        final CheckpointManifest manifest;
+        final KafkaSourcePosition cut;
+        final byte[] lastFrame;
+        try (var resources = new SharedRocksDbResources(config);
+                var store = ShardStore.open(config, shard, resources)) {
+            final var applier = new DelayShard(store, DelayShardConfig.defaults(), null, null, resolver);
+            assertEquals(StableCode.SCHEDULED, applier.apply(command, source).stableCode());
+            assertEquals(
+                    MessageStatus.SCHEDULED,
+                    applier.getMessage(command.delayMessageId()).status());
+            assertArrayEquals(
+                    tuple, applier.getScheduleBinding(command.delayMessageId()).canonicalLaneTuple());
+            assertEquals(AdmissionGate.OPEN, applier.getLane(lane).admissionGate());
+            if (control == PendingLane.PAUSED) {
+                // Exercise signed Pause on the supported legacy Lane representation with the same persisted identity.
+                final var legacyLane = applier.getLane(lane);
+                store.write(batch -> batch.putValue(
+                        ColumnFamily.META,
+                        2,
+                        KeyCodec.metaLane(lane),
+                        LaneRecordEnvelope.active(legacyLane.encode()).canonicalBytes()));
+                cut = new KafkaSourcePosition(
+                        shard, source.authenticatedClusterId(), source.nativeTopicUuid(), 2, null, now + 1);
+                lastFrame = pauseLane(applier, lane, cut, now + 20_000);
+                assertEquals(AdmissionGate.ADMIN_PAUSED, applier.getLane(lane).admissionGate());
+                assertEquals(
+                        MessageStatus.SCHEDULED,
+                        applier.getMessage(command.delayMessageId()).status());
+            } else {
+                cut = source;
+                lastFrame = CommandCodec.encodeFrame(command);
+            }
+            if (control == PendingLane.MISSING) {
+                store.write(batch -> batch.delete(ColumnFamily.META, KeyCodec.metaLane(lane)));
+            }
+            store.createCheckpoint(image, checkpointId);
+            manifest = manifestFor(image, shard, store, checkpointId, cut);
+        }
+        final var view = LegacyCheckpointStateInventory.inspectComplete(
+                image,
+                shard,
+                manifest,
+                finiteLimits(),
+                new LegacyCheckpointStateInventory.ReadLimits(1_024, 1 << 20, 60_000_000_000L));
+        final var mapping = new LegacyMigrationBundle.LaneMapping(
+                tuple, bytes(32, 25), bytes(32, 26), new TargetKeyCodec.Domain(0, 1), bytes(16, 27), bytes(32, 28));
+        final var limits = new LegacyMigrationBundle.Limits(1_024, 1 << 20, 1 << 16, 128);
+        try (var held = new MissingMessageNoFuture(view, command, cut, Bytes.sha256(lastFrame), mapping)) {
+            final var material = LegacyMigrationBundle.prepare(view, held, limits);
+            final var entity = material.entities().getFirst();
+            assertEquals(command.delayMessageId(), entity.messageId());
+            assertEquals(MessageStatus.SCHEDULED, entity.status());
+            assertEquals(LegacyMigrationBundle.Disposition.RETAINED_LEGACY, entity.disposition());
+            assertEquals(1, material.conservation().legacyMessages());
+            assertTrue(material.targetRows().isEmpty());
+            final String reason = control == PendingLane.OPEN
+                    ? "SCHEDULED_NO_FUTURE_PROOF_REQUIRED"
+                    : "SCHEDULED_ORIGINAL_LANE_CONTROL_MAPPING_REQUIRED";
+            final String expectedConflict =
+                    reason + ":" + Bytes.hex(Bytes.sha256(KeyCodec.idMessage(command.delayMessageId())));
+            assertTrue(material.conflicts().contains(expectedConflict), () -> material.conflicts()
+                    .toString());
+            assertEquals(control == PendingLane.OPEN ? 1 : 0, held.messageChecks);
+            assertEquals(reason, entity.reason());
+            assertEquals(
+                    new LegacyMigrationBundle.RowDisposition(entity.originalOrdinal(), entity.disposition(), reason),
+                    material.dispositions().get(Math.toIntExact(entity.originalOrdinal())));
+            assertEquals("BLOCKED", material.summary());
+            assertTrue(material.blockers().contains(LegacyMigrationBundle.Audit.COMPLETE_STATE_MAPPING_NOT_AUDITED));
+            assertTrue(
+                    material.blockers().contains(LegacyMigrationBundle.Audit.EXTERNAL_LEGACY_OBLIGATIONS_NOT_AUDITED));
+            assertTrue(material.blockers().contains(LegacyMigrationBundle.Audit.CONSERVATION_NOT_AUDITED));
+            final var unavailableObjects = new LegacyMigrationBundle.ImmutableObjects() {
+                @Override
+                public void requireReserved(long maximumEncodedBytes, int maximumObjects) {
+                    throw new AssertionError("blocked material reached object reservation");
+                }
+
+                @Override
+                public CheckpointResource put(
+                        LegacyMigrationBundle.Section section, int chunk, boolean isManifest, byte[] exactBytes) {
+                    throw new AssertionError("blocked material reached object publication");
+                }
+
+                @Override
+                public byte[] readExact(CheckpointResource object, int maximumBytes) {
+                    throw new AssertionError("blocked material reached object readback");
+                }
+            };
+            assertEquals(
+                    "blocked material cannot be sealed for migration",
+                    assertThrows(
+                                    IllegalStateException.class,
+                                    () -> LegacyMigrationBundle.seal(material, held, limits, unavailableObjects))
+                            .getMessage());
+        }
+    }
+
+    private enum PendingLane {
+        OPEN,
+        PAUSED,
+        MISSING
+    }
+
+    private static byte[] pauseLane(
+            DelayShard applier, DestinationLaneId lane, KafkaSourcePosition position, long retryUntil)
+            throws Exception {
+        final var before = applier.getLane(lane);
+        final var target = new LaneControlTarget(lane.bytes(), before.laneIncarnation(), before.laneControlVersion());
+        final var ref = new ControlRef(bytes(32, 29), bytes(32, 30), 1);
+        final var author = AuthorIdentity.control(bytes(32, 31), bytes(32, 32), bytes(32, 33));
+        final var reason = new ControlReason(ControlReasonKind.OPERATOR_REQUEST, null, null);
+        final int pause = 8;
+        final byte[] branch = CanonicalProtobuf.message(out -> {
+            CanonicalProtobuf.bytes(out, 1, target.canonicalBytes());
+            CanonicalProtobuf.bytes(out, 2, reason.canonicalBytes());
+        });
+        final byte[] body = CanonicalProtobuf.message(out -> {
+            CanonicalProtobuf.bytes(out, 1, new ShardSubject(position.shardId()).canonicalBytes());
+            CanonicalProtobuf.uint32(out, 2, SystemMutationType.APPLY_SHARD_CONTROL.wireValue());
+            CanonicalProtobuf.int64(out, 3, retryUntil);
+            CanonicalProtobuf.bytes(out, 10, ref.canonicalBytes());
+            CanonicalProtobuf.uint32(out, 11, pause);
+            CanonicalProtobuf.uint32(out, 12, 1);
+            CanonicalProtobuf.bytes(out, 13, bytes(32, 34));
+            CanonicalProtobuf.int64(out, 14, before.laneControlVersion());
+            CanonicalProtobuf.bytes(
+                    out, 15, CanonicalProtobuf.message(payload -> CanonicalProtobuf.bytes(payload, pause, branch)));
+        });
+        final var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        final var command = SystemMutation.signed(
+                position.shardId(),
+                SystemMutationType.APPLY_SHARD_CONTROL,
+                retryUntil,
+                ref.logicalOperationIdentity(pause),
+                body,
+                author.canonicalBytes(),
+                1,
+                key.getPrivate());
+        assertEquals(
+                StableCode.OK,
+                applier.applySystemMutation(command, position, key.getPublic()).stableCode());
+        return command.encodeFrame();
+    }
+
+    /** Supplies only this test's exact view and Lane mapping. External custody and conservation remain unavailable. */
+    private static final class MissingMessageNoFuture implements LegacyMigrationBundle.Held {
+        private final LegacyCheckpointStateInventory.CompleteView view;
+        private final PreparedCommand command;
+        private final KafkaSourcePosition source;
+        private final byte[] frameSha256;
+        private final LegacyMigrationBundle.LaneMapping mapping;
+        private boolean open = true;
+        private int messageChecks;
+
+        private MissingMessageNoFuture(
+                LegacyCheckpointStateInventory.CompleteView view,
+                PreparedCommand command,
+                KafkaSourcePosition source,
+                byte[] frameSha256,
+                LegacyMigrationBundle.LaneMapping mapping) {
+            this.view = view;
+            this.command = command;
+            this.source = source;
+            this.frameSha256 = frameSha256;
+            this.mapping = mapping;
+        }
+
+        @Override
+        public void requireCurrent() {
+            assertTrue(open);
+        }
+
+        @Override
+        public long retainedBytes() {
+            return 1 << 20;
+        }
+
+        @Override
+        public TargetQuotaMutation baseline(LegacyCheckpointStateInventory.CompleteView actual) {
+            assertTrue(view == actual);
+            return new TargetQuotaMutation(view.manifest().shardMutationSequence(), source, frameSha256);
+        }
+
+        @Override
+        public List<LegacyMigrationBundle.LaneMapping> mappings() {
+            return List.of(mapping);
+        }
+
+        @Override
+        public List<LegacyMigrationBundle.ExternalRecord> externalRecords() {
+            return List.of();
+        }
+
+        @Override
+        public void requireClosedWriterDomain(
+                LegacyCheckpointStateInventory.CompleteView actual,
+                List<LegacyMigrationBundle.LaneMapping> actualMappings) {
+            // Model a successful domain-level audit so that the real planner reaches the separate message check.
+            assertTrue(view == actual);
+            assertEquals(List.of(mapping), actualMappings);
+        }
+
+        @Override
+        public void requireLegacyCustody(
+                LegacyCheckpointStateInventory.CompleteView actual,
+                List<LegacyMigrationBundle.ExternalRecord> records) {
+            throw new LegacyMigrationBundle.AuditUnavailable("no original external custody in this test");
+        }
+
+        @Override
+        public boolean noFuture(DelayMessageId id, MessageRecord message, ScheduleBinding binding) {
+            assertEquals(command.delayMessageId(), id);
+            assertEquals(MessageStatus.SCHEDULED, message.status());
+            assertArrayEquals(command.canonicalBody(), binding.canonicalBody());
+            messageChecks++;
+            return false;
+        }
+
+        @Override
+        public LegacyMigrationBundle.Conversion conversion(
+                DelayMessageId id,
+                MessageRecord message,
+                ScheduleBinding binding,
+                LegacyMigrationBundle.LaneMapping candidateMapping) {
+            throw new AssertionError("conversion preceded the message noFuture proof");
+        }
+
+        @Override
+        public LegacyMigrationBundle.ReservationConversion reservation(
+                PayloadReservation original,
+                ScheduleBinding binding,
+                LegacyMigrationBundle.LaneMapping candidateMapping) {
+            throw new AssertionError("fixture has no reservation");
+        }
+
+        @Override
+        public void requireReservationCustody(PayloadReservation original, PayloadReservationReceipt exactReceipt) {
+            throw new AssertionError("fixture has no reservation");
+        }
+
+        @Override
+        public void requireConservation(LegacyMigrationBundle.Material material) {
+            throw new LegacyMigrationBundle.AuditUnavailable("no independent conservation proof in this test");
+        }
+
+        @Override
+        public void requirePrefixEvidence(
+                SourceReplayEntry original,
+                SourceReplayOutcome outcome,
+                LegacyCheckpointStateInventory.LiveView actualAfter) {
+            throw new AssertionError("fixture only prepares baseline material");
+        }
+
+        @Override
+        public CapacityVector retainedLegacyCharge(
+                DelayMessageId id, LegacyCheckpointStateInventory.LiveView actualAfter) {
+            throw new AssertionError("fixture only prepares baseline material");
+        }
+
+        @Override
+        public void close() {
+            open = false;
+        }
+    }
 
     @Test
     void verifiesFormatOneCheckpointIdentityAndLeavesTheImageUnchanged() throws Exception {

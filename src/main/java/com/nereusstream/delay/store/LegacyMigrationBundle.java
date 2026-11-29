@@ -77,6 +77,9 @@ import java.util.TreeMap;
 
 /** Finite migration material. Neither construction nor publication activates a Store or retires custody. */
 public final class LegacyMigrationBundle {
+    private static final String SCHEDULED_NO_FUTURE_PROOF_REQUIRED = "SCHEDULED_NO_FUTURE_PROOF_REQUIRED";
+    private static final String SCHEDULED_LANE_CONTROL_REQUIRED = "SCHEDULED_ORIGINAL_LANE_CONTROL_MAPPING_REQUIRED";
+
     private LegacyMigrationBundle() {}
 
     /**
@@ -838,6 +841,16 @@ public final class LegacyMigrationBundle {
         }
     }
 
+    private static boolean hasNoLegacyObligations(
+            List<LegacyCheckpointStateInventory.RawEntry> entries, SourcePosition frontier, DelayMessageId id) {
+        try {
+            requireNoLegacyObligations(entries, frontier, id);
+            return true;
+        } catch (AuditUnavailable outstanding) {
+            return false;
+        }
+    }
+
     private static void qualifyImportedSummaries(
             LegacyCheckpointStateInventory.LiveView complete,
             Map<String, TargetRow> rows,
@@ -1494,8 +1507,8 @@ public final class LegacyMigrationBundle {
         final var tail = publish(material, held, objects, limits, Section.CUSTODY, evidence.size(), rawChunks);
         final var byLane = mappingIndex(material.mappings());
         final var unresolvedStrict = unresolvedStrictLanes(after.entries());
+        final var controls = laneControls(after.entries());
         final Map<String, LegacyCheckpointStateInventory.RawEntry> bindings = new HashMap<>();
-        final Map<String, AdmissionGate> gates = new HashMap<>();
         final Map<String, LegacyCheckpointStateInventory.RawEntry> current = new TreeMap<>();
         for (var row : after.entries()) {
             if (row.family() == ColumnFamily.ID && kind(row.key(), 4)) {
@@ -1508,14 +1521,6 @@ public final class LegacyMigrationBundle {
             } else if (row.family() == ColumnFamily.META && kind(row.key(), 2)) {
                 final var lane = new DestinationLaneId(Arrays.copyOfRange(row.key(), 2, row.key().length));
                 requireMapping(byLane, lane, null);
-                final var envelope = LaneRecordEnvelope.decode(
-                        ValueEnvelope.decodeAny(row.value()).payload());
-                final AdmissionGate gate = !envelope.isActive()
-                        ? AdmissionGate.CLOSED
-                        : envelope.typedActiveState().isPresent()
-                                ? envelope.activeState().admissionGate()
-                                : LaneRecord.decode(envelope.activeStateBytes()).admissionGate();
-                gates.put(Bytes.hex(lane.bytes()), gate);
             }
         }
         final var desired = new TreeMap<String, TargetRow>();
@@ -1547,20 +1552,20 @@ public final class LegacyMigrationBundle {
                             ValueEnvelope.decode(bindingRow.value(), 4).payload());
             final byte[] guardRaw =
                     value(actual.value().rows(), ColumnFamily.META, TargetMigrationCustodyGuard.keyFor(id));
+            final var control =
+                    retiredIdentity ? null : controls.get(Bytes.hex(old.laneId().bytes()));
+            final var gate = control == null ? AdmissionGate.ABSENT : control.gate();
             boolean imported = false;
             if (!retiredIdentity
                     && old.orderingMode() == OrderingMode.DELIVERY_TIME_FIFO
-                    && (unresolvedStrict.contains(Bytes.hex(old.laneId().bytes()))
-                            || gates.get(Bytes.hex(old.laneId().bytes())) != AdmissionGate.OPEN)) {
+                    && (unresolvedStrict.contains(Bytes.hex(old.laneId().bytes())) || gate != AdmissionGate.OPEN)) {
                 throw new IllegalStateException(
                         "actual old strict barrier/control scope cannot be expressed by this prefix mapping");
             }
-            if (!retiredIdentity
-                    && safeShape(old)
-                    && binding != null
-                    && guardRaw == null
-                    && gates.get(Bytes.hex(old.laneId().bytes())) == AdmissionGate.OPEN
-                    && held.noFuture(id, old, binding)) {
+            final boolean unguardedScheduled = !retiredIdentity && safeShape(old) && guardRaw == null;
+            final boolean conversionEligible = unguardedScheduled && gate == AdmissionGate.OPEN;
+            final boolean noFuture = conversionEligible && binding != null && held.noFuture(id, old, binding);
+            if (noFuture) {
                 final var mapping = requireMapping(byLane, old.laneId(), binding.canonicalLaneTuple());
                 final var spec = held.conversion(id, old, binding, mapping);
                 if (spec != null) {
@@ -1663,6 +1668,22 @@ public final class LegacyMigrationBundle {
                                 + "strand it in custody"));
             }
             if (!imported) {
+                if (unguardedScheduled
+                        && (conversionEligible || requiresScheduledLaneMapping(gate))
+                        && hasNoLegacyObligations(after.entries(), after.applied(), id)) {
+                    final String reason;
+                    if (!conversionEligible) {
+                        reason = SCHEDULED_LANE_CONTROL_REQUIRED;
+                    } else if (binding == null) {
+                        reason = "SCHEDULED_ORIGINAL_BINDING_REQUIRED";
+                    } else if (!noFuture) {
+                        reason = SCHEDULED_NO_FUTURE_PROOF_REQUIRED;
+                    } else {
+                        reason = "SCHEDULED_ORIGINAL_BINDING_PAYLOAD_AUTHORITY_REQUIRED";
+                    }
+                    // Raw custody preserves evidence. Without a successful projection, keep the Source entry pending.
+                    throw new AuditUnavailable(scheduledConflict(reason, row.key()));
+                }
                 retained.add(new RetainedEntity(
                         id,
                         old == null ? 0 : old.generation(),
@@ -2397,10 +2418,9 @@ public final class LegacyMigrationBundle {
                 final LaneMapping mapping = old.laneId() == null ? null : requireMapping(byLane, old.laneId(), null);
                 final boolean strict = old.orderingMode() == OrderingMode.DELIVERY_TIME_FIFO;
                 final var laneControl = oldControls.get(Bytes.hex(old.laneId().bytes()));
+                final var gate = laneControl == null ? AdmissionGate.ABSENT : laneControl.gate();
                 final boolean strictMappable = !strict
                         || mapping.orderingDomain() != null
-                                && laneControl != null
-                                && laneControl.gate() == AdmissionGate.OPEN
                                 && !strictBarriers.contains(
                                         Bytes.hex(old.laneId().bytes()));
                 final long length = old.payloadReference() == null
@@ -2408,11 +2428,13 @@ public final class LegacyMigrationBundle {
                         : old.payloadReference().length();
                 messageCount++;
                 payloadBytes = Math.addExact(payloadBytes, length);
-                if (!blockers.contains(Audit.FENCED_MAINTENANCE_AUTHORITY_NOT_AUDITED)
+                final boolean scheduled = safeShape(old);
+                final boolean conversionEligible = !blockers.contains(Audit.FENCED_MAINTENANCE_AUTHORITY_NOT_AUDITED)
                         && strictMappable
-                        && safeShape(old)
-                        && binding != null
-                        && held.noFuture(id, old, binding)) {
+                        && scheduled
+                        && gate == AdmissionGate.OPEN
+                        && binding != null;
+                if (conversionEligible && held.noFuture(id, old, binding)) {
                     Conversion conversion;
                     if (binding.commandType() == com.nereusstream.delay.protocol.CommandType.PREPARE_LARGE_SCHEDULE) {
                         final var committed = old.payloadReference() == null
@@ -2459,6 +2481,10 @@ public final class LegacyMigrationBundle {
                         conflicts.add(
                                 "SCHEDULED_ORIGINAL_BINDING_PAYLOAD_AUTHORITY_REQUIRED:" + Bytes.hex(entry.key()));
                     }
+                } else if ((conversionEligible || !strict && scheduled && requiresScheduledLaneMapping(gate))
+                        && hasNoLegacyObligations(view.entries(), baseline.source(), id)) {
+                    reason = conversionEligible ? SCHEDULED_NO_FUTURE_PROOF_REQUIRED : SCHEDULED_LANE_CONTROL_REQUIRED;
+                    conflicts.add(scheduledConflict(reason, entry.key()));
                 } else {
                     reason = "ORIGINAL_STATE_OR_NO_FUTURE_REQUIRES_LEGACY_CUSTODY";
                 }
@@ -2842,6 +2868,15 @@ public final class LegacyMigrationBundle {
                 && message.retryEligibilityAtEpochMs() == message.deliverAtEpochMs();
     }
 
+    private static String scheduledConflict(String reason, byte[] key) {
+        return reason + ":" + Bytes.hex(Bytes.sha256(key));
+    }
+
+    private static boolean requiresScheduledLaneMapping(AdmissionGate gate) {
+        // An administrative Pause can resume. Retaining raw state alone cannot preserve that path.
+        return gate == AdmissionGate.ABSENT || gate == AdmissionGate.ADMIN_PAUSED;
+    }
+
     private static TargetMessageRecord convert(
             DelayMessageId id,
             MessageRecord old,
@@ -3166,8 +3201,11 @@ public final class LegacyMigrationBundle {
                         ValueEnvelope.decodeAny(row.value()).payload());
                 final LaneControl control;
                 if (!envelope.isActive()) {
-                    control = new LaneControl(
-                            AdmissionGate.CLOSED, envelope.terminalGuard().laneControlVersion(), 0);
+                    final var guard = envelope.terminalGuard();
+                    if (!guard.laneId().equals(lane)) {
+                        throw new IllegalArgumentException("terminal Lane control key/value differs");
+                    }
+                    control = new LaneControl(AdmissionGate.RETIRED, guard.laneControlVersion(), 0);
                 } else if (envelope.typedActiveState().isPresent()) {
                     final var active = envelope.activeState();
                     if (!active.laneId().equals(lane)) {

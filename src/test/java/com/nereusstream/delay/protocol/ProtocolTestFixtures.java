@@ -73,6 +73,11 @@ public final class ProtocolTestFixtures {
 
     /** Builds the Registry-shaped Kafka Lane tuple used by typed Lane tests. */
     public static byte[] canonicalKafkaLaneTuple(final ProfileRef destination, final ProfileRef capability) {
+        return canonicalKafkaLaneTuple(destination, capability, OrderingMode.DELIVERY_TIME_FIFO);
+    }
+
+    public static byte[] canonicalKafkaLaneTuple(
+            final ProfileRef destination, final ProfileRef capability, final OrderingMode ordering) {
         final byte[] topicUuid = uuidBytes(UUID.nameUUIDFromBytes(Bytes.utf8("fixture-lane-topic")));
         return Bytes.concat(
                 Bytes.sha256(Bytes.utf8("fixture-tenant-routing-scope")),
@@ -88,8 +93,9 @@ public final class ProtocolTestFixtures {
                 Bytes.lp32(capability.profileId()),
                 Bytes.u64beBits(capability.version()),
                 capability.semanticHash(),
-                Bytes.u8(1),
-                Bytes.sha256(Bytes.utf8("fixture-ordering-domain")));
+                ordering == OrderingMode.DELIVERY_TIME_FIFO
+                        ? Bytes.concat(Bytes.u8(1), Bytes.sha256(Bytes.utf8("fixture-ordering-domain")))
+                        : Bytes.concat(Bytes.u8(2), Bytes.u32be(0)));
     }
 
     private static byte[] channelFieldsThrough13(
