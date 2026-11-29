@@ -1,0 +1,22 @@
+# C3/D3 ordinary DRR credit followed by a durable Claim
+
+Runtime: macOS 14.8.9 arm64, Amazon Corretto 21.0.10.
+Production source: d180830aab0a39ebfb87c41d8f80869533f8de88.
+Command:
+./gradlew test --tests 'com.nereusstream.delay.runtime.TargetStoreFairnessTest' --no-daemon --max-workers=1 --console=plain
+
+Result: JUnit 1 test, 0 skipped, 0 failures, 0 errors. BUILD SUCCESSFUL in 19s in the scoped style and test invocation.
+quantum=32, cost=64, charged_execution_bytes=30, source_sequence_delta=0
+CREDIT_WAIT, visits=1, claims=0, native_writes=0, successful_writes=0, native_sequence_delta=0
+NORMAL, visits=1, claims=1, native_writes=1, successful_writes=1, native_sequence_delta=9
+
+Both turns read the same due head from one format-2 RocksDB Store using the production queue reader and cost probe. One DRR instance schedules both turns. The subsequent Claim uses the production Store prepare/commit path. Readback verifies CLAIMED, the exact INFLIGHT identity and charge, DUE/head removal, both quota levels, and the original Source frontier. The RocksDB sequence increment is recorded separately from native WriteBatch calls.
+The fixed Shard membership, Source positions, Owner and storage guards are local test inputs. This run measures one due head and does not exercise configured Host, a Broker, comparative L-axis fairness, or sustained service.
+
+SHA-256 of measured test and production entry points:
+56240fae4872ae22974a6e68d9dc336fd92c6fab15dba4d3bb305a1babef1082  src/test/java/com/nereusstream/delay/ownership/TargetWorkerOrdinaryDrrTestBridge.java
+0ac0175fc778a62a4de56b7ea5d9ecb8ecede2b444e6d679a08270f75e0d74ed  src/test/java/com/nereusstream/delay/runtime/TargetStoreFairnessTest.java
+155cfe55a6ea119fe4d91c98903bdfc9c2a9cadf257cb13e7237113c1ba8dfb3  src/main/java/com/nereusstream/delay/ownership/TargetWorkerOrdinaryDrr.java
+04c4e86ee9040ad45a169d437620738d2514de3c18172ba19a02a1fa3826eb11  src/main/java/com/nereusstream/delay/runtime/TargetHeadCostProbe.java
+05fb82761a0563458f32fb82cb7eae245a8bbc702f40d243012b8812ec269582  src/main/java/com/nereusstream/delay/runtime/TargetClaimStore.java
+e9658e62546c4c52bd542267820a5e413703fa2581c2b8d79e7fabc0ffe061f2  src/main/java/com/nereusstream/delay/runtime/TargetQueueSnapshotReader.java
