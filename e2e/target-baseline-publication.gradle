@@ -105,7 +105,8 @@ gradle.projectsEvaluated {
     }
     ['testRealPulsarTargetPublication': 'TargetBaselinePulsarPublicationRealTest',
      'testRealPulsarManagedCompletion': 'TargetManagedPulsarCompletionRealTest',
-     'testRealPulsarManagedUnknown': 'TargetManagedPulsarUnknownRealTest'].each { taskName, testClass ->
+     'testRealPulsarManagedUnknown': 'TargetManagedPulsarUnknownRealTest',
+     'testRealPulsarManagedRecovery': 'TargetManagedPulsarRecoveryRealTest'].each { taskName, testClass ->
         p.tasks.register(taskName, Test) {
             dependsOn compilePulsar
             useJUnitPlatform()

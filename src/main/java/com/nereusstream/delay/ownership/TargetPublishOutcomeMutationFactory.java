@@ -1,7 +1,9 @@
 package com.nereusstream.delay.ownership;
 
 import com.nereusstream.delay.adapter.DestinationPublishResult;
+import com.nereusstream.delay.adapter.PulsarAttemptJournal;
 import com.nereusstream.delay.protocol.AuthorIdentity;
+import com.nereusstream.delay.protocol.EvidenceCursor;
 import com.nereusstream.delay.protocol.OwnerIdentity;
 import com.nereusstream.delay.protocol.PublishAdmissionBody;
 import com.nereusstream.delay.protocol.PublishEvidence;
@@ -10,8 +12,10 @@ import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
+import com.nereusstream.delay.protocol.TargetPublishAdmissionBody;
 import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
 import com.nereusstream.delay.runtime.TargetPublishAdmissionStore;
+import com.nereusstream.delay.runtime.TargetPublishOutcomeStore;
 import java.security.PrivateKey;
 import java.util.Arrays;
 import java.util.Objects;
@@ -185,6 +189,68 @@ public final class TargetPublishOutcomeMutationFactory {
                                 owner.leaseFencingDigest())
                         .canonicalBytes(),
                 c.observedAt());
+    }
+
+    /** Independently held SERVICE authorization and Broker namespace/retention for the exact replayed observation. */
+    @FunctionalInterface
+    public interface PulsarResolutionAuthority {
+        void requireCurrent(
+                TargetPublishOutcomeStore.PulsarUnknown unknown,
+                AuthorIdentity service,
+                PulsarAttemptJournal.Mapping mapping,
+                EvidenceCursor cursor,
+                PublishEvidence evidence);
+    }
+
+    /** Signs only positive ordinary Managed settlement from the original durable UNKNOWN and Journal replay. */
+    public SystemMutation createPulsarResolution(
+            TargetPublishOutcomeStore.PulsarUnknown unknown,
+            PulsarAttemptJournal journal,
+            AuthorIdentity service,
+            WorkerPublishOutcomeMutationFactory.OutcomeContext context,
+            PulsarResolutionAuthority authority) {
+        final var original = Objects.requireNonNull(unknown, "actual Target UNKNOWN");
+        final var admission =
+                TargetPublishAdmissionBody.decode(original.admission().canonicalBody());
+        final var publication = admission.publication();
+        if (Objects.requireNonNull(service, "actual SERVICE author").kind() != AuthorIdentity.Kind.SERVICE
+                || context.disposition() != 0
+                || !Arrays.equals(context.transfer(), admission.outcomeTransfer())) {
+            throw new IllegalArgumentException(
+                    "Pulsar resolution changes SERVICE, positive disposition or frozen transfer");
+        }
+        final var actual = Objects.requireNonNull(journal, "original replayed Journal");
+        final var mapping = actual.targetMapping(admission.publishAttemptId())
+                .orElseThrow(() -> new IllegalStateException("original Target Journal has no retained mapping"));
+        final long generation = publication.channel().context().evidenceGeneration();
+        final var cursor = actual.evidenceCursor(mapping.producer(), generation).orElseThrow();
+        final var evidence = actual.publishedEvidence(mapping, generation, null);
+        actual.requireTargetPublishedEvidence(mapping, publication, original.admissionSource(), cursor, evidence);
+        Objects.requireNonNull(authority, "independent Journal and SERVICE authorization")
+                .requireCurrent(original, service, mapping, cursor, evidence);
+        final byte[] body = PublishOutcomeBody.encodeEvidenceResolution(
+                admission.shard(),
+                context.retryUntilEpochMs(),
+                admission.publishAttemptId(),
+                cursor,
+                evidence.canonicalBytes(),
+                StableCode.OK,
+                1,
+                context.disposition(),
+                context.transfer(),
+                context.observedAt(),
+                context.retryDecision());
+        final var signed = sign(
+                admission.shard(),
+                SystemMutationType.EVIDENCE_RESOLUTION,
+                context.retryUntilEpochMs(),
+                PublishOutcomeBody.decodeEvidenceResolution(body).evidenceResolutionLogicalOperationIdentity(),
+                body,
+                service.canonicalBytes(),
+                context.observedAt());
+        actual.requireTargetPublishedEvidence(mapping, publication, original.admissionSource(), cursor, evidence);
+        authority.requireCurrent(original, service, mapping, cursor, evidence);
+        return signed;
     }
 
     /** SERVICE resolution of actual Source UNKNOWN; independent history/evidence/retention rights are mandatory. */

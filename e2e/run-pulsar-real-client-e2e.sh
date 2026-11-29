@@ -32,6 +32,7 @@ target_journal_only="${NEREUS_DELAY_PULSAR_TARGET_JOURNAL_ONLY:-0}"
 target_baseline_publication_only="${NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY:-0}"
 target_managed_completion_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_COMPLETION_ONLY:-0}"
 target_managed_unknown_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_UNKNOWN_ONLY:-0}"
+target_managed_recovery_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_RECOVERY_ONLY:-0}"
 oxia_checkout="${NEREUS_DELAY_OXIA_CHECKOUT:-${delay_dir}/../oxia}"
 compose_project="nereus-delay-pulsar-e2e-$(date +%s)-$$"
 oxia_project="nereus-delay-pulsar-oxia-e2e-${compose_project#nereus-delay-pulsar-e2e-}"
@@ -191,12 +192,17 @@ if [[ "${target_managed_unknown_only}" != "0" && "${target_managed_unknown_only}
   echo "NEREUS_DELAY_PULSAR_TARGET_MANAGED_UNKNOWN_ONLY must be 0 or 1" >&2
   exit 1
 fi
-if (( target_baseline_publication_only + target_managed_completion_only + target_managed_unknown_only > 1 )); then
+if [[ "${target_managed_recovery_only}" != "0" && "${target_managed_recovery_only}" != "1" ]]; then
+  echo "NEREUS_DELAY_PULSAR_TARGET_MANAGED_RECOVERY_ONLY must be 0 or 1" >&2
+  exit 1
+fi
+focused_target_publication=$((target_baseline_publication_only + target_managed_completion_only
+                              + target_managed_unknown_only + target_managed_recovery_only))
+if (( focused_target_publication > 1 )); then
   echo "Target publication modes are mutually exclusive" >&2
   exit 1
 fi
-if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completion_only}" == "1" \
-    || "${target_managed_unknown_only}" == "1" ]]; then
+if (( focused_target_publication > 0 )); then
   for other_mode in "${with_oxia}" "${multi_shard_only}" "${target_worker_source_only}" \
     "${target_journal_only}" "${destination_response_loss}" "${destination_response_loss_only}" \
     "${destination_response_loss_fresh_process}" "${source_ack_response_loss}" \
@@ -370,8 +376,7 @@ wait_for_oxia() {
 }
 
 cd "${delay_dir}"
-if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completion_only}" == "1" \
-    || "${target_managed_unknown_only}" == "1" ]]; then
+if (( focused_target_publication > 0 )); then
   require_baseline_pulsar_artifacts
 else
   require_clean_pulsar_checkout
@@ -395,8 +400,7 @@ export PULSAR_P1_IMAGE="${image}"
 export PULSAR_BROKER_PORT="${broker_port}"
 export PULSAR_WEB_PORT="${web_port}"
 
-if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completion_only}" == "1" \
-    || "${target_managed_unknown_only}" == "1" ]]; then
+if (( focused_target_publication > 0 )); then
   echo "P1 SDK checkout: $(git -C "${pulsar_dir}" rev-parse HEAD)"
   echo "P1 distribution is locked independently by SHA256; SDK HEAD is not server Git attestation."
 else
@@ -416,8 +420,7 @@ echo "Pulsar Worker Oxia authority: ${with_oxia}"
 "${compose[@]}" up -d
 wait_for_service
 
-if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completion_only}" == "1" \
-    || "${target_managed_unknown_only}" == "1" ]]; then
+if (( focused_target_publication > 0 )); then
   target_test_task=testRealPulsarTargetPublication
   target_test_class=com.nereusstream.delay.runtime.TargetBaselinePulsarPublicationRealTest
   target_topic_prefix=p1-target-baseline
@@ -429,6 +432,11 @@ if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completi
     target_test_task=testRealPulsarManagedUnknown
     target_test_class=com.nereusstream.delay.runtime.TargetManagedPulsarUnknownRealTest
     target_topic_prefix=p1-target-managed-unknown
+  elif [[ "${target_managed_recovery_only}" == "1" ]]; then
+    target_test_task=testRealPulsarManagedRecovery
+    target_test_class=com.nereusstream.delay.runtime.TargetManagedPulsarRecoveryRealTest
+    target_topic_prefix=p1-target-managed-recovery
+    test -n "${NEREUS_DELAY_OXIA_ENDPOINT:-}"
   fi
   target_tests=(--tests "${target_test_class}")
   if [[ "${target_managed_completion_only}" == "1" ]]; then
@@ -451,6 +459,8 @@ if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completi
     echo "Target Managed Pulsar UNKNOWN passed: actual Broker rejection retained conservatively through Source Outcome."
   elif [[ "${target_managed_completion_only}" == "1" ]]; then
     echo "Target Managed Pulsar completion passed: guarded P1 ACK/Journal, exact Source Outcome handoff retry."
+  elif [[ "${target_managed_recovery_only}" == "1" ]]; then
+    echo "Target Managed Pulsar recovery passed: reopened Journal and SERVICE Source settlement."
   else
     echo "Target BASELINE Pulsar publication passed: actual Kafka Source Admission, guarded P1 SEND and Source Outcome."
   fi

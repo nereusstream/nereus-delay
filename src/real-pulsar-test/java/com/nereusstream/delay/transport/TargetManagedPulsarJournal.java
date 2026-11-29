@@ -98,6 +98,51 @@ public final class TargetManagedPulsarJournal implements AutoCloseable {
         return brokerResource;
     }
 
+    /** Configures only the disposable Journal topic. Admission may be signed after the effective policy is read. */
+    public void configureResolutionRetention(long minimumMs) throws Exception {
+        final int minutes = Math.toIntExact(Math.ceilDiv(minimumMs, TimeUnit.MINUTES.toMillis(1)));
+        final var retention = request(
+                parentPath + "/retention",
+                "POST",
+                "{\"retentionTimeInMinutes\":" + minutes + ",\"retentionSizeInMB\":-1}");
+        final var ttl = request(parentPath + "/messageTTL?messageTTL=0", "POST", "");
+        if (retention.statusCode() / 100 != 2 || ttl.statusCode() / 100 != 2) {
+            throw new IllegalStateException("cannot bind this Journal's retention and TTL policies: "
+                    + retention.statusCode() + "/" + ttl.statusCode());
+        }
+        for (int attempt = 0; attempt < 40; attempt++) {
+            if (effectiveResolutionRetention(minimumMs)) {
+                requireResolutionRetention(minimumMs);
+                return;
+            }
+            TimeUnit.MILLISECONDS.sleep(250);
+        }
+        throw new IllegalStateException("original Journal retention and TTL policies did not converge");
+    }
+
+    public void requireResolutionRetention(long minimumMs) throws Exception {
+        requireOpen();
+        requirePartitionCount();
+        requirePhysicalProperties();
+        if (!effectiveResolutionRetention(minimumMs)) {
+            throw new IllegalStateException(
+                    "original Journal policy does not protect the admitted retention range " + minimumMs + " ms");
+        }
+    }
+
+    private boolean effectiveResolutionRetention(long minimumMs) throws Exception {
+        final var retention = request(parentPath + "/retention?applied=true", "GET", "");
+        final var ttl = request(parentPath + "/messageTTL?applied=true", "GET", "");
+        if (retention.statusCode() != 200
+                || ttl.statusCode() != 200
+                || !ttl.body().strip().equals("0")) {
+            return false;
+        }
+        final var applied = JsonParser.parseString(retention.body()).getAsJsonObject();
+        return TimeUnit.MINUTES.toMillis(applied.get("retentionTimeInMinutes").getAsInt()) >= minimumMs
+                && applied.get("retentionSizeInMB").getAsLong() == -1;
+    }
+
     /** The original SDK owns its producer/readers; callers close that Journal before reopening the same names. */
     public PulsarClientArtifactAttemptJournal open(Runnable originalSourceProtection) throws PulsarClientException {
         final Runnable protection = Objects.requireNonNull(originalSourceProtection, "original Source protection");
@@ -122,7 +167,7 @@ public final class TargetManagedPulsarJournal implements AutoCloseable {
                 });
     }
 
-    private void requireOpen() {
+    public void requireOpen() {
         if (closing || !parentCreated || !resourceBound || client.isClosed()) {
             throw new IllegalStateException("original managed Journal resource/client rights are no longer held");
         }

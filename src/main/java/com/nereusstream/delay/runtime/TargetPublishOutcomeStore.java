@@ -3,11 +3,13 @@ package com.nereusstream.delay.runtime;
 import com.nereusstream.delay.ownership.TargetPayloadSummaryLegacyPrefix;
 import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
+import com.nereusstream.delay.protocol.ChannelKind;
 import com.nereusstream.delay.protocol.OrderingMode;
 import com.nereusstream.delay.protocol.OwnerIdentity;
 import com.nereusstream.delay.protocol.PublishEvidence;
 import com.nereusstream.delay.protocol.PublishOutcomeBody;
 import com.nereusstream.delay.protocol.RetryPolicySemantic;
+import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
@@ -215,6 +217,95 @@ public final class TargetPublishOutcomeStore {
         }
     }
 
+    /** Exact retained ordinary Managed Pulsar UNKNOWN. It grants neither SEND nor SERVICE authority. */
+    public static final class PulsarUnknown {
+        private final SystemMutation admission;
+        private final TargetQuotaAttemptBudget budget;
+        private final SourcePosition admissionSource;
+
+        private PulsarUnknown(
+                SystemMutation admission, TargetQuotaAttemptBudget budget, SourcePosition admissionSource) {
+            this.admission = admission;
+            this.budget = budget;
+            this.admissionSource = admissionSource;
+        }
+
+        public SystemMutation admission() {
+            return admission;
+        }
+
+        public TargetQuotaAttemptBudget budget() {
+            return budget;
+        }
+
+        public SourcePosition admissionSource() {
+            return admissionSource;
+        }
+
+        public SourcePosition unknownSource() {
+            return budget.mutation().source();
+        }
+
+        public void requireSame(PulsarUnknown actual) {
+            if (!Arrays.equals(admission.canonicalEnvelope(), actual.admission.canonicalEnvelope())
+                    || !admissionSource.equals(actual.admissionSource)
+                    || !Arrays.equals(budget.canonicalBytes(), actual.budget.canonicalBytes())) {
+                throw new IllegalStateException("Target Managed Pulsar UNKNOWN changed during Journal recovery");
+            }
+        }
+    }
+
+    public PulsarUnknown readPulsarUnknown(
+            BoundedReadBudget reads, SystemMutation admission, TargetStoreBackend.ReadAuthority authority) {
+        final var body = TargetPublishAdmissionBody.decode(
+                Objects.requireNonNull(admission, "original Admission").canonicalBody());
+        if (admission.type() != SystemMutationType.TARGET_PUBLISH_ADMISSION
+                || body.bodyVersion() != TargetPublishAdmissionBody.MATERIALIZED_BODY_VERSION
+                || body.publication() == null
+                || body.channel().context().kind() != ChannelKind.PULSAR_DEDUP_PRODUCER
+                || !scope.shard().equals(body.shard())) {
+            throw new IllegalArgumentException("Pulsar resolution requires the original ordinary Managed Admission");
+        }
+        return backend.guardedRead(
+                reads,
+                reader -> {
+                    final var first = admissionProof(reader, admission);
+                    requireAdmissionPosition(reader, first);
+                    final byte[] key = Bytes.concat(
+                            new byte[] {TargetKeyCodec.QUOTA_ATTEMPT_BUDGET_TAG, TargetKeyCodec.KEY_FORMAT},
+                            body.publishAttemptId());
+                    final var attempt = TargetQuotaAttemptBudget.decodeForStore(
+                            key,
+                            TargetValueEnvelope.decode(
+                                            required(reader, ColumnFamily.META, key),
+                                            TargetQuotaAttemptBudget.VALUE_TYPE)
+                                    .payload(),
+                            scope.shard());
+                    attempt.mutation().requireAtOrBefore(reader.aggregate().mutation());
+                    attempt.mutation().requireAfter(first.mutation());
+                    if (attempt.phase() != TargetQuotaAttemptBudget.Phase.UNKNOWN
+                            || !Arrays.equals(attempt.recoveryLineage(), lineage)
+                            || !Arrays.equals(attempt.tenantScope(), scope.tenantScope())
+                            || !attempt.locator().equals(body.locator())
+                            || !Arrays.equals(attempt.admissionDigest(), admission.mutationHash())
+                            || !attempt.commitment().equals(body.commitment())
+                            || !attempt.allocated().equals(body.allocated())
+                            || attempt.executionBytes() != body.executionBytes()
+                            || !generation(reader, body.locator())
+                                    .runtime()
+                                    .attemptObligations()
+                                    .contains(body.obligation().uncertain())) {
+                        throw new IllegalStateException(
+                                "Pulsar resolution lacks its original retained UNKNOWN obligation/budget");
+                    }
+                    requireUnknownProof(reader, attempt);
+                    reader.requireWithinElapsedBudget();
+                    return new PulsarUnknown(
+                            admission, attempt, first.mutation().source());
+                },
+                authority);
+    }
+
     /** Actual UNKNOWN budget/Source/mapping/slot facts; it grants no new physical SEND permission. */
     public static final class KafkaUnknown {
         private final SystemMutation admission;
@@ -271,19 +362,7 @@ public final class TargetPublishOutcomeStore {
                 reads,
                 reader -> {
                     final var first = admissionProof(reader, admission);
-                    final var admittedPosition = TargetResultRecord.decode(TargetValueEnvelope.decode(
-                                    required(
-                                            reader,
-                                            ColumnFamily.DEDUPE,
-                                            positionResultKey(first.mutation().source())),
-                                    TargetResultRecord.VALUE_TYPE)
-                            .payload());
-                    admittedPosition.requireFirst(first);
-                    admittedPosition.requireOwner(root(reader));
-                    if (admittedPosition.kind() != TargetResultRecord.Kind.POSITION_SYSTEM
-                            || !admittedPosition.mutation().equals(first.mutation())) {
-                        throw new IllegalStateException("K2 original Admission lost its POSITION companion");
-                    }
+                    requireAdmissionPosition(reader, first);
                     final byte[] key = Bytes.concat(
                             new byte[] {TargetKeyCodec.QUOTA_ATTEMPT_BUDGET_TAG, TargetKeyCodec.KEY_FORMAT},
                             body.publishAttemptId());
@@ -1426,6 +1505,22 @@ public final class TargetPublishOutcomeStore {
             throw new IllegalStateException("Target retry Admission image differs from its authenticated first result");
         }
         return record;
+    }
+
+    private void requireAdmissionPosition(TargetStoreBackend.Reader reader, TargetResultRecord first) {
+        final var position = TargetResultRecord.decode(TargetValueEnvelope.decode(
+                        required(
+                                reader,
+                                ColumnFamily.DEDUPE,
+                                positionResultKey(first.mutation().source())),
+                        TargetResultRecord.VALUE_TYPE)
+                .payload());
+        position.requireFirst(first);
+        position.requireOwner(root(reader));
+        if (position.kind() != TargetResultRecord.Kind.POSITION_SYSTEM
+                || !position.mutation().equals(first.mutation())) {
+            throw new IllegalStateException("original Admission lost its POSITION companion");
+        }
     }
 
     private static boolean isRecoveryUnknown(final PublishOutcomeBody outcome) {

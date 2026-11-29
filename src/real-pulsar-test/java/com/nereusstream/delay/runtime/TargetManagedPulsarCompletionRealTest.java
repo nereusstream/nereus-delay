@@ -149,6 +149,19 @@ class TargetManagedPulsarCompletionRealTest {
             ArtifactGenerationSet artifacts,
             AtomicInteger outcomeAppends)
             throws Exception {
+        publishBeforeHandoff(state, source, target, resource, artifacts, outcomeAppends, new AtomicInteger(), true);
+    }
+
+    static PulsarAttemptJournal.Mapping publishBeforeHandoff(
+            TargetBaselinePublicationFixture state,
+            TargetBaselineKafkaBroker source,
+            TargetBaselinePulsarBroker target,
+            TargetManagedPulsarJournal resource,
+            ArtifactGenerationSet artifacts,
+            AtomicInteger outcomeAppends,
+            AtomicInteger sends,
+            boolean retry)
+            throws Exception {
         assertEquals(
                 ChannelKind.PULSAR_DEDUP_PRODUCER, state.channel().context().kind());
         final long delay = state.deliverAtEpochMs() - System.currentTimeMillis();
@@ -169,7 +182,6 @@ class TargetManagedPulsarCompletionRealTest {
         final var payload = PayloadForPublish.inline(state.message().inlinePayload());
         final var resolved = ResolvedPayload.of(state.message().inlinePayload());
         final var request = TargetOrdinaryPublishRequest.fromApplied(admitted, payload, resolved, artifacts);
-        final var sends = new AtomicInteger();
         final var handoffs = new AtomicInteger();
         final var authenticated = new AtomicInteger();
         final var record = new AtomicReference<PulsarPreparedRecord>();
@@ -273,6 +285,9 @@ class TargetManagedPulsarCompletionRealTest {
                         submission.mutation().orElseThrow().encodeFrame());
                 assertEquals(1, sends.get());
                 assertEquals(1, authenticated.get());
+                if (!retry) {
+                    return mapping;
+                }
                 sender.retryCompletion();
                 final var first = completed.get(60, TimeUnit.SECONDS);
                 io.submit(() -> {}).get(10, TimeUnit.SECONDS);
@@ -321,6 +336,7 @@ class TargetManagedPulsarCompletionRealTest {
                         + mapping.sequenceId()
                         + "; retained budget/inflight=0 preserved. Pending settleApplied not invoked.");
             }
+            return mapping;
         } finally {
             io.shutdown();
             if (!io.awaitTermination(30, TimeUnit.SECONDS)) {

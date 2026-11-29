@@ -425,6 +425,19 @@ Source/artifact/命令/hash 与精确范围见 `evidence/e5-target-journal-evide
 verifier、完整 cursor checkpoint/Floor seeds/GC、保护性 retention、v3 history、生产装配、
 F 迁移清退及集中验证仍必做，C2/B6/D2/E5 与 completion/production flags 不提升。
 
+### 2026-11-30 普通 Managed Pulsar 的后继正向结算
+
+`TargetPublishOutcomeStore.readPulsarUnknown` 在调用方持有的 Store/Owner 读保护下取得原 v4
+Managed Admission first/POS、初始 UNKNOWN first/POS、冻结预算及 `uncertain()` obligation。
+`TargetPublishOutcomeMutationFactory.createPulsarResolution` 从已重放的同一 Journal 取得
+原 mapping、实际 PUBLISHED member 与原 channel evidence generation 的 Target cursor。
+生成的正向 SERVICE `EVIDENCE_RESOLUTION` 省略可选 ACK evidence ID，后继可使用持久材料
+独立签发。签名前后都核对原 Journal 证据，并要求独立 SERVICE 与 Journal 保留权限。
+
+交接前应从原 Store 复核未决事实，Source 首次应用独立核验受保护的 Journal、
+原历史、签名及顺序。普通 Managed 的一次实际完整接管见[执行记录](04-执行记录.md)。
+P1 自治后台发现、生产保留/身份提供方和后续回收仍需独立接入与验收。
+
 ### 2026-10-08 Target pre-ownership absence 通道绑定
 
 Target Journal absence 的 field2 使用 TargetChannelIdentity，必须保持原 Producer scope/

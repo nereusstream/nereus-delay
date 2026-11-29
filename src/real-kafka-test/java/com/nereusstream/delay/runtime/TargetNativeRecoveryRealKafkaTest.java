@@ -117,7 +117,19 @@ class TargetNativeRecoveryRealKafkaTest {
                 final var active = TargetWorkerOwnerActivation.activate(
                         reopened, store, assignment, lease, leases, System::currentTimeMillis);
                 try {
-                    settleRecoveredAttempt(broker, store, reopened.backend(), prior, leases, active);
+                    final var hold = appendRecoveryUnknown(broker, store, reopened.backend(), prior, leases, active);
+                    final var admission = com.nereusstream.delay.protocol.TargetPublishAdmissionBody.decode(
+                            prior.admission().canonicalBody());
+                    System.out.printf(
+                            "Native recovery K1 offset %d→%d, Oxia epoch %d→%d, original policy revision %d: "
+                                    + "exact lease authors accepted, rehashed token rejected; UNCERTAIN/UNKNOWN, "
+                                    + "inflight=1, executionBytes=%d retained; repeated same position wrote 0%n",
+                            prior.source().offset(),
+                            hold.source().offset(),
+                            prior.lease().ownerEpoch(),
+                            active.ownerEpoch(),
+                            admission.nativePublication().policyHead().oxiaVersion(),
+                            prior.attempt().executionBytes());
                 } finally {
                     assertTrue(leases.release(active));
                 }
@@ -201,7 +213,7 @@ class TargetNativeRecoveryRealKafkaTest {
         }
     }
 
-    private static void settleRecoveredAttempt(
+    static RecoveryHold appendRecoveryUnknown(
             TargetBaselineKafkaBroker broker,
             ShardStore store,
             TargetStoreBackend backend,
@@ -294,16 +306,7 @@ class TargetNativeRecoveryRealKafkaTest {
         assertArrayEquals(applied.encode(), replayed.encode());
         assertEquals(after, store.latestSequenceNumber());
         requireCurrent(leases, lease);
-        System.out.printf(
-                "Native recovery K1 offset %d→%d, Oxia epoch %d→%d, original policy revision %d: "
-                        + "exact lease authors accepted, rehashed token rejected; UNCERTAIN/UNKNOWN, "
-                        + "inflight=1, executionBytes=%d retained; repeated same position wrote 0%n",
-                prior.source().offset(),
-                at.offset(),
-                prior.lease().ownerEpoch(),
-                lease.ownerEpoch(),
-                admission.body().nativePublication().policyHead().oxiaVersion(),
-                prior.attempt().executionBytes());
+        return new RecoveryHold(image, at);
     }
 
     private static void requireUnknown(ShardStore store, Prior prior, KafkaSourcePosition at) {
@@ -349,6 +352,9 @@ class TargetNativeRecoveryRealKafkaTest {
         final var body = admission.body();
         final long first = body.decisionTime().latestEpochMs();
         final var now = clock(Math.max(System.currentTimeMillis(), first));
+        final long expiry = body.nativePublication() == null
+                ? body.publication().expireAtEpochMs()
+                : body.nativePublication().expireAtEpochMs();
         final byte[] transfer = new PublishAdmissionBody.ChargeVector(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
                 .canonicalBytes();
         final byte[] retry = CanonicalProtobuf.message(out -> {
@@ -356,12 +362,7 @@ class TargetNativeRecoveryRealKafkaTest {
             CanonicalProtobuf.bytes(out, 2, policy.ref().canonicalBytes());
             CanonicalProtobuf.uint32(out, 3, body.attemptNo());
             CanonicalProtobuf.int64(out, 4, first);
-            CanonicalProtobuf.int64(
-                    out,
-                    5,
-                    Math.min(
-                            body.nativePublication().expireAtEpochMs(),
-                            Math.addExact(first, policy.maxRetryDurationMs())));
+            CanonicalProtobuf.int64(out, 5, Math.min(expiry, Math.addExact(first, policy.maxRetryDurationMs())));
             CanonicalProtobuf.uint32(out, 7, 1);
             CanonicalProtobuf.uint32(out, 8, StableCode.RECOVERY_FIRST_SEND_UNCERTAIN.wireValue());
             CanonicalProtobuf.uint32(out, 9, RetryJitter.MESSAGE_PUBLISH);
@@ -397,7 +398,7 @@ class TargetNativeRecoveryRealKafkaTest {
         assertTrue(current.validAt(System.currentTimeMillis()));
     }
 
-    private static TargetStoreBackend.CommitGuard leaseGuard(
+    static TargetStoreBackend.CommitGuard leaseGuard(
             OxiaOwnerLeaseStore leases, OwnerLease expected, ShardStore store, boolean active) {
         requireCurrent(leases, expected);
         return new TargetStoreBackend.CommitGuard() {
@@ -415,7 +416,9 @@ class TargetNativeRecoveryRealKafkaTest {
         };
     }
 
-    private record Prior(
+    record RecoveryHold(SystemMutation mutation, KafkaSourcePosition source) {}
+
+    record Prior(
             TargetProtocolStoreTestFixture fixture,
             RetryPolicySemantic policy,
             SystemMutation admission,

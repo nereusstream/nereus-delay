@@ -43,6 +43,7 @@ target_baseline_reclaim_only="${NEREUS_DELAY_KAFKA_TARGET_BASELINE_RECLAIM_ONLY:
 pulsar_target_baseline_publication_only="${NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY:-0}"
 pulsar_target_managed_completion_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_COMPLETION_ONLY:-0}"
 pulsar_target_managed_unknown_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_UNKNOWN_ONLY:-0}"
+pulsar_target_managed_recovery_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_RECOVERY_ONLY:-0}"
 pulsar_target_native_only="${NEREUS_DELAY_PULSAR_TARGET_NATIVE_ONLY:-0}"
 worker_destination_response_loss="${NEREUS_DELAY_KAFKA_WORKER_DESTINATION_RESPONSE_LOSS:-0}"
 worker_destination_response_loss_only="${NEREUS_DELAY_KAFKA_WORKER_DESTINATION_RESPONSE_LOSS_ONLY:-0}"
@@ -146,6 +147,10 @@ if [[ "${pulsar_target_managed_completion_only}" != "0" && "${pulsar_target_mana
 fi
 if [[ "${pulsar_target_managed_unknown_only}" != "0" && "${pulsar_target_managed_unknown_only}" != "1" ]]; then
   echo "NEREUS_DELAY_PULSAR_TARGET_MANAGED_UNKNOWN_ONLY must be 0 or 1" >&2
+  exit 1
+fi
+if [[ "${pulsar_target_managed_recovery_only}" != "0" && "${pulsar_target_managed_recovery_only}" != "1" ]]; then
+  echo "NEREUS_DELAY_PULSAR_TARGET_MANAGED_RECOVERY_ONLY must be 0 or 1" >&2
   exit 1
 fi
 if [[ "${pulsar_target_native_only}" != "0" && "${pulsar_target_native_only}" != "1" ]]; then
@@ -498,12 +503,12 @@ if [[ "${target_checkpoint_only}" == "1" || "${target_native_recovery_only}" == 
   done
 fi
 if (( pulsar_target_baseline_publication_only + pulsar_target_managed_completion_only
-    + pulsar_target_managed_unknown_only + pulsar_target_native_only > 1 )); then
+    + pulsar_target_managed_unknown_only + pulsar_target_managed_recovery_only + pulsar_target_native_only > 1 )); then
   echo "Pulsar Target publication modes are mutually exclusive" >&2
   exit 1
 fi
 if (( pulsar_target_baseline_publication_only + pulsar_target_managed_completion_only
-    + pulsar_target_managed_unknown_only + pulsar_target_native_only > 0 )); then
+    + pulsar_target_managed_unknown_only + pulsar_target_managed_recovery_only + pulsar_target_native_only > 0 )); then
   for focused_mode in "${with_oxia}" "${target_baseline_publication_only}" "${target_checkpoint_only}" \
     "${target_native_recovery_only}" "${target_baseline_reclaim_only}" \
     "${route_failover}" "${route_failover_only}" "${multi_shard_only}" "${k2_failover}" \
@@ -643,7 +648,7 @@ cleanup() {
     kill "${k2_failover_pid}" >/dev/null 2>&1 || true
     wait "${k2_failover_pid}" >/dev/null 2>&1 || true
   fi
-  if [[ "${pulsar_target_native_only}" == "1" ]]; then
+  if [[ "${pulsar_target_native_only}" == "1" || "${pulsar_target_managed_recovery_only}" == "1" ]]; then
     "${oxia_compose[@]}" down --volumes --remove-orphans --rmi local >/dev/null 2>&1 || true
   fi
   "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
@@ -1150,6 +1155,22 @@ if [[ "${pulsar_target_native_only}" == "1" ]]; then
     "NEREUS_DELAY_KAFKA_TARGET_TOPIC=${source_topic}-target-native-positive-unused" \
     "NEREUS_DELAY_KAFKA_CLIENT_JAR=${client_jar}" "GRADLE_USER_HOME=${gradle_user_home}" \
     "${script_dir}/run-pulsar-target-mtls-e2e.sh"
+  exit 0
+fi
+
+if [[ "${pulsar_target_managed_recovery_only}" == "1" ]]; then
+  test "$(git -C "${kafka_dir}" rev-parse HEAD)" = 20b6810994057a8afaf173fc300c65ca514b3479
+  test "$(git -C "${oxia_checkout}" rev-parse HEAD)" = 37a17bef17202d5fd6e23282da5fd26d94865484
+  test -z "$(git -C "${oxia_checkout}" status --porcelain)"
+  start_oxia
+  env NEREUS_DELAY_PULSAR_TARGET_MANAGED_RECOVERY_ONLY=1 \
+    "NEREUS_DELAY_OXIA_ENDPOINT=${oxia_endpoint}" NEREUS_DELAY_OXIA_NAMESPACE=default \
+    "NEREUS_DELAY_KAFKA_BOOTSTRAP=${bootstrap_all}" \
+    "NEREUS_DELAY_KAFKA_SOURCE_TOPIC=${source_topic}-target-managed-recovery-source" \
+    "NEREUS_DELAY_KAFKA_TARGET_TOPIC=${source_topic}-target-managed-recovery-unused" \
+    "NEREUS_DELAY_KAFKA_CLIENT_JAR=${client_jar}" \
+    "NEREUS_DELAY_PULSAR_GRADLE_USER_HOME=${NEREUS_DELAY_PULSAR_GRADLE_USER_HOME:-${gradle_user_home}}" \
+    "${script_dir}/run-pulsar-real-client-e2e.sh"
   exit 0
 fi
 

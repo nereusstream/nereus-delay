@@ -1,0 +1,502 @@
+package com.nereusstream.delay.runtime;
+
+import static com.nereusstream.delay.runtime.TargetBaselinePublicationFixture.assertSystemResult;
+import static com.nereusstream.delay.runtime.TargetBaselinePublicationFixture.clock;
+import static com.nereusstream.delay.runtime.TargetBaselinePublicationRealKafkaTest.required;
+import static com.nereusstream.delay.runtime.TargetNativeRecoveryRealKafkaTest.connect;
+import static com.nereusstream.delay.runtime.TargetNativeRecoveryRealKafkaTest.identity;
+import static com.nereusstream.delay.runtime.TargetNativeRecoveryRealKafkaTest.leaseGuard;
+import static com.nereusstream.delay.runtime.TargetNativeRecoveryRealKafkaTest.requireCurrent;
+import static com.nereusstream.delay.runtime.TargetNativeRecoveryRealKafkaTest.requirePublishWriter;
+import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.budget;
+import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.bytes;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import com.nereusstream.delay.adapter.PulsarAttemptJournal;
+import com.nereusstream.delay.ownership.OwnerLease;
+import com.nereusstream.delay.ownership.OxiaOwnerLeaseStore;
+import com.nereusstream.delay.ownership.SourceAssignment;
+import com.nereusstream.delay.ownership.TargetPublishOutcomeMutationFactory;
+import com.nereusstream.delay.ownership.TargetWorkerOwnerActivation;
+import com.nereusstream.delay.ownership.WorkerPublishOutcomeMutationFactory.OutcomeContext;
+import com.nereusstream.delay.protocol.ArtifactGenerationSet;
+import com.nereusstream.delay.protocol.AuthorIdentity;
+import com.nereusstream.delay.protocol.Bytes;
+import com.nereusstream.delay.protocol.CanonicalProtobuf;
+import com.nereusstream.delay.protocol.CapacityDimension;
+import com.nereusstream.delay.protocol.EvidenceVerificationStatus;
+import com.nereusstream.delay.protocol.KafkaSourcePosition;
+import com.nereusstream.delay.protocol.PreparedCommand;
+import com.nereusstream.delay.protocol.ProtocolTuple;
+import com.nereusstream.delay.protocol.PublishEvidence;
+import com.nereusstream.delay.protocol.PublishEvidenceKind;
+import com.nereusstream.delay.protocol.PublishOutcomeBody;
+import com.nereusstream.delay.protocol.RecoveryInstallPhase;
+import com.nereusstream.delay.protocol.RetryJitter;
+import com.nereusstream.delay.protocol.RetryPolicySemantic;
+import com.nereusstream.delay.protocol.StableCode;
+import com.nereusstream.delay.protocol.SystemMutation;
+import com.nereusstream.delay.protocol.SystemMutationType;
+import com.nereusstream.delay.protocol.TargetPublishAdmissionBody;
+import com.nereusstream.delay.protocol.TargetQuotaAttemptBudget;
+import com.nereusstream.delay.store.ColumnFamily;
+import com.nereusstream.delay.store.KeyCodec;
+import com.nereusstream.delay.store.ShardStore;
+import com.nereusstream.delay.store.ShardStoreConfig;
+import com.nereusstream.delay.store.StoreRuntimeMetadata;
+import com.nereusstream.delay.store.TargetCheckpointRootVerifier;
+import com.nereusstream.delay.store.TargetKeyCodec;
+import com.nereusstream.delay.store.TargetStoreBackend;
+import com.nereusstream.delay.store.TargetValueEnvelope;
+import com.nereusstream.delay.store.WorkerRuntimeTestSupport;
+import com.nereusstream.delay.transport.TargetBaselineKafkaBroker;
+import com.nereusstream.delay.transport.TargetBaselinePulsarBroker;
+import com.nereusstream.delay.transport.TargetManagedPulsarJournal;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** One real P1 SEND, an abandoned first Outcome, and independent positive Journal settlement. */
+class TargetManagedPulsarRecoveryRealTest {
+    private static final TargetStoreBackend.WriteLimits WRITES = new TargetStoreBackend.WriteLimits(128, 4 << 20);
+
+    @TempDir
+    Path directory;
+
+    @Test
+    @Tag("real-service")
+    void successorResolvesUnknownFromReopenedPublishedJournal() throws Exception {
+        TargetBaselinePublicationRealKafkaTest.requireSdk();
+        TargetBaselinePulsarPublicationRealTest.requirePulsarSdk();
+        final String endpoint = System.getenv("NEREUS_DELAY_OXIA_ENDPOINT");
+        if (endpoint == null || endpoint.isBlank()) {
+            throw new IllegalStateException("real Oxia is required for Managed successor leases");
+        }
+        final String namespace = System.getenv().getOrDefault("NEREUS_DELAY_OXIA_NAMESPACE", "default");
+        final String prefix = "managed-pulsar-successor/" + UUID.randomUUID();
+        final var config = ShardStoreConfig.defaults(directory.resolve("open-store"));
+        final var shard = new TargetProtocolStoreTestFixture().scope.shard();
+        final var artifacts = TargetBaselinePublicationRealKafkaTest.artifacts();
+        final var sends = new AtomicInteger();
+        final var service = new Service(
+                AuthorIdentity.service(bytes(16, 0xe3), bytes(16, 0xe4), 1),
+                KeyPairGenerator.getInstance("Ed25519").generateKeyPair(),
+                System.currentTimeMillis() + 120_000);
+        try (var source = new TargetBaselineKafkaBroker(
+                        required("kafkaBootstrap"), required("kafkaSourceTopic"), required("kafkaTargetTopic"), shard);
+                var target = new TargetBaselinePulsarBroker(
+                        required("pulsarServiceUrl"), required("pulsarAdminUrl"), required("pulsarTargetTopic"));
+                var journal = new TargetManagedPulsarJournal(
+                        required("pulsarServiceUrl"),
+                        required("pulsarAdminUrl"),
+                        required("pulsarTargetTopic") + "-journal",
+                        shard)) {
+            target.enableManagedDedup();
+            final var capability = TargetManagedPulsarCompletionRealTest.managedCapability(
+                    journal.brokerResource(), journal.resource().partition(), artifacts);
+            journal.configureResolutionRetention(capability.minimumEvidenceRetentionMs());
+            final Abandoned old;
+            try (var original = connect(endpoint, namespace, "managed-original", prefix)) {
+                old = publishAndExit(
+                        config,
+                        source,
+                        target,
+                        journal,
+                        artifacts,
+                        capability,
+                        new OxiaOwnerLeaseStore(original.backend()),
+                        original.sessionIdentity(),
+                        sends);
+            }
+            try (var successor = connect(endpoint, namespace, "managed-successor", prefix);
+                    var resources = WorkerRuntimeTestSupport.openWithSyntheticObservation(config);
+                    var store = ShardStore.openTarget(config, shard, resources)) {
+                final var leases = new OxiaOwnerLeaseStore(successor.backend());
+                assertTrue(leases.current(shard).isEmpty());
+                assertFalse(
+                        java.util.Arrays.equals(old.prior().lease().sessionIdentity(), successor.sessionIdentity()));
+                assertEquals(
+                        RecoveryInstallPhase.OPEN,
+                        store.recoveryMetadata().installState().phase());
+                assertEquals(old.prior().source(), store.appliedShardLogPosition());
+                assertArrayEquals(
+                        old.prior().storeIncarnation(), store.metadata().storeIncarnation());
+                final var barrier = source.requireOriginalAndCaptureBarrier(
+                        old.prior().admission(), old.prior().source());
+                assertEquals(old.prior().source().offset() + 1, barrier.exclusiveOffset());
+                final var assignment = new SourceAssignment(shard, bytes(32, 0xa8), 2, barrier);
+                final var acquiring = leases.acquire(
+                                assignment,
+                                "managed-successor",
+                                successor.sessionIdentity(),
+                                System.currentTimeMillis(),
+                                120_000)
+                        .orElseThrow();
+                assertEquals(old.prior().lease().ownerEpoch() + 1, acquiring.ownerEpoch());
+                final var reopened = TargetStoreBootstrap.reopen(
+                        store,
+                        old.prior().fixture().scope,
+                        WRITES,
+                        budget(),
+                        (metadata, scope) -> leaseGuard(leases, acquiring, store, false),
+                        new TargetCheckpointRootVerifier.LedgerAuditLimits(8192, 32L << 20, 32_768, 64L << 20));
+                final var active = TargetWorkerOwnerActivation.activate(
+                        reopened, store, assignment, acquiring, leases, System::currentTimeMillis);
+                try {
+                    final var outcomes = new TargetPublishOutcomeStore(
+                            reopened.backend(),
+                            old.prior().fixture().scope,
+                            old.prior().fixture().lineage,
+                            16,
+                            1,
+                            1);
+                    final TargetStoreBackend.ReadAuthority reads =
+                            (metadata, scope) -> leaseGuard(leases, active, store, true);
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> outcomes.readPulsarUnknown(
+                                    budget(), old.prior().admission(), reads));
+                    final var unknown = TargetNativeRecoveryRealKafkaTest.appendRecoveryUnknown(
+                            source, store, reopened.backend(), old.prior(), leases, active);
+                    resolvePublished(
+                            source,
+                            journal,
+                            service,
+                            reopened.backend(),
+                            outcomes,
+                            reads,
+                            store,
+                            leases,
+                            active,
+                            old,
+                            unknown,
+                            capability.minimumEvidenceRetentionMs(),
+                            sends);
+                } finally {
+                    assertTrue(leases.release(active));
+                }
+            }
+        }
+    }
+
+    private static Abandoned publishAndExit(
+            ShardStoreConfig config,
+            TargetBaselineKafkaBroker source,
+            TargetBaselinePulsarBroker target,
+            TargetManagedPulsarJournal journal,
+            ArtifactGenerationSet artifacts,
+            com.nereusstream.delay.protocol.DeliveryCapabilitySemantic capability,
+            OxiaOwnerLeaseStore leases,
+            byte[] session,
+            AtomicInteger sends)
+            throws Exception {
+        final var active = new AtomicReference<OwnerLease>();
+        final var sourceInputs = new TargetBaselinePublicationFixture.Source() {
+            @Override
+            public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
+                final var lease = active.get();
+                if (mutation.type() == SystemMutationType.TARGET_PUBLISH_ADMISSION) {
+                    requirePublishWriter(leases, lease, mutation);
+                } else if (lease != null) {
+                    requireCurrent(leases, lease);
+                }
+                return source.append(mutation);
+            }
+
+            @Override
+            public KafkaSourcePosition append(PreparedCommand command) throws Exception {
+                requireCurrent(leases, active.get());
+                return source.append(command);
+            }
+        };
+        try {
+            try (var state = TargetBaselinePublicationFixture.open(
+                    config.rootPath(),
+                    target.target(),
+                    artifacts,
+                    sourceInputs,
+                    capability,
+                    null,
+                    (store, root, image, at) -> {
+                        final var barrier = source.requireOriginalAndCaptureBarrier(image, at);
+                        final var assignment = new SourceAssignment(at.shardId(), bytes(32, 0xa7), 1, barrier);
+                        final var acquiring = leases.acquire(
+                                        assignment, "managed-original", session, System.currentTimeMillis(), 120_000)
+                                .orElseThrow();
+                        active.set(TargetWorkerOwnerActivation.activate(
+                                root, store, assignment, acquiring, leases, System::currentTimeMillis));
+                        return identity(active.get(), 0xbc);
+                    },
+                    null)) {
+                final var mapping = TargetManagedPulsarCompletionRealTest.publishBeforeHandoff(
+                        state, source, target, journal, artifacts, new AtomicInteger(), sends, false);
+                assertEquals(
+                        TargetQuotaAttemptBudget.Phase.ADMITTED,
+                        state.attemptBudget().phase());
+                assertNull(state.outcome());
+                requireCurrent(leases, active.get());
+                source.closeSourceWriter();
+                return new Abandoned(
+                        new TargetNativeRecoveryRealKafkaTest.Prior(
+                                state.fixture(),
+                                state.retryPolicy(),
+                                state.admission(),
+                                state.admissionSource(),
+                                state.attemptBudget(),
+                                active.get(),
+                                state.store().metadata().storeIncarnation()),
+                        mapping);
+            }
+        } finally {
+            if (active.get() != null) {
+                assertTrue(leases.release(active.get()));
+            }
+        }
+    }
+
+    private static void resolvePublished(
+            TargetBaselineKafkaBroker source,
+            TargetManagedPulsarJournal resource,
+            Service service,
+            TargetStoreBackend backend,
+            TargetPublishOutcomeStore outcomes,
+            TargetStoreBackend.ReadAuthority reads,
+            ShardStore store,
+            OxiaOwnerLeaseStore leases,
+            OwnerLease active,
+            Abandoned old,
+            TargetNativeRecoveryRealKafkaTest.RecoveryHold hold,
+            long minimumRetentionMs,
+            AtomicInteger sends)
+            throws Exception {
+        final var prior = old.prior();
+        final var scope = prior.fixture().scope;
+        final var unknown = outcomes.readPulsarUnknown(budget(), prior.admission(), reads);
+        assertEquals(prior.source(), unknown.admissionSource());
+        assertEquals(hold.source(), unknown.unknownSource());
+        final var admission =
+                TargetPublishAdmissionBody.decode(unknown.admission().canonicalBody());
+        final var publication = admission.publication();
+        assertEquals(
+                hold.source().offset() + 1,
+                source.requireOriginalAndCaptureBarrier(prior.admission(), prior.source())
+                        .exclusiveOffset());
+        assertEquals(
+                hold.source().offset() + 1,
+                source.requireOriginalAndCaptureBarrier(hold.mutation(), hold.source())
+                        .exclusiveOffset());
+        resource.requireResolutionRetention(minimumRetentionMs);
+        try (var reopened = resource.open(() -> requireCurrent(leases, active))) {
+            assertEquals(3, reopened.replayedRecords());
+            final var journal = reopened.journal();
+            final var mapping =
+                    journal.targetMapping(admission.publishAttemptId()).orElseThrow();
+            assertArrayEquals(old.mapping().canonicalBytes(), mapping.canonicalBytes());
+            assertEquals(PulsarAttemptJournal.AttemptState.PUBLISHED, journal.state(mapping.mappingId()));
+            assertEquals(
+                    List.of(
+                            PulsarAttemptJournal.RecordKind.MAPPED,
+                            PulsarAttemptJournal.RecordKind.OWNERSHIP_STARTED,
+                            PulsarAttemptJournal.RecordKind.PUBLISHED),
+                    journal.records().stream()
+                            .map(PulsarAttemptJournal.JournalRecord::kind)
+                            .toList());
+            final var cursor = journal.evidenceCursor(
+                            mapping.producer(), publication.channel().context().evidenceGeneration())
+                    .orElseThrow();
+            assertTrue(cursor.isTarget());
+            assertEquals(resource.resource().partition(), cursor.physicalPartition());
+            assertArrayEquals(resource.resource().resourceIncarnation(), cursor.evidenceResourceIncarnation());
+            assertEquals(resource.resource().physicalTopic(), cursor.physicalTopic());
+            assertEquals(resource.resource().physicalTopicCreationTimestamp(), cursor.physicalTopicCreationTimestamp());
+            final var context = publishedContext(admission, prior.policy(), service.validUntil());
+            final var signer =
+                    new TargetPublishOutcomeMutationFactory(3, service.keys().getPrivate(), at -> {
+                        requireCurrent(leases, active);
+                        assertEquals(context.observedAt(), at);
+                        service.requireCurrent(service.identity());
+                    });
+            final var resolved = signer.createPulsarResolution(
+                    unknown,
+                    journal,
+                    service.identity(),
+                    context,
+                    (exact, writer, candidate, observedCursor, evidence) -> {
+                        service.requireCurrent(writer);
+                        resource.requireOpen();
+                        assertArrayEquals(mapping.canonicalBytes(), candidate.canonicalBytes());
+                        assertEquals(cursor, observedCursor);
+                        unknown.requireSame(exact);
+                        assertEquals(PublishEvidenceKind.PULSAR_ATTEMPT_JOURNAL, evidence.evidenceKind());
+                        assertEquals(EvidenceVerificationStatus.VERIFIED_PUBLISHED, evidence.verificationStatus());
+                    });
+            final var decoded = SystemMutation.decodeTargetFrame(resolved.encodeFrame());
+            final var outcome = PublishOutcomeBody.decodeEvidenceResolution(decoded.canonicalBody());
+            assertEquals(ProtocolTuple.currentSystemMutation(), outcome.requiredTuple());
+            final var evidence = PublishEvidence.decode(outcome.evidence());
+            journal.requireTargetPublishedEvidence(mapping, publication, prior.source(), cursor, evidence);
+            resource.requireResolutionRetention(minimumRetentionMs);
+            unknown.requireSame(outcomes.readPulsarUnknown(budget(), prior.admission(), reads));
+            final Runnable handoff = () -> {
+                requireCurrent(leases, active);
+                resource.requireOpen();
+                service.requireCurrent(AuthorIdentity.decode(decoded.authorIdentity()));
+                assertTrue(decoded.verifySignature(service.keys().getPublic()));
+            };
+            final var at = source.appendRecovery(decoded, handoff);
+            assertEquals(hold.source().offset() + 1, at.offset());
+            assertEquals(
+                    at.offset() + 1,
+                    source.requireOriginalAndCaptureBarrier(decoded, at).exclusiveOffset());
+            final var evidenceContext = new TargetPublishOutcomeVerifier.EvidenceContext(
+                    prior.admission(),
+                    (p, e, a, b) -> {
+                        throw new IllegalStateException("SERVICE cannot supply initial ACK evidence");
+                    },
+                    (p, e, c, a, u, r) -> {
+                        // The independent Broker observation and retained Journal check happened outside this Store
+                        // view.
+                        resource.requireOpen();
+                        service.requireCurrent(service.identity());
+                        assertArrayEquals(publication.canonicalBytes(), p.canonicalBytes());
+                        assertArrayEquals(evidence.canonicalBytes(), e.canonicalBytes());
+                        assertEquals(cursor, c);
+                        assertEquals(prior.source(), a);
+                        assertEquals(hold.source(), u);
+                        assertEquals(at, r);
+                    });
+            final var prepared = outcomes.prepareFirst(budget(), decoded, at, (requested, author, image, position) -> {
+                assertEquals(scope, requested);
+                service.requireCurrent(author);
+                assertEquals(at, position);
+                assertArrayEquals(decoded.encodeFrame(), image.encodeFrame());
+                return new TargetPublishOutcomeVerifier.Authorization(
+                        service.keys().getPublic(),
+                        ProtocolTuple.currentSystemMutation(),
+                        identity(active, 0xbd),
+                        1,
+                        1000,
+                        30_000,
+                        (s, w, p, t) -> requested.equals(s)
+                                && author.equals(w)
+                                && at.equals(p)
+                                && context.observedAt().equals(t),
+                        new TargetPublishOutcomeVerifier.RetryContext(
+                                prior.admission(), prior.admission(), prior.policy()),
+                        evidenceContext);
+            });
+            final long sequence = store.shardMutationSequence();
+            final var first = outcomes.commit(prepared, (metadata, requested, mutation) -> {
+                assertEquals(scope, requested);
+                assertEquals(at, mutation.quota().counters().mutation().source());
+                return leaseGuard(leases, active, store, true);
+            });
+            assertEquals(ApplyStatus.APPLIED, first.applyStatus());
+            assertEquals(sequence + 1, store.shardMutationSequence());
+            assertEquals(at, store.appliedShardLogPosition());
+            assertSystemResult(store, hold.mutation(), hold.source(), StableCode.RECOVERY_FIRST_SEND_UNCERTAIN);
+            assertSystemResult(store, decoded, at);
+            assertEquals(List.of(cursor), store.runtimeMetadata().evidenceCursors());
+            final byte[] cursorSeed = store.get(ColumnFamily.META, KeyCodec.metaFixed(6));
+            assertEquals(
+                    List.of(cursor),
+                    StoreRuntimeMetadata.decodeEvidenceCursors(
+                            TargetValueEnvelope.decode(cursorSeed, 1).payload()));
+            requireSettled(store, unknown, at);
+            final long after = store.latestSequenceNumber();
+            final var replay = new TargetSystemReplayStore(backend, scope, prior.fixture().lineage, 16, 1);
+            final var repeated = replay.commit(
+                    replay.prepareIfPresent(budget(), decoded, at).orElseThrow(),
+                    (metadata, requested, mutation) -> {
+                        throw new AssertionError("same position cannot write");
+                    },
+                    reads);
+            assertArrayEquals(first.encode(), repeated.encode());
+            assertEquals(after, store.latestSequenceNumber());
+            assertEquals(1, sends.get());
+            System.out.printf(
+                    "Managed successor P1: SDK SEND=1, PUBLISHED journal sequence=%d, epoch %d→%d, "
+                            + "K1 Admission/UNKNOWN/Resolution offsets=%d/%d/%d, "
+                            + "META cursor and retained charge; replay writes=0%n",
+                    mapping.sequenceId(),
+                    prior.lease().ownerEpoch(),
+                    active.ownerEpoch(),
+                    prior.source().offset(),
+                    hold.source().offset(),
+                    at.offset());
+        }
+    }
+
+    private static void requireSettled(
+            ShardStore store, TargetPublishOutcomeStore.PulsarUnknown unknown, KafkaSourcePosition at) {
+        final var budget = unknown.budget();
+        final byte[] key = Bytes.concat(
+                new byte[] {TargetKeyCodec.QUOTA_ATTEMPT_BUDGET_TAG, TargetKeyCodec.KEY_FORMAT},
+                budget.publishAttemptId());
+        final var resolved = TargetQuotaAttemptBudget.decodeForStore(
+                key,
+                TargetValueEnvelope.decode(store.get(ColumnFamily.META, key), TargetQuotaAttemptBudget.VALUE_TYPE)
+                        .payload(),
+                at.shardId());
+        assertEquals(TargetQuotaAttemptBudget.Phase.RESOLVED_AWAITING_FLOOR, resolved.phase());
+        assertEquals(at, resolved.resolvedAt().source());
+        assertEquals(budget.commitment(), resolved.commitment());
+        assertEquals(budget.commitment(), resolved.effectiveCharge());
+        assertEquals(budget.allocated(), resolved.allocated());
+        assertNull(resolved.floorDigest());
+        assertEquals(0, resolved.effectiveCharge().amount(CapacityDimension.INFLIGHT_MESSAGES));
+        assertEquals(0, resolved.effectiveCharge().amount(CapacityDimension.INFLIGHT_BYTES));
+        final byte[] messageKey = TargetKeyCodec.message(budget.locator().messageId());
+        final var message = TargetMessageRecord.decodeForStore(
+                messageKey,
+                TargetValueEnvelope.decode(store.get(ColumnFamily.ID, messageKey), TargetMessageRecord.VALUE_TYPE)
+                        .payload(),
+                at.shardId());
+        assertEquals(GenerationAggregateState.PUBLISHED, message.aggregateState());
+        assertEquals(CurrentSendWorkKind.NONE, message.runtime().currentWorkKind());
+        assertTrue(message.runtime().attemptObligations().isEmpty());
+    }
+
+    private static OutcomeContext publishedContext(
+            TargetPublishAdmissionBody admission, RetryPolicySemantic policy, long retryUntil) {
+        final long first = admission.decisionTime().latestEpochMs();
+        final var time = clock(Math.max(first, System.currentTimeMillis()));
+        final byte[] decision = CanonicalProtobuf.message(out -> {
+            CanonicalProtobuf.uint32(out, 1, 1);
+            CanonicalProtobuf.bytes(out, 2, policy.ref().canonicalBytes());
+            CanonicalProtobuf.uint32(out, 3, admission.attemptNo());
+            CanonicalProtobuf.int64(out, 4, first);
+            CanonicalProtobuf.int64(
+                    out,
+                    5,
+                    Math.min(
+                            admission.publication().expireAtEpochMs(),
+                            Math.addExact(first, policy.maxRetryDurationMs())));
+            CanonicalProtobuf.uint32(out, 7, 1);
+            CanonicalProtobuf.uint32(out, 8, StableCode.OK.wireValue());
+            CanonicalProtobuf.uint32(out, 9, RetryJitter.MESSAGE_PUBLISH);
+        });
+        return new OutcomeContext(retryUntil, 0, admission.outcomeTransfer(), time, decision);
+    }
+
+    private record Abandoned(TargetNativeRecoveryRealKafkaTest.Prior prior, PulsarAttemptJournal.Mapping mapping) {}
+
+    /** Explicit isolated configuration, independent from anything read out of the Journal. */
+    private record Service(AuthorIdentity identity, KeyPair keys, long validUntil) {
+        void requireCurrent(AuthorIdentity actual) {
+            assertEquals(identity, actual);
+            assertTrue(System.currentTimeMillis() < validUntil);
+        }
+    }
+}
