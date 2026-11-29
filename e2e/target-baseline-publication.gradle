@@ -54,6 +54,42 @@ gradle.projectsEvaluated {
         !(it.name ==~ /(netty-.*|slf4j-.*|log4j-.*|logback-.*|jcl-over-slf4j-.*|jul-to-slf4j-.*)\.jar/)
     }
     def pulsarClasses = p.layout.buildDirectory.dir('classes/java/realPulsarTest')
+    def mtlsClasses = p.layout.buildDirectory.dir('classes/java/realPulsarTargetMtlsTest')
+    def compileMtls = p.tasks.register('compileRealPulsarTargetMtlsTest', JavaCompile) {
+        dependsOn p.tasks.named('testClasses'), p.tasks.named('compileRealPulsar')
+        source = p.file('src/real-pulsar-test/java/com/nereusstream/delay/transport/TargetPulsarMtlsRealTest.java')
+        classpath = p.files(p.sourceSets.test.compileClasspath, p.sourceSets.test.output,
+                p.sourceSets.realPulsar.output, pulsarFiles, pulsarCompileOnly)
+        destinationDirectory = mtlsClasses
+        options.release = 21
+        options.encoding = 'UTF-8'
+        options.compilerArgs += ['-Xlint:all', '-Werror']
+    }
+    p.tasks.register('stageRealPulsarTargetMtlsTest') {
+        dependsOn compileMtls
+        doLast {
+            def output = p.findProperty('pulsarMtlsTestStage')
+            if (pulsar == null || pulsarRuntime == null || output == null) {
+                throw new GradleException('stageRealPulsarTargetMtlsTest requires the locked SDK, runtime and stage paths')
+            }
+            def stage = p.file(output)
+            stage.mkdirs()
+            // Preserve the JVM classpath order when the Linux test uses the host-compiled outputs.
+            def entries = p.files(mtlsClasses, p.sourceSets.test.output, p.sourceSets.main.output,
+                    p.sourceSets.realPulsar.output, pulsarFiles, pulsarTestDependencies, pulsarRuntimeFiles)
+                    .files.findAll { it.exists() }
+            def linuxClasspath = []
+            entries.eachWithIndex { entry, index ->
+                def relative = "${index}/${entry.name}"
+                p.copy {
+                    from entry
+                    into new File(stage, entry.directory ? relative : "${index}")
+                }
+                linuxClasspath.add("/test/${relative}")
+            }
+            new File(stage, 'classpath').text = linuxClasspath.join(':')
+        }
+    }
     def compilePulsar = p.tasks.register('compileRealPulsarTargetPublicationTest', JavaCompile) {
         dependsOn p.tasks.named('testClasses'), p.tasks.named('compileRealKafka'), p.tasks.named('compileRealPulsar')
         source = p.files(p.fileTree('src/real-kafka-test/java') { include '**/*.java' },

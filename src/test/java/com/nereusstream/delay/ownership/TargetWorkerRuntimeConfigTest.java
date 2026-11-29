@@ -18,7 +18,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-class TargetWorkerRuntimeConfigTest {
+public class TargetWorkerRuntimeConfigTest {
     private static final TargetSourceOperationEnvelope.Bounds FIXED_SOURCE = TargetSourceOperationEnvelope.basic();
 
     @TempDir
@@ -231,7 +231,7 @@ class TargetWorkerRuntimeConfigTest {
         return values(root.resolve("db"));
     }
 
-    static Map<String, String> values(Path dbPath) {
+    public static Map<String, String> values(Path dbPath) {
         // Satisfy the current fixed Native calculation only; the original Source frame hold is still absent.
         final long frameBytes = FIXED_SOURCE.fixedMaximumFrameBytes();
         final long sourceTaskBytes = Math.addExact(frameBytes, TargetSourcePosition.MAX_CANONICAL_BYTES);
