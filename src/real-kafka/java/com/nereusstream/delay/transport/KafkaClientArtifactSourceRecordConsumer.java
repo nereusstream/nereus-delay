@@ -44,6 +44,8 @@ public final class KafkaClientArtifactSourceRecordConsumer implements SourceReco
     private final boolean target;
     private final ArrayDeque<BufferedRecord> buffered = new ArrayDeque<>();
     private BufferedRecord inFlight;
+    // Retain the raw frame and its decode loan until local cleanup actually exits after a confirmed ACK.
+    private BufferedRecord acknowledgedFrame;
     private KafkaSourcePosition lastAcknowledged;
     private TargetWorkerSourceStartup frameStartup;
     private TargetWorkerSourceStartup.FrameDecodeLoan frameDecode;
@@ -142,6 +144,9 @@ public final class KafkaClientArtifactSourceRecordConsumer implements SourceReco
         if (inFlight != null) {
             throw new IllegalStateException("previous Kafka source record has not been ACKed");
         }
+        if (!cleanupAcknowledgedFrame()) {
+            return Optional.empty();
+        }
         if (buffered.isEmpty()) {
             final GuardedConsumerRecords<byte[], byte[]> records = consumer.pollGuarded(pollTimeout);
             final GuardedFetchEvidence evidence = KafkaClientArtifactFetchEvidence.requireBatch(records, expectedGuard);
@@ -202,22 +207,29 @@ public final class KafkaClientArtifactSourceRecordConsumer implements SourceReco
         frameDecode.requireCurrent();
     }
 
-    private void releaseFrameDecode(SourceReplayEntry actual) {
+    private void requireFrameDecode(SourceReplayEntry actual) {
         if (!target) {
             return;
         }
         if (frameDecode == null || decodedFrameEntry != actual) {
             throw new IllegalStateException("Kafka ACK changed its original frame decode loan");
         }
+    }
+
+    private boolean cleanupAcknowledgedFrame() {
+        if (acknowledgedFrame == null) {
+            return true;
+        }
         frameDecode.requestRelease();
         if (!frameDecode.cleanupComplete()) {
-            throw new TargetWorkerSourceStartup.FrameCapacityUnavailable(
-                    "Kafka ACK retains its original frame decode cleanup");
+            return false;
         }
         frameDecode = null;
         frameDecodePosition = null;
         frameDecodeBytes = 0;
         decodedFrameEntry = null;
+        acknowledgedFrame = null;
+        return true;
     }
 
     @Override
@@ -226,6 +238,7 @@ public final class KafkaClientArtifactSourceRecordConsumer implements SourceReco
             firstClose = backend.originalClose();
         }
         if (closed && (firstClose == null || !firstClose.isCompletedExceptionally())) {
+            requireAcknowledgedFrameCleanup();
             return;
         }
         closing = true;
@@ -246,11 +259,19 @@ public final class KafkaClientArtifactSourceRecordConsumer implements SourceReco
         try {
             firstClose.copy().get(30_000, java.util.concurrent.TimeUnit.MILLISECONDS);
             closed = true;
+            requireAcknowledgedFrameCleanup();
         } catch (InterruptedException failed) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("K1 Source close interrupted", failed);
         } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failed) {
             throw new IllegalStateException("K1 Source original close remains unconfirmed", failed);
+        }
+    }
+
+    private void requireAcknowledgedFrameCleanup() {
+        if (!cleanupAcknowledgedFrame()) {
+            throw new TargetWorkerSourceStartup.FrameCapacityUnavailable(
+                    "Kafka Source close retains its original frame decode cleanup");
         }
     }
 
@@ -346,6 +367,11 @@ public final class KafkaClientArtifactSourceRecordConsumer implements SourceReco
 
     private SourceAcknowledgement.AcknowledgementResult acknowledge(
             final BufferedRecord fetched, final SourceReplayEntry expected, final SourceReplayEntry candidate) {
+        synchronized (this) {
+            if (candidate == expected && acknowledgedFrame == fetched && decodedFrameEntry == expected) {
+                return SourceAcknowledgement.AcknowledgementResult.acked();
+            }
+        }
         if (backend != null) {
             try {
                 return backend.nativeOperation(
@@ -371,6 +397,7 @@ public final class KafkaClientArtifactSourceRecordConsumer implements SourceReco
             }
         }
         try {
+            requireFrameDecode(expected);
             consumer.commitSync(java.util.Map.of(
                     topicPartition, new OffsetAndMetadata(fetched.record().offset() + 1)));
             synchronized (this) {
@@ -378,8 +405,10 @@ public final class KafkaClientArtifactSourceRecordConsumer implements SourceReco
                     return SourceAcknowledgement.AcknowledgementResult.unknown(
                             new IllegalStateException("Kafka source ACK state changed"));
                 }
-                releaseFrameDecode(expected);
                 lastAcknowledged = (KafkaSourcePosition) expected.position();
+                if (target) {
+                    acknowledgedFrame = fetched;
+                }
                 inFlight = null;
             }
             return SourceAcknowledgement.AcknowledgementResult.acked();

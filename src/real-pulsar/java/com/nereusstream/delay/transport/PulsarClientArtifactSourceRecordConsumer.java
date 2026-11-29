@@ -40,6 +40,8 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
     private Message<byte[]> buffered;
     private SourceConnectionProof bufferedProof;
     private Message<byte[]> inFlight;
+    // Retain the raw frame and its decode loan until local cleanup actually exits after a confirmed ACK.
+    private Message<byte[]> acknowledgedFrame;
     private SourceConnectionProof inFlightProof;
     private PulsarSourcePosition lastAcknowledged;
     private SourceConnectionProof lastAckProof;
@@ -195,6 +197,9 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
         if (inFlight != null) {
             throw new IllegalStateException("previous Pulsar source record has not been ACKED");
         }
+        if (!cleanupAcknowledgedFrame()) {
+            return Optional.empty();
+        }
         final SourceConnectionProof beforeReceive = currentProofOrEmpty().orElse(null);
         if (beforeReceive == null) {
             return Optional.empty();
@@ -297,24 +302,29 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
         frameDecode.requireCurrent();
     }
 
-    private void releaseFrameDecode(SourceReplayEntry actual) {
+    private void requireFrameDecode(SourceReplayEntry actual) {
         if (!target) {
             return;
         }
         if (frameDecode == null || decodedFrameEntry != actual) {
             throw new IllegalStateException("Pulsar ACK changed its original frame decode loan");
         }
-        clearFrameDecode();
     }
 
     private void clearFrameDecode() {
+        if (!completeFrameDecodeCleanup()) {
+            throw new TargetWorkerSourceStartup.FrameCapacityUnavailable(
+                    "Pulsar retains its original frame decode cleanup");
+        }
+    }
+
+    private boolean completeFrameDecodeCleanup() {
         if (frameDecode == null) {
-            return;
+            return true;
         }
         frameDecode.requestRelease();
         if (!frameDecode.cleanupComplete()) {
-            throw new TargetWorkerSourceStartup.FrameCapacityUnavailable(
-                    "Pulsar retains its original frame decode cleanup");
+            return false;
         }
         frameDecode = null;
         frameDecodePosition = null;
@@ -322,6 +332,18 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
         frameDecodeGeneration = null;
         frameDecodeGuard = null;
         decodedFrameEntry = null;
+        return true;
+    }
+
+    private boolean cleanupAcknowledgedFrame() {
+        if (acknowledgedFrame == null) {
+            return true;
+        }
+        if (!completeFrameDecodeCleanup()) {
+            return false;
+        }
+        acknowledgedFrame = null;
+        return true;
     }
 
     @Override
@@ -342,6 +364,10 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
                 }
                 throw new IllegalStateException("Pulsar guarded source close failed", failure);
             }
+        }
+        if (!cleanupAcknowledgedFrame()) {
+            throw new TargetWorkerSourceStartup.FrameCapacityUnavailable(
+                    "Pulsar Source close retains its original frame decode cleanup");
         }
     }
 
@@ -460,6 +486,9 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
             final SourceReplayEntry expected,
             final com.nereusstream.delay.ownership.SourceReplayEntry candidate) {
         synchronized (this) {
+            if (candidate == expected && acknowledgedFrame == message && decodedFrameEntry == expected) {
+                return SourceAcknowledgement.AcknowledgementResult.acked();
+            }
             if (candidate != expected || inFlight != message || closed) {
                 return SourceAcknowledgement.AcknowledgementResult.unknown(
                         new IllegalStateException("Pulsar source ACK entry identity changed"));
@@ -467,6 +496,7 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
         }
         nativeCalls.incrementAndGet();
         try {
+            requireFrameDecode(expected);
             final SourceConnectionProof acknowledgedProof;
             if (backend != null) {
                 backend.requireSourceOperation(
@@ -493,9 +523,11 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
                     return SourceAcknowledgement.AcknowledgementResult.unknown(
                             new IllegalStateException("Pulsar source ACK state changed"));
                 }
-                releaseFrameDecode(expected);
                 lastAcknowledged = (PulsarSourcePosition) expected.position();
                 lastAckProof = acknowledgedProof;
+                if (target) {
+                    acknowledgedFrame = message;
+                }
                 inFlight = null;
                 inFlightProof = null;
             }
