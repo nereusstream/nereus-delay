@@ -55,6 +55,7 @@ docker run --rm --network "${network}" --memory 1g --pids-limit 256 \
     --mount "type=bind,src=${stage},dst=/k2-app,readonly" \
     --mount "type=bind,src=${reports},dst=/reports" \
     --env NEREUS_DELAY_K2_MANAGEMENT_MTLS=1 --env NEREUS_DELAY_K2_VERIFY_V6=1 \
+    --env "NEREUS_DELAY_K2_VERIFY_COLD=${NEREUS_DELAY_K2_VERIFY_COLD:-0}" \
     --env NEREUS_DELAY_K2_TLS_DIRECTORY=/k2-tls \
     --env NEREUS_DELAY_K2_LEGACY_CATALOG_CLASSPATH=/k2-app/legacy.classpath \
     --env NEREUS_DELAY_OXIA_ENDPOINT=k2-oxia:6648 --entrypoint java "${image}" \

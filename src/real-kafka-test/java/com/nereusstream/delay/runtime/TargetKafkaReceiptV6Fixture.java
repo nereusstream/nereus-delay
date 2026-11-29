@@ -60,14 +60,69 @@ final class TargetKafkaReceiptV6Fixture {
             SharedRocksDbResources resources,
             ThreadPoolExecutor io)
             throws Exception {
-        final String targetName = required("kafkaTargetTopic") + "-v6";
+        final boolean cold = "1".equals(System.getenv("NEREUS_DELAY_K2_VERIFY_COLD"));
+        final String suffix = cold ? "-v6-cold" : "-v6";
+        final String targetName = required("kafkaTargetTopic") + suffix;
         try (var broker = new TargetBaselineKafkaBroker(
-                        required("kafkaBootstrap"),
-                        required("kafkaSourceTopic") + "-v6",
+                required("kafkaBootstrap"),
+                required("kafkaSourceTopic") + suffix,
+                targetName,
+                material.scope.shard(),
+                tls.bootstrap())) {
+            final var prior = original(
+                    tls,
+                    setup,
+                    observer,
+                    receipt,
+                    endpoint,
+                    prefix,
+                    directory,
+                    legacy,
+                    material,
+                    rootAuthority,
+                    resources,
+                    io,
+                    broker,
+                    targetName,
+                    cold);
+            if (cold) {
+                TargetKafkaReceiptColdFixture.verify(
+                        tls,
+                        setup,
+                        observer,
+                        receipt,
+                        endpoint,
+                        prefix,
+                        directory,
+                        legacy,
+                        rootAuthority,
+                        resources,
+                        io,
+                        broker,
                         targetName,
-                        material.scope.shard(),
-                        tls.bootstrap());
-                var session = TargetNativeRecoveryRealKafkaTest.connect(endpoint, "default", "k2-original", prefix)) {
+                        java.util.Objects.requireNonNull(prior));
+            }
+        }
+    }
+
+    private static TargetKafkaReceiptColdFixture.Prior original(
+            TargetKafkaReceiptMtlsFixture tls,
+            Admin setup,
+            OxiaSyncOwnerLeaseBackend.ClientHandle observer,
+            TargetKafkaLegacyCatalogUpgradeRealTest.ReceiptTopic receipt,
+            String endpoint,
+            String prefix,
+            Path directory,
+            TargetKafkaReceiptControlArtifact legacy,
+            TargetProtocolStoreTestFixture material,
+            TargetCatalogRootAuthority rootAuthority,
+            SharedRocksDbResources resources,
+            ThreadPoolExecutor io,
+            TargetBaselineKafkaBroker broker,
+            String targetName,
+            boolean cold)
+            throws Exception {
+        try (var session = TargetNativeRecoveryRealKafkaTest.connect(endpoint, "default", "k2-original", prefix)) {
             final var leases = new OxiaOwnerLeaseStore(session.backend());
             final var activated = new AtomicReference<OwnerLease>();
             final var credential = new AtomicReference<TargetKafkaK2CredentialFixture>();
@@ -154,7 +209,7 @@ final class TargetKafkaReceiptV6Fixture {
                                     prefix + "/target-kafka-receipt-storage");
                         }
                     });
-                    withManaged(endpoint, prefix + "/v6-observer", resources, io, handle -> {
+                    return withManaged(endpoint, prefix + "/v6-observer", resources, io, handle -> {
                         try (var manager = tls.openManager(managerImage, material.keys)) {
                             final var original = TargetKafkaReceiptMtlsFixture.attached(
                                     handle,
@@ -204,7 +259,22 @@ final class TargetKafkaReceiptV6Fixture {
                                     lease,
                                     adoption,
                                     broker,
-                                    io);
+                                    io,
+                                    !cold);
+                            if (cold) {
+                                broker.closeSourceWriter();
+                                return new TargetKafkaReceiptColdFixture.Prior(
+                                        new TargetNativeRecoveryRealKafkaTest.Prior(
+                                                material,
+                                                state.retryPolicy(),
+                                                state.admission(),
+                                                state.admissionSource(),
+                                                state.attemptBudget(),
+                                                lease,
+                                                state.store().metadata().storeIncarnation()),
+                                        active,
+                                        activeManagement);
+                            }
                             return null;
                         }
                     });

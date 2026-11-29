@@ -22,6 +22,7 @@ import com.nereusstream.delay.protocol.PublishEvidence;
 import com.nereusstream.delay.protocol.PublishEvidenceKind;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.SystemMutation;
+import com.nereusstream.delay.protocol.TargetKafkaReceiptMapping;
 import com.nereusstream.delay.protocol.TargetKafkaReceiptWire;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -279,16 +280,11 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
             throws Exception {
         final var mapping = request.applied().kafkaMapping();
         assertArrayEquals(mapping.canonicalBytes(), observation.mapping().canonicalBytes());
-        TargetKafkaReceiptWire.requirePublished(mapping, observation.evidence());
         final var business = requireSingleCommitted(targetTopic, targetId, 0, 0);
         requireBusinessRecord(request, business);
-        final var binding = mapping.admission().kafkaReceipt();
-        final var receipt = requireSingleCommitted(
-                binding.receiptPhysicalTopic(), binding.receiptResource().receiptTopicUuid(),
-                binding.receiptPartition(), binding.scanStartOffset());
-        TargetKafkaReceiptWire.requireRecord(mapping, receipt.key(), receipt.value());
-        assertEquals(number(observation.evidence(), 2), receipt.offset());
+        final var receipt = requireCommittedReceipt(mapping, observation.evidence());
         assertEquals(observation.brokerPersistenceTime(), receipt.timestamp());
+        final var binding = mapping.admission().kafkaReceipt();
         final String transaction =
                 new String(mapping.admission().channel().context().producerIdentity(), StandardCharsets.US_ASCII);
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -314,6 +310,34 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
             // A transaction marker can advance the producer epoch and reset the partition's sequence state.
             assertTrue(matching.getFirst().currentTransactionStartOffset().isEmpty());
         }
+    }
+
+    public void requireRecoveredTransaction(TargetKafkaReceiptMapping mapping, PublishEvidence evidence) {
+        final var publication = mapping.admission().publication();
+        assertEquals(target(), publication.physical());
+        final var business = requireSingleCommitted(targetTopic, targetId, 0, 0);
+        assertArrayEquals(publication.payloadSha256(), Bytes.sha256(business.value()));
+        assertArrayEquals(
+                publication.publishAttemptId(),
+                business.headers().lastHeader("nereus.delay.attempt_id").value());
+        assertArrayEquals(
+                publication.preparedPublishHash(),
+                business.headers().lastHeader("nereus.delay.prepared_hash").value());
+        requireCommittedReceipt(mapping, evidence);
+    }
+
+    private ConsumerRecord<byte[], byte[]> requireCommittedReceipt(
+            TargetKafkaReceiptMapping mapping, PublishEvidence evidence) {
+        TargetKafkaReceiptWire.requirePublished(mapping, evidence);
+        final var binding = mapping.admission().kafkaReceipt();
+        final var record = requireSingleCommitted(
+                binding.receiptPhysicalTopic(),
+                binding.receiptResource().receiptTopicUuid(),
+                binding.receiptPartition(),
+                binding.scanStartOffset());
+        TargetKafkaReceiptWire.requireRecord(mapping, record.key(), record.value());
+        assertEquals(number(evidence, 2), record.offset());
+        return record;
     }
 
     private void requireBusinessRecord(TargetOrdinaryPublishRequest request, ConsumerRecord<byte[], byte[]> read) {

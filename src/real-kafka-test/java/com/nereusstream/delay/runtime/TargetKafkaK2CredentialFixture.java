@@ -57,19 +57,22 @@ final class TargetKafkaK2CredentialFixture implements ProfileCatalog {
             long validUntil)
             throws Exception {
         this.profile = profile;
+        final long generation = context.channelGeneration();
         final var target = physical.resource().kafka();
         final String principal = TargetKafkaReceiptMtlsFixture.WORKER;
         final String transaction = new String(context.producerIdentity(), StandardCharsets.US_ASCII);
         final var topicPattern = new ResourcePattern(ResourceType.TOPIC, topic, PatternType.LITERAL);
         final var idPattern = new ResourcePattern(ResourceType.TRANSACTIONAL_ID, transaction, PatternType.LITERAL);
-        setup.createAcls(List.of(
-                        allow(topicPattern, principal, AclOperation.DESCRIBE),
-                        allow(topicPattern, principal, AclOperation.READ),
-                        allow(topicPattern, principal, AclOperation.WRITE),
-                        allow(idPattern, principal, AclOperation.DESCRIBE),
-                        allow(idPattern, principal, AclOperation.WRITE)))
-                .all()
-                .get(12, TimeUnit.SECONDS);
+        if (generation == 1) {
+            setup.createAcls(List.of(
+                            allow(topicPattern, principal, AclOperation.DESCRIBE),
+                            allow(topicPattern, principal, AclOperation.READ),
+                            allow(topicPattern, principal, AclOperation.WRITE),
+                            allow(idPattern, principal, AclOperation.DESCRIBE),
+                            allow(idPattern, principal, AclOperation.WRITE)))
+                    .all()
+                    .get(12, TimeUnit.SECONDS);
+        }
         try (var worker = Admin.create(tls.worker())) {
             final var cluster = worker.describeCluster().clusterId().get(10, TimeUnit.SECONDS);
             assertEquals(target.authenticatedClusterId(), cluster);
@@ -100,7 +103,7 @@ final class TargetKafkaK2CredentialFixture implements ProfileCatalog {
         final var ownerOnlyDirectory =
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"));
         final var ownerOnlyFile = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
-        final var credentialRoot = Files.createDirectory(root.resolve("credentials"), ownerOnlyDirectory);
+        final var credentialRoot = Files.createDirectories(root.resolve("credentials"), ownerOnlyDirectory);
         final String id = UUID.randomUUID().toString().replace("-", "");
         final String version = UUID.randomUUID().toString().replace("-", "");
         final var material = Files.createDirectory(
@@ -125,7 +128,7 @@ final class TargetKafkaK2CredentialFixture implements ProfileCatalog {
             CanonicalProtobuf.bytes(out, 2, Bytes.hexToBytes(id));
             CanonicalProtobuf.bytes(out, 3, Bytes.hexToBytes(version));
             CanonicalProtobuf.bytes(out, 4, profile.ref().canonicalBytes());
-            CanonicalProtobuf.uint64Bits(out, 5, 1);
+            CanonicalProtobuf.uint64Bits(out, 5, generation);
             CanonicalProtobuf.bytes(out, 6, Bytes.sha256(ref));
             CanonicalProtobuf.bytes(out, 7, scope);
             CanonicalProtobuf.bytes(out, 8, fingerprint);
@@ -141,7 +144,7 @@ final class TargetKafkaK2CredentialFixture implements ProfileCatalog {
         final var at = now();
         final var attestation = CredentialEquivalenceAttestation.signed(
                 profile.ref(),
-                1,
+                generation,
                 Bytes.sha256(ref),
                 scope,
                 fingerprint,
@@ -152,7 +155,7 @@ final class TargetKafkaK2CredentialFixture implements ProfileCatalog {
                 Bytes.sha256(evidence),
                 1,
                 issuer.getPrivate());
-        binding = CredentialBinding.create(profile.ref(), 1, ref, attestation);
+        binding = CredentialBinding.create(profile.ref(), generation, ref, attestation);
         protection = CredentialBindingProtection.forBinding(binding, validUntil, 0, 0, 0, 1);
         channel = new TargetChannelIdentity(
                 context,
@@ -160,7 +163,7 @@ final class TargetKafkaK2CredentialFixture implements ProfileCatalog {
                         profile.ref(),
                         CredentialUseKind.DESTINATION_CHANNEL,
                         context.credentialHolderScope(),
-                        1,
+                        generation,
                         binding.bindingDigest(),
                         fingerprint,
                         at,

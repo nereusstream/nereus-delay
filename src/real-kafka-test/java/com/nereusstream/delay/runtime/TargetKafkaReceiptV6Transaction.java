@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import com.nereusstream.delay.adapter.DestinationPublishAdapter;
 import com.nereusstream.delay.adapter.DestinationPublishResult;
 import com.nereusstream.delay.ownership.LocalBrokerMtlsResolver;
 import com.nereusstream.delay.ownership.OwnerLease;
@@ -30,6 +31,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -47,7 +49,8 @@ final class TargetKafkaReceiptV6Transaction {
             OwnerLease lease,
             TargetExternalEvidenceStore.Adoption adopted,
             TargetBaselineKafkaBroker broker,
-            ThreadPoolExecutor io)
+            ThreadPoolExecutor io,
+            boolean settle)
             throws Exception {
         final var mapping = adopted.mapping();
         final var admitted = state.currentApplied();
@@ -107,38 +110,49 @@ final class TargetKafkaReceiptV6Transaction {
         final var limits = new KafkaClientArtifactTargetTransactionalFactory.Limits(
                 Duration.ofSeconds(20), Duration.ofMillis(600), 16, 1 << 20);
         final var actual = new AtomicReference<KafkaClientArtifactTargetTransactionalTransport>();
-        final var delivered = TargetBaselinePublicationRealKafkaTest.deliverApplied(
-                state,
-                broker.target(),
-                () -> {
-                    final var transport = KafkaClientArtifactTargetTransactionalFactory.open(
-                                    client,
-                                    client,
-                                    broker.target(),
-                                    state.channel(),
-                                    active.binding(),
-                                    activation,
-                                    protection,
-                                    io,
-                                    limits)
-                            .get(30, TimeUnit.SECONDS);
-                    actual.set(transport);
-                    return transport;
-                },
-                (request, result) -> {
-                    if (result.disposition() != DestinationPublishResult.Disposition.PUBLISHED) {
-                        throw new IllegalStateException(
-                                "K2 transaction did not publish",
-                                actual.get().firstFailure().orElse(null));
-                    }
-                    final var observation = actual.get().requireObservation(request, result);
-                    broker.requireCommittedTransaction(request, observation);
-                },
-                owner);
+        final Callable<DestinationPublishAdapter> opening = () -> {
+            final var transport = KafkaClientArtifactTargetTransactionalFactory.open(
+                            client,
+                            client,
+                            broker.target(),
+                            state.channel(),
+                            active.binding(),
+                            activation,
+                            protection,
+                            io,
+                            limits)
+                    .get(30, TimeUnit.SECONDS);
+            actual.set(transport);
+            return transport;
+        };
+        final TargetBaselinePublicationRealKafkaTest.PublishedRecord committed = (request, result) -> {
+            if (result.disposition() != DestinationPublishResult.Disposition.PUBLISHED) {
+                throw new IllegalStateException(
+                        "K2 transaction did not publish",
+                        actual.get().firstFailure().orElse(null));
+            }
+            final var observation = actual.get().requireObservation(request, result);
+            broker.requireCommittedTransaction(request, observation);
+        };
+        final var delivered = settle
+                ? TargetBaselinePublicationRealKafkaTest.deliverApplied(
+                        state, broker.target(), opening, committed, owner)
+                : TargetBaselinePublicationRealKafkaTest.stopBeforeSource(
+                        state, broker.target(), opening, committed, owner);
         assertEquals(
                 DestinationPublishResult.Disposition.PUBLISHED,
                 delivered.actualResult().disposition());
         assertTrue(actual.get().closeCompleted(), "transaction producer and its reader must actually exit");
+        if (!settle) {
+            assertNull(state.outcome());
+            assertEquals(state.admissionSource(), state.store().appliedShardLogPosition());
+            assertEquals(
+                    TargetQuotaAttemptBudget.Phase.ADMITTED,
+                    state.attemptBudget().phase());
+            final var barrier = broker.requireOriginalAndCaptureBarrier(state.admission(), state.admissionSource());
+            assertEquals(state.admissionSource().offset() + 1, barrier.exclusiveOffset());
+            return;
+        }
         assertEquals(state.admissionSource().offset() + 1, state.outcomeSource().offset());
         assertTrue(state.outcome().verifySignature(state.fixture().keys.getPublic()));
         broker.requireOriginal(state.outcome(), state.outcomeSource());

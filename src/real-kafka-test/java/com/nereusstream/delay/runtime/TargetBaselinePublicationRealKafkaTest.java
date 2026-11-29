@@ -3,6 +3,7 @@ package com.nereusstream.delay.runtime;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.adapter.BoundedDestinationPublishAdapter;
 import com.nereusstream.delay.adapter.DestinationPhysicalAdmission;
@@ -117,6 +118,27 @@ class TargetBaselinePublicationRealKafkaTest {
             PublishedRecord record,
             Runnable requireOwner)
             throws Exception {
+        return completePublication(state, target, opening, record, requireOwner, true);
+    }
+
+    static Delivered stopBeforeSource(
+            TargetBaselinePublicationFixture state,
+            CanonicalTargetPartition target,
+            Callable<DestinationPublishAdapter> opening,
+            PublishedRecord record,
+            Runnable requireOwner)
+            throws Exception {
+        return completePublication(state, target, opening, record, requireOwner, false);
+    }
+
+    private static Delivered completePublication(
+            TargetBaselinePublicationFixture state,
+            CanonicalTargetPartition target,
+            Callable<DestinationPublishAdapter> opening,
+            PublishedRecord record,
+            Runnable requireOwner,
+            boolean appendOutcome)
+            throws Exception {
         final var io = new ThreadPoolExecutor(
                 1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4), new ThreadPoolExecutor.AbortPolicy());
         final var physical = new DestinationPhysicalAdmission(1, 1 << 20);
@@ -132,6 +154,7 @@ class TargetBaselinePublicationRealKafkaTest {
         final var first = new CompletableFuture<SystemMutationResult>();
         final var result = new AtomicReference<DestinationPublishResult>();
         final var originalRequest = new AtomicReference<TargetOrdinaryPublishRequest>();
+        final var stopped = new IllegalStateException("test interruption before original Source append");
         try (var bounded = new BoundedDestinationPublishAdapter(opening.call(), physical, workClasses(), io)) {
             final var sender = new TargetOrdinaryPublishExecutor(
                     bounded,
@@ -156,6 +179,10 @@ class TargetBaselinePublicationRealKafkaTest {
                     new TargetPublishOutcomeMutationFactory(
                             1, state.fixture().keys.getPrivate(), at -> requireOwner.run()),
                     mutation -> {
+                        if (!appendOutcome) {
+                            first.completeExceptionally(stopped);
+                            throw stopped;
+                        }
                         try {
                             requireOwner.run();
                             first.complete(state.applyOutcome(mutation, result.get()));
@@ -167,24 +194,42 @@ class TargetBaselinePublicationRealKafkaTest {
                     io);
             final var payload = state.message().inlinePayload();
             final var submitted = sender.submit(PayloadForPublish.inline(payload), ResolvedPayload.of(payload));
-            final var appliedOutcome = first.get(60, TimeUnit.SECONDS);
+            try {
+                final var appliedOutcome = first.get(60, TimeUnit.SECONDS);
+                assertTrue(appendOutcome);
+                assertEquals(ApplyStatus.APPLIED, appliedOutcome.applyStatus());
+                assertEquals(StableCode.OK, appliedOutcome.stableCode());
+            } catch (java.util.concurrent.ExecutionException failure) {
+                if (appendOutcome || failure.getCause() != stopped) {
+                    throw failure;
+                }
+            }
             // The handoff completes its original callback after recording the exact Source first.
             io.submit(() -> {}).get(10, TimeUnit.SECONDS);
-            assertEquals(ApplyStatus.APPLIED, appliedOutcome.applyStatus());
-            assertEquals(StableCode.OK, appliedOutcome.stableCode());
-            assertTrue(submitted.handedOff());
+            assertEquals(appendOutcome, submitted.handedOff());
             assertNotNull(submitted.mutation().orElseThrow());
             assertEquals(
                     DestinationPublishResult.Disposition.PUBLISHED,
                     submitted.result().orElseThrow().disposition());
-            assertTrue(submitted.failure().isEmpty());
-            state.assertPublished();
+            if (appendOutcome) {
+                assertTrue(submitted.failure().isEmpty());
+                state.assertPublished();
+            } else {
+                assertEquals(stopped, submitted.failure().orElseThrow());
+                assertTrue(submitted
+                        .mutation()
+                        .orElseThrow()
+                        .verifySignature(state.fixture().keys.getPublic()));
+                assertNull(state.outcome());
+            }
             assertEquals(0, physical.workerSnapshot().activeRequests());
             assertEquals(0, physical.workerSnapshot().activeBytes());
-            System.out.println("Target BASELINE real Source outcome APPLIED: Admission="
-                    + state.admissionSource().offset() + " Outcome="
-                    + state.outcomeSource().offset()
-                    + "; exact Message/attempt terminal and retained budget verified.");
+            if (appendOutcome) {
+                System.out.println("Target real Source outcome APPLIED: Admission="
+                        + state.admissionSource().offset() + " Outcome="
+                        + state.outcomeSource().offset()
+                        + "; exact Message/attempt terminal and retained budget verified.");
+            }
             return new Delivered(originalRequest.get(), result.get());
         } finally {
             io.shutdown();
