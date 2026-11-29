@@ -413,7 +413,7 @@ public final class PulsarClientArtifactAttemptJournal implements PulsarAttemptJo
                     consumer, expectedGuard, resource.physicalTopic(), resource.partition(), responseTimeout);
             @SuppressWarnings("deprecation")
             final MessageId replayThrough = consumer.getLastMessageId();
-            if (MessageId.earliest.equals(replayThrough)) {
+            if (emptyNativeTail(replayThrough, resource.partition())) {
                 return Optional.empty();
             }
             PulsarAttemptJournal.JournalPosition exact = null;
@@ -611,7 +611,7 @@ public final class PulsarClientArtifactAttemptJournal implements PulsarAttemptJo
                     consumer, expectedGuard, resource.physicalTopic(), resource.partition(), responseTimeout);
             @SuppressWarnings("deprecation")
             final MessageId replayThrough = consumer.getLastMessageId();
-            if (MessageId.earliest.equals(replayThrough)) {
+            if (emptyNativeTail(replayThrough, resource.partition())) {
                 return 0;
             }
             int records = 0;
@@ -719,6 +719,16 @@ public final class PulsarClientArtifactAttemptJournal implements PulsarAttemptJo
         final long brokerTimestamp = message.getBrokerPublishTime()
                 .orElseThrow(() -> new IllegalStateException("Attempt Journal replay lacks Broker persistence time"));
         return position(advanced, brokerTimestamp, "Attempt Journal replay");
+    }
+
+    /** The consumer GetLastMessageId RPC preserves the physical partition of its empty (-1, -1) tail. */
+    static boolean emptyNativeTail(MessageId tail, int partition) {
+        return tail instanceof MessageIdAdv nativeTail
+                && nativeTail.getLedgerId() == -1
+                && nativeTail.getEntryId() == -1
+                && (nativeTail.getPartitionIndex() == -1 || nativeTail.getPartitionIndex() == partition)
+                && nativeTail.getBatchIndex() == -1
+                && nativeTail.getFirstChunkMessageId() == null;
     }
 
     private static PulsarAttemptJournal.JournalPosition position(

@@ -70,7 +70,7 @@ class TargetBaselinePulsarPublicationRealTest {
         }
     }
 
-    private static void requirePulsarSdk() throws Exception {
+    static void requirePulsarSdk() throws Exception {
         final String[] jars = required("pulsarClientClasspath").split(java.io.File.pathSeparator);
         if (jars.length != 3) {
             throw new IllegalStateException("P1 fixture requires the three explicitly locked SDK artifacts");

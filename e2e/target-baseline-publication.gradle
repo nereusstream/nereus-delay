@@ -64,27 +64,33 @@ gradle.projectsEvaluated {
         options.encoding = 'UTF-8'
         options.compilerArgs += ['-Xlint:all', '-Werror']
     }
-    p.tasks.register('testRealPulsarTargetPublication', Test) {
-        dependsOn compilePulsar
-        useJUnitPlatform()
-        testClassesDirs = p.files(pulsarClasses)
-        classpath = p.files(pulsarClasses, p.sourceSets.test.output, p.sourceSets.main.output,
-                p.sourceSets.realKafka.output, p.sourceSets.realPulsar.output,
-                kafka == null ? p.files() : p.files(kafka), pulsarFiles, pulsarTestDependencies, pulsarRuntimeFiles)
-        include '**/TargetBaselinePulsarPublicationRealTest.class'
-        maxParallelForks = 1
-        outputs.upToDateWhen { false }
-        doFirst {
-            ['kafkaBootstrap', 'kafkaSourceTopic', 'kafkaTargetTopic', 'kafkaClientJar',
-             'pulsarServiceUrl', 'pulsarAdminUrl', 'pulsarTargetTopic',
-             'pulsarClientClasspath', 'pulsarRuntimeDir'].each { key ->
-                def value = p.findProperty(key)
-                if (value == null || value.toString().isBlank()) {
-                    throw new GradleException("testRealPulsarTargetPublication requires -P${key}=...")
-                }
-                systemProperty "nereus.delay.${key}", value.toString()
+    ['testRealPulsarTargetPublication': 'TargetBaselinePulsarPublicationRealTest',
+     'testRealPulsarManagedCompletion': 'TargetManagedPulsarCompletionRealTest'].each { taskName, testClass ->
+        p.tasks.register(taskName, Test) {
+            dependsOn compilePulsar
+            useJUnitPlatform()
+            testClassesDirs = p.files(pulsarClasses)
+            classpath = p.files(pulsarClasses, p.sourceSets.test.output, p.sourceSets.main.output,
+                    p.sourceSets.realKafka.output, p.sourceSets.realPulsar.output,
+                    kafka == null ? p.files() : p.files(kafka), pulsarFiles, pulsarTestDependencies, pulsarRuntimeFiles)
+            include "**/${testClass}.class"
+            if (taskName == 'testRealPulsarManagedCompletion') {
+                include '**/PulsarClientArtifactAttemptJournalTailTest.class'
             }
+            maxParallelForks = 1
+            outputs.upToDateWhen { false }
+            doFirst {
+                ['kafkaBootstrap', 'kafkaSourceTopic', 'kafkaTargetTopic', 'kafkaClientJar',
+                 'pulsarServiceUrl', 'pulsarAdminUrl', 'pulsarTargetTopic',
+                 'pulsarClientClasspath', 'pulsarRuntimeDir'].each { key ->
+                    def value = p.findProperty(key)
+                    if (value == null || value.toString().isBlank()) {
+                        throw new GradleException("${taskName} requires -P${key}=...")
+                    }
+                    systemProperty "nereus.delay.${key}", value.toString()
+                }
+            }
+            testLogging { events 'passed', 'failed', 'skipped'; showStandardStreams = true }
         }
-        testLogging { events 'passed', 'failed', 'skipped'; showStandardStreams = true }
     }
 }

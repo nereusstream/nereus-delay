@@ -11,16 +11,17 @@ import com.nereusstream.delay.adapter.TargetOrdinaryPublishRequest;
 import com.nereusstream.delay.ownership.TargetChannelControlMutationFactory;
 import com.nereusstream.delay.ownership.TargetPublishAdmissionMutationFactory;
 import com.nereusstream.delay.ownership.WorkerPublishOutcomeMutationFactory;
+import com.nereusstream.delay.protocol.AdapterKind;
 import com.nereusstream.delay.protocol.AdapterMetadata;
 import com.nereusstream.delay.protocol.ArtifactGenerationSet;
 import com.nereusstream.delay.protocol.AuthorIdentity;
+import com.nereusstream.delay.protocol.BrokerResourceIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalProtobuf;
 import com.nereusstream.delay.protocol.CanonicalScheduleIntent;
 import com.nereusstream.delay.protocol.CanonicalTargetPartition;
 import com.nereusstream.delay.protocol.CapacityDimension;
 import com.nereusstream.delay.protocol.CapacityVector;
-import com.nereusstream.delay.protocol.ChannelKind;
 import com.nereusstream.delay.protocol.ControlAuthor;
 import com.nereusstream.delay.protocol.ControlAuthorizationContext;
 import com.nereusstream.delay.protocol.ControlOperationAuthorization;
@@ -35,12 +36,14 @@ import com.nereusstream.delay.protocol.CredentialBindingHead;
 import com.nereusstream.delay.protocol.CredentialBindingProtection;
 import com.nereusstream.delay.protocol.CredentialUseKind;
 import com.nereusstream.delay.protocol.CredentialUseLease;
+import com.nereusstream.delay.protocol.DeliveryCapabilitySemantic;
 import com.nereusstream.delay.protocol.DestinationProfileSemantic;
 import com.nereusstream.delay.protocol.DlqExportMode;
 import com.nereusstream.delay.protocol.KafkaMetadata;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.NativeDeliveryPolicy;
 import com.nereusstream.delay.protocol.OrderingMode;
+import com.nereusstream.delay.protocol.OutcomeCapability;
 import com.nereusstream.delay.protocol.OwnerIdentity;
 import com.nereusstream.delay.protocol.PreparedCommand;
 import com.nereusstream.delay.protocol.PreparedControlOperation;
@@ -104,7 +107,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 
-/** Shared signed BASELINE Store fixture; all deployment authorities remain explicit test inputs. */
+/** Shared signed publication Store fixture; all deployment authorities remain explicit test inputs. */
 final class TargetBaselinePublicationFixture implements AutoCloseable {
     record OriginalControl(
             TargetCheckpointDependencies.ControlImage input,
@@ -179,6 +182,32 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     static TargetBaselinePublicationFixture open(
             Path root, CanonicalTargetPartition physical, ArtifactGenerationSet artifacts, Source source)
             throws Exception {
+        return open(root, physical, artifacts, source, null);
+    }
+
+    static TargetBaselinePublicationFixture openManagedPulsar(
+            Path root,
+            CanonicalTargetPartition physical,
+            ArtifactGenerationSet artifacts,
+            Source source,
+            DeliveryCapabilitySemantic managedCapability)
+            throws Exception {
+        java.util.Objects.requireNonNull(managedCapability, "original managed Pulsar capability");
+        if (physical.resource().kind() != BrokerResourceIdentity.Kind.PULSAR
+                || managedCapability.adapterKind() != AdapterKind.PULSAR
+                || managedCapability.outcomeCapability() != OutcomeCapability.PULSAR_BROKER_DEDUP) {
+            throw new IllegalArgumentException("managed Pulsar fixture requires its bound Target/Journal capability");
+        }
+        return open(root, physical, artifacts, source, managedCapability);
+    }
+
+    private static TargetBaselinePublicationFixture open(
+            Path root,
+            CanonicalTargetPartition physical,
+            ArtifactGenerationSet artifacts,
+            Source source,
+            DeliveryCapabilitySemantic managedCapability)
+            throws Exception {
         final long deadline = Math.addExact(System.currentTimeMillis(), WINDOW_MS);
         final var fixture = new TargetProtocolStoreTestFixture(deadline, deadline);
         final var config = ShardStoreConfig.defaults(root);
@@ -186,7 +215,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         ShardStore store = null;
         try {
             store = ShardStore.createTarget(config, fixture.scope.shard(), resources);
-            return new TargetBaselinePublicationFixture(resources, store, fixture, physical, artifacts, source);
+            return new TargetBaselinePublicationFixture(
+                    resources, store, fixture, physical, artifacts, source, managedCapability);
         } catch (Exception | Error failure) {
             try {
                 if (store != null) {
@@ -210,7 +240,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             TargetProtocolStoreTestFixture fixture,
             CanonicalTargetPartition physical,
             ArtifactGenerationSet artifacts,
-            Source source)
+            Source source,
+            DeliveryCapabilitySemantic managedCapability)
             throws Exception {
         this.resources = resources;
         this.store = store;
@@ -223,13 +254,14 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                     case KAFKA -> "kafka";
                     case PULSAR -> "pulsar";
                 };
-        final var template =
-                TargetDispatchCompatibility.decode(vector("target-compatibility", baseline + ".baseline.dispatch"));
+        final var template = TargetDispatchCompatibility.decode(vector(
+                "target-compatibility",
+                managedCapability == null ? baseline + ".baseline.dispatch" : "pulsar.journal.dispatch"));
         dispatch = new TargetDispatchCompatibility(
                 physical.id(),
                 template.authorizationScope(),
                 template.adapterEncodingVersion(),
-                template.capability(),
+                managedCapability == null ? template.capability() : managedCapability,
                 template.targetPrerequisitePolicyDigest(),
                 template.minimumTargetTopicTtlMs(),
                 template.minimumTargetTopicRetentionMs());
@@ -1236,8 +1268,11 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                     case KAFKA -> "kafka";
                     case PULSAR -> "pulsar";
                 };
-        final var template =
-                TargetChannelIdentity.decode(vector("target-binding-channel", "channel." + baseline + ".baseline"));
+        final var template = TargetChannelIdentity.decode(vector(
+                "target-binding-channel",
+                dispatch.capability().outcomeCapability() == OutcomeCapability.PULSAR_BROKER_DEDUP
+                        ? "channel.pulsar.journal"
+                        : "channel." + baseline + ".baseline"));
         final var context = new TargetChannelIdentity.Context(
                 fixture.scope.shard(),
                 dispatch.target(),
@@ -1245,10 +1280,10 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 allocation,
                 dispatch.digest(),
                 controls.digest(),
-                ChannelKind.BASELINE_PRODUCER,
+                template.context().kind(),
                 0,
                 generation,
-                null,
+                template.context().evidenceGeneration(),
                 template.context().resourceGuardAttestationDigest());
         final var lease = template.credentialLease();
         return new TargetChannelIdentity(

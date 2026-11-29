@@ -9,8 +9,10 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.nereusstream.delay.adapter.DestinationPublishResult;
 import com.nereusstream.delay.adapter.PinnedPulsarDestinationAdapter;
+import com.nereusstream.delay.adapter.PulsarSendAckEvidence;
 import com.nereusstream.delay.adapter.PulsarTargetResource;
 import com.nereusstream.delay.adapter.TargetOrdinaryPublishRequest;
+import com.nereusstream.delay.protocol.ArtifactGenerationSet;
 import com.nereusstream.delay.protocol.BrokerResourceIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalProtobuf;
@@ -19,9 +21,12 @@ import com.nereusstream.delay.protocol.PublishEvidence;
 import com.nereusstream.delay.protocol.PublishEvidenceKind;
 import com.nereusstream.delay.protocol.PulsarBrokerResourceIdentity;
 import com.nereusstream.delay.protocol.PulsarMetadata;
+import com.nereusstream.delay.protocol.PulsarPreparedRecord;
 import com.nereusstream.delay.protocol.PulsarReservedProperties;
 import com.nereusstream.delay.protocol.QueryCodecSupport;
 import com.nereusstream.delay.protocol.TargetChannelIdentity;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -34,12 +39,15 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pulsar.client.api.GuardedConsumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageIdAdv;
+import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.TopicResourceGuard;
 import org.apache.pulsar.client.api.TopicResourceGuardAttestation;
+import org.apache.pulsar.client.api.TypedMessageBuilder;
 
 /** One disposable P1 Target; Source, Store and deployment authority remain independent fixture inputs. */
 public final class TargetBaselinePulsarBroker implements AutoCloseable {
@@ -101,6 +109,12 @@ public final class TargetBaselinePulsarBroker implements AutoCloseable {
 
     /** Producer name and ACK hash come from the same actual named producer opened by the original P1 factory. */
     public PinnedPulsarDestinationAdapter adapter(TargetChannelIdentity channel) throws Exception {
+        return adapter(channel, null);
+    }
+
+    /** Observes the real SDK builder call while forwarding every operation to the same original producer. */
+    public PinnedPulsarDestinationAdapter adapter(TargetChannelIdentity channel, AtomicInteger sendCalls)
+            throws Exception {
         requireOpen();
         if (producerName != null) {
             throw new IllegalStateException("component Target already opened its one original producer");
@@ -117,11 +131,61 @@ public final class TargetBaselinePulsarBroker implements AutoCloseable {
             return new PinnedPulsarDestinationAdapter(
                     resource(),
                     new PulsarClientArtifactDestinationTransport(
-                            producer, cluster, incarnation, physicalTopic, createdAt, 0, producerNameHash));
+                            sendCalls == null ? producer : countSends(producer, sendCalls),
+                            cluster,
+                            incarnation,
+                            physicalTopic,
+                            createdAt,
+                            0,
+                            producerNameHash));
         } catch (RuntimeException | Error failure) {
             PulsarClientArtifactProducerClose.afterFailedCreation(client, producer, IO_TIMEOUT, failure);
             throw failure;
         }
+    }
+
+    /** The disposable business topic is configured before the managed Profile/channel is first used. */
+    public void enableManagedDedup() throws Exception {
+        requireOpen();
+        final var configured = request(adminPath + "/deduplicationEnabled", "POST", "true");
+        requireStatus(configured, "enable original managed dedup");
+        final var actual = request(adminPath + "/deduplicationEnabled", "GET", "");
+        requireStatus(actual, "read original managed dedup");
+        assertTrue(JsonParser.parseString(actual.body()).getAsBoolean());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Producer<byte[]> countSends(Producer<byte[]> original, AtomicInteger count) {
+        return (Producer<byte[]>) Proxy.newProxyInstance(
+                Producer.class.getClassLoader(), new Class<?>[] {Producer.class}, (proxy, method, arguments) -> {
+                    try {
+                        final Object result = method.invoke(original, arguments);
+                        if (method.getName().equals("newMessage") && result instanceof TypedMessageBuilder<?> builder) {
+                            return countBuilder((TypedMessageBuilder<byte[]>) builder, count);
+                        }
+                        return result;
+                    } catch (InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+    }
+
+    @SuppressWarnings("unchecked")
+    private static TypedMessageBuilder<byte[]> countBuilder(TypedMessageBuilder<byte[]> original, AtomicInteger count) {
+        return (TypedMessageBuilder<byte[]>) Proxy.newProxyInstance(
+                TypedMessageBuilder.class.getClassLoader(),
+                new Class<?>[] {TypedMessageBuilder.class},
+                (proxy, method, arguments) -> {
+                    if (method.getName().equals("sendAsync") || method.getName().equals("send")) {
+                        count.incrementAndGet();
+                    }
+                    try {
+                        final Object result = method.invoke(original, arguments);
+                        return result == original ? proxy : result;
+                    } catch (InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
     }
 
     /** A fresh guarded subscription independently reads the actual ACK's record; no response DTO is read evidence. */
@@ -139,6 +203,46 @@ public final class TargetBaselinePulsarBroker implements AutoCloseable {
         assertArrayEquals(producerNameHash, QueryCodecSupport.fixed(QueryCodecSupport.field(fields, 7), 7, 32));
         final long ledger = number(fields, 3), entry = number(fields, 4), batch = number(fields, 5);
         final long timestamp = number(fields, 6), sequence = number(fields, 8);
+        assertEquals(result.brokerPersistenceTimeEpochMs(), timestamp);
+        requireRecord(request, result, ledger, entry, batch, timestamp, sequence);
+    }
+
+    /** Generation-2 ACK and the real Journal-owned sequence remain bound to the same independently read record. */
+    public void requireManagedPublished(
+            TargetOrdinaryPublishRequest request,
+            PulsarPreparedRecord record,
+            ArtifactGenerationSet artifacts,
+            DestinationPublishResult result)
+            throws Exception {
+        requireOpen();
+        final var evidence = PublishEvidence.decode(result.evidence());
+        evidence.requireOrdinaryTargetPublishedBinding(request.publication());
+        PulsarSendAckEvidence.requireRecordBinding(evidence, record, artifacts);
+        final var fields = QueryCodecSupport.read(evidence.branch(), "managed P1 ACK");
+        assertArrayEquals(producerNameHash, QueryCodecSupport.fixed(QueryCodecSupport.field(fields, 9), 9, 32));
+        requireRecord(
+                request,
+                result,
+                number(fields, 4),
+                number(fields, 5),
+                number(fields, 6),
+                number(fields, 8),
+                number(fields, 13));
+    }
+
+    private void requireRecord(
+            TargetOrdinaryPublishRequest request,
+            DestinationPublishResult result,
+            long ledger,
+            long entry,
+            long batch,
+            long timestamp,
+            long sequence)
+            throws Exception {
+        assertEquals(DestinationPublishResult.Disposition.PUBLISHED, result.disposition());
+        assertEquals(target(), request.publication().physical());
+        assertEquals(target().resource(), result.brokerResource());
+        assertEquals(0, result.brokerPartition());
         assertEquals(result.brokerPersistenceTimeEpochMs(), timestamp);
         final var consumer = PulsarClientArtifactSourceConsumerFactory.create(
                 client, guard, physicalTopic, "baseline-independent-" + UUID.randomUUID());
@@ -163,7 +267,7 @@ public final class TargetBaselinePulsarBroker implements AutoCloseable {
             assertArrayEquals(request.resolved().bytes(), message.getData());
             requireMetadata(request, message);
             assertEquals(before, connection(consumer));
-            System.out.println("Target BASELINE real PULSAR_SEND_ACK independently read: topic=" + physicalTopic
+            System.out.println("Target real PULSAR_SEND_ACK independently read: topic=" + physicalTopic
                     + " partition=0 ledger=" + ledger + " entry=" + entry + " batch=" + batch
                     + " sequence=" + sequence + " connectionGeneration=" + before.generation());
         } finally {
@@ -268,6 +372,12 @@ public final class TargetBaselinePulsarBroker implements AutoCloseable {
     private static IllegalStateException failure(String operation, HttpResponse<String> response) {
         return new IllegalStateException(
                 operation + " failed with HTTP " + response.statusCode() + ": " + response.body());
+    }
+
+    private static void requireStatus(HttpResponse<String> response, String operation) {
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            throw failure(operation, response);
+        }
     }
 
     private static long number(java.util.List<CanonicalProtobuf.Reader.Field> fields, int number) {

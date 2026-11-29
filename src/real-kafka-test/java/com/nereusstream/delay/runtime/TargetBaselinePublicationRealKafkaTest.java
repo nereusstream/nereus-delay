@@ -202,7 +202,7 @@ class TargetBaselinePublicationRealKafkaTest {
         return value;
     }
 
-    private static WorkClassExecutionRegistry workClasses() {
+    static WorkClassExecutionRegistry workClasses() {
         final var policies = new EnumMap<WorkClass, WorkClassPolicy>(WorkClass.class);
         for (var work : WorkClass.values()) {
             final boolean protectedClass = work != WorkClass.QUERY && work != WorkClass.CHECKPOINT;
