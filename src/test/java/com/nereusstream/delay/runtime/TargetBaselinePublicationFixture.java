@@ -154,6 +154,9 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 throws Exception;
     }
 
+    record OpenedShard(
+            TargetStoreBackend backend, KafkaSourcePosition rootSource, OwnerIdentity owner, OriginalControl root) {}
+
     private static final long WINDOW_MS = 240_000;
     private static final long CLOCK_DIVERGENCE_MS = 1_000;
     private static final long ENQUEUE_AGE_MS = 30_000;
@@ -265,17 +268,21 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         ShardStore store = null;
         try {
             store = ShardStore.createTarget(config, fixture.scope.shard(), resources);
+            final var opened = openShard(store, fixture, source, owner);
             return new TargetBaselinePublicationFixture(
                     resources,
                     store,
                     fixture,
+                    opened,
                     physical,
                     artifacts,
                     source,
                     managedCapability,
                     nativePolicy,
-                    owner,
-                    channelOpening);
+                    channelOpening,
+                    defaultQueueSeed(fixture),
+                    "member",
+                    0x91);
         } catch (Exception | Error failure) {
             try {
                 if (store != null) {
@@ -293,17 +300,66 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         }
     }
 
+    static OpenedShard openShard(
+            ShardStore store, TargetProtocolStoreTestFixture fixture, Source source, OwnerOpening ownerOpening)
+            throws Exception {
+        final var rootAuthorization =
+                controlAuthorization(fixture.rootOperation.control(), fixture.actor, fixture.rootScopeProof);
+        final var rootSource = source.append(fixture.rootOperation.mutation());
+        final var root = new OriginalControl(
+                new TargetCheckpointDependencies.ControlImage(rootSource, fixture.rootOperation.mutation()),
+                fixture.rootOperation.control(),
+                rootAuthorization);
+        final var initialized = fixture.bootstrap(
+                store, new TargetStoreBackend.WriteLimits(128, 4 << 20), rootSource, rootAuthorization.scope());
+        final var owner = ownerOpening == null
+                ? new OwnerIdentity(bytes(16, 0xd1), bytes(16, 0xd2), 1, bytes(32, 0xd3))
+                : ownerOpening.activate(store, initialized, fixture.rootOperation.mutation(), rootSource);
+        return new OpenedShard(initialized.backend(), rootSource, owner, root);
+    }
+
+    static TargetBaselinePublicationFixture onShard(
+            ShardStore store,
+            TargetProtocolStoreTestFixture fixture,
+            OpenedShard shard,
+            CanonicalTargetPartition physical,
+            ArtifactGenerationSet artifacts,
+            Source source,
+            DeliveryCapabilitySemantic managedCapability,
+            QueueSeed seed,
+            String member,
+            int channelOperation)
+            throws Exception {
+        return new TargetBaselinePublicationFixture(
+                null,
+                store,
+                fixture,
+                shard,
+                physical,
+                artifacts,
+                source,
+                managedCapability,
+                null,
+                null,
+                seed,
+                member,
+                channelOperation);
+    }
+
     private TargetBaselinePublicationFixture(
             SharedRocksDbResources resources,
             ShardStore store,
             TargetProtocolStoreTestFixture fixture,
+            OpenedShard opened,
             CanonicalTargetPartition physical,
             ArtifactGenerationSet artifacts,
             Source source,
             DeliveryCapabilitySemantic managedCapability,
             TargetNativePublicationTestPolicy nativePolicy,
-            OwnerOpening ownerOpening,
-            ChannelOpening channelOpening)
+            ChannelOpening channelOpening,
+            QueueSeed seed,
+            String member,
+            int channelOperation)
             throws Exception {
         this.resources = resources;
         this.store = store;
@@ -316,7 +372,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 physical,
                 fixture.scope.shard(),
                 managedCapability,
-                "member",
+                member,
                 nativePolicy == null ? 0 : TargetNativePublicationTestPolicy.LEAD_CAP);
         dispatch = profiles.dispatch();
         controls = profiles.controls();
@@ -326,19 +382,10 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 fixture.actor.actorIdHash(),
                 ControlRoleSet.of(ControlRole.TENANT_POLICY_ADMINISTRATOR, ControlRole.PLATFORM_OPERATOR),
                 fixture.actor.tenantResourceScopeHash());
-        final var rootAuthorization =
-                controlAuthorization(fixture.rootOperation.control(), fixture.actor, fixture.rootScopeProof);
-        rootSource = source.append(fixture.rootOperation.mutation());
-        originalControls.add(new OriginalControl(
-                new TargetCheckpointDependencies.ControlImage(rootSource, fixture.rootOperation.mutation()),
-                fixture.rootOperation.control(),
-                rootAuthorization));
-        final var initialized = fixture.bootstrap(
-                store, new TargetStoreBackend.WriteLimits(128, 4 << 20), rootSource, rootAuthorization.scope());
-        backend = initialized.backend();
-        owner = ownerOpening == null
-                ? new OwnerIdentity(bytes(16, 0xd1), bytes(16, 0xd2), 1, bytes(32, 0xd3))
-                : ownerOpening.activate(store, initialized, fixture.rootOperation.mutation(), rootSource);
+        rootSource = opened.rootSource();
+        originalControls.add(opened.root());
+        backend = opened.backend();
+        owner = opened.owner();
         queue = createQueue(
                 fixture,
                 backend,
@@ -356,7 +403,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 nativePolicy == null ? 1_000 : TargetNativePublicationTestPolicy.LEAD,
                 WINDOW_MS,
                 retryPolicy.ref(),
-                defaultQueueSeed(fixture),
+                seed,
                 nativePolicy);
         originalControls.add(queue.targetControl());
         originalControls.add(queue.membershipControl());
@@ -384,7 +431,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         final var createScope = controlScope(createRequest.operationRequest(), fixture.scope.shard());
         final var created = new TargetChannelControlMutationFactory(1, fixture.keys.getPrivate(), 1, 1 << 20)
                 .prepare(
-                        bytes(32, 0x91),
+                        bytes(32, channelOperation),
                         createRequest,
                         actor,
                         createScope,
@@ -417,7 +464,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 channelAuthority,
                 owner,
                 StableCode.OK,
-                nativePolicy == null ? 5 : 8);
+                store.shardMutationSequence() + 1);
         requireNewWork(backend, channel, fixture);
     }
 
@@ -679,6 +726,9 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
 
     @Override
     public void close() {
+        if (resources == null) {
+            return;
+        }
         try {
             store.close();
         } finally {

@@ -1339,6 +1339,45 @@ public final class TargetResourceReclaimStore {
                 prepared);
     }
 
+    /** Writer qualification is separate from the full Floor, fence and inventory proof. */
+    static void requireUnusedReserveWriter(
+            TargetQuotaAttemptBudget expected,
+            com.nereusstream.delay.store.TargetCheckpointRootVerifier.UnusedReserveWriter writer) {
+        if (writer.admission().type() != SystemMutationType.TARGET_PUBLISH_ADMISSION
+                || writer.outcome().type() != SystemMutationType.PUBLISH_OUTCOME) {
+            throw new com.nereusstream.delay.ownership.TargetSourceAuthorityPreparation.InputUnavailable(
+                    "original writer is outside the proved BASELINE closure");
+        }
+        final var admitted =
+                TargetPublishAdmissionBody.decode(writer.admission().canonicalBody());
+        final var outcome = PublishOutcomeBody.decode(writer.outcome().canonicalBody());
+        if (!admitted.materialized()
+                || admitted.publication() == null
+                || admitted.nativePublication() != null
+                || admitted.kafkaReceipt() != null
+                || admitted.channel().context().kind() != ChannelKind.BASELINE_PRODUCER
+                || outcome.sideEffect() != 1 && outcome.sideEffect() != 2
+                || outcome.recoveryProof() != null
+                || !expected.mutation().equals(expected.resolvedAt())
+                || !Arrays.equals(expected.admissionDigest(), writer.admission().mutationHash())
+                || !Arrays.equals(expected.publishAttemptId(), admitted.publishAttemptId())
+                || !Arrays.equals(expected.publishAttemptId(), outcome.publishAttemptId())
+                || !expected.locator().equals(admitted.locator())
+                || expected.executionBytes() != admitted.executionBytes()
+                || !expected.commitment().equals(admitted.commitment())
+                || !expected.allocated().equals(admitted.allocated())
+                || AuthorIdentity.decode(writer.admission().authorIdentity()).kind() != AuthorIdentity.Kind.OWNER
+                || !AuthorIdentity.decode(writer.admission().authorIdentity())
+                        .asOwnerIdentity()
+                        .equals(admitted.owner())
+                || !Arrays.equals(
+                        writer.admission().authorIdentity(), writer.outcome().authorIdentity())
+                || !Arrays.equals(admitted.outcomeTransfer(), outcome.transfer())) {
+            throw new com.nereusstream.delay.ownership.TargetSourceAuthorityPreparation.InputUnavailable(
+                    "Attempt is outside the proved ordinary BASELINE logical-writer closure");
+        }
+    }
+
     private static void requireClosedUnusedInventory(
             TargetStoreBackend.Reader reader,
             TargetQuotaScope scope,
@@ -1392,45 +1431,7 @@ public final class TargetResourceReclaimStore {
                         "protected Native Budget no longer equals full expected value");
             }
             final var writer = writers.apply(expected);
-            if (writer.admission().type() != SystemMutationType.TARGET_PUBLISH_ADMISSION
-                    || writer.outcome().type() != SystemMutationType.PUBLISH_OUTCOME) {
-                throw new com.nereusstream.delay.ownership.TargetSourceAuthorityPreparation.InputUnavailable(
-                        "original writer is outside the proved BASELINE closure");
-            }
-            final var admitted =
-                    TargetPublishAdmissionBody.decode(writer.admission().canonicalBody());
-            final var outcome = PublishOutcomeBody.decode(writer.outcome().canonicalBody());
-            if (writer.admission().type() != SystemMutationType.TARGET_PUBLISH_ADMISSION
-                    || !admitted.materialized()
-                    || admitted.publication() == null
-                    || admitted.nativePublication() != null
-                    || admitted.kafkaReceipt() != null
-                    || admitted.channel().context().kind() != ChannelKind.BASELINE_PRODUCER
-                    || writer.outcome().type() != SystemMutationType.PUBLISH_OUTCOME
-                    || outcome.sideEffect() != 1 && outcome.sideEffect() != 2
-                    || outcome.recoveryProof() != null
-                    || !expected.mutation().equals(expected.resolvedAt())
-                    || !Arrays.equals(
-                            expected.admissionDigest(), writer.admission().mutationHash())
-                    || !Arrays.equals(expected.publishAttemptId(), admitted.publishAttemptId())
-                    || !Arrays.equals(expected.publishAttemptId(), outcome.publishAttemptId())
-                    || !expected.locator().equals(admitted.locator())
-                    || expected.executionBytes() != admitted.executionBytes()
-                    || !expected.commitment().equals(admitted.commitment())
-                    || !expected.allocated().equals(admitted.allocated())
-                    || AuthorIdentity.decode(writer.admission().authorIdentity())
-                                    .kind()
-                            != AuthorIdentity.Kind.OWNER
-                    || !AuthorIdentity.decode(writer.admission().authorIdentity())
-                            .asOwnerIdentity()
-                            .equals(admitted.owner())
-                    || !Arrays.equals(
-                            writer.admission().authorIdentity(),
-                            writer.outcome().authorIdentity())
-                    || !Arrays.equals(admitted.outcomeTransfer(), outcome.transfer())) {
-                throw new com.nereusstream.delay.ownership.TargetSourceAuthorityPreparation.InputUnavailable(
-                        "Attempt is outside the proved ordinary BASELINE logical-writer closure");
-            }
+            requireUnusedReserveWriter(expected, writer);
             final var admissionFirst = requireAppliedFirst(reader, root, writer.admission(), writer.admissionSource());
             final var outcomeFirst = requireAppliedFirst(reader, root, writer.outcome(), writer.outcomeSource());
             if (!outcomeFirst.mutation().equals(expected.resolvedAt())

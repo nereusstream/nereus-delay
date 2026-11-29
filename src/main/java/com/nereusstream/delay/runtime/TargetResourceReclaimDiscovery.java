@@ -29,7 +29,6 @@ import com.nereusstream.delay.store.ShardStore;
 import com.nereusstream.delay.store.TargetKeyCodec;
 import com.nereusstream.delay.store.TargetStoreBackend;
 import com.nereusstream.delay.store.TargetValueEnvelope;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
@@ -329,8 +328,8 @@ public final class TargetResourceReclaimDiscovery {
     }
     /**
      * Rows, not matches, consume the bound. Each candidate has its own current Native proof and is rechecked
-     * before handoff, so unrelated native writes need not restart the entire traversal. No page or traversal
-     * proves a consistent whole-Store absence; a range end tells the caller to wrap to the first key.
+     * before handoff, so unrelated native writes need not restart the entire traversal. Each page carries at most one
+     * candidate. No page or traversal proves a consistent whole-Store absence; a range end tells the caller to wrap.
      */
     public Page scan(
             BoundedReadBudget reads, Cursor previous, int maximumRows, TargetStoreBackend.ReadAuthority authority) {
@@ -469,7 +468,6 @@ public final class TargetResourceReclaimDiscovery {
                     if (previous != null && !Arrays.equals(previous.storeIncarnation, incarnation)) {
                         throw new StaleCursor();
                     }
-                    final var candidates = new ArrayList<Candidate>();
                     int kind = previous == null
                             ? nextKind(
                                     0,
@@ -541,15 +539,9 @@ public final class TargetResourceReclaimDiscovery {
                                 if (next != 0) {
                                     kind = next;
                                     after = null;
-                                    if (!candidates.isEmpty()) {
-                                        return new Page(
-                                                candidates,
-                                                new Cursor(this, incarnation, after, kind),
-                                                Stop.PAGE_LIMIT);
-                                    }
                                     continue;
                                 }
-                                return new Page(candidates, new Cursor(this, incarnation, after, kind), Stop.RANGE_END);
+                                return new Page(List.of(), new Cursor(this, incarnation, after, kind), Stop.RANGE_END);
                             }
                             final var selected = kind == 11
                                     ? incarnation(reader, row)
@@ -567,23 +559,18 @@ public final class TargetResourceReclaimDiscovery {
                                                                     anchorAllocation);
                             reader.requireWithinElapsedBudget();
                             count++;
-                            if (selected != null) {
-                                candidates.add(selected);
-                            }
                             after = row.key();
-                            // A legacy opaque policy stays retained without blocking eligible neighbours in one atomic
-                            // group.
-                            // The Source protocol and explicit preparation APIs still support up to32 INLINE
-                            // operations.
-                            if (kind >= 2 && selected != null) {
+                            if (selected != null) {
+                                // Held history can disqualify one candidate after it passes the local scan.
+                                // Keep it from blocking another candidate in the same atomic maintenance request.
                                 return new Page(
-                                        candidates, new Cursor(this, incarnation, after, kind), Stop.PAGE_LIMIT);
+                                        List.of(selected), new Cursor(this, incarnation, after, kind), Stop.PAGE_LIMIT);
                             }
                         } catch (ReadIncompleteException exhausted) {
-                            return new Page(candidates, new Cursor(this, incarnation, after, kind), Stop.READ_BUDGET);
+                            return new Page(List.of(), new Cursor(this, incarnation, after, kind), Stop.READ_BUDGET);
                         }
                     }
-                    return new Page(candidates, new Cursor(this, incarnation, after, kind), Stop.PAGE_LIMIT);
+                    return new Page(List.of(), new Cursor(this, incarnation, after, kind), Stop.PAGE_LIMIT);
                 },
                 authority);
     }
