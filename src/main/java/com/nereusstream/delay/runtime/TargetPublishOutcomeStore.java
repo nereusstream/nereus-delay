@@ -383,10 +383,8 @@ public final class TargetPublishOutcomeStore {
                             || !attempt.commitment().equals(body.commitment())
                             || !attempt.allocated().equals(body.allocated())
                             || attempt.executionBytes() != body.executionBytes()
-                            || !generation(reader, body.locator())
-                                    .runtime()
-                                    .attemptObligations()
-                                    .contains(body.obligation())) {
+                            || !hasKafkaRecoveryObligation(
+                                    generation(reader, body.locator()).runtime(), body.obligation(), attempt.phase())) {
                         throw new IllegalStateException(
                                 "K2 resolution lacks its exact retained UNKNOWN obligation/budget");
                     }
@@ -534,10 +532,8 @@ public final class TargetPublishOutcomeStore {
                                     && attempt.phase() != TargetQuotaAttemptBudget.Phase.UNKNOWN
                             || !Arrays.equals(attempt.tenantScope(), scope.tenantScope())
                             || !attempt.allocated().equals(body.allocated())
-                            || !generation(reader, body.locator())
-                                    .runtime()
-                                    .attemptObligations()
-                                    .contains(body.obligation())) {
+                            || !hasKafkaRecoveryObligation(
+                                    generation(reader, body.locator()).runtime(), body.obligation(), attempt.phase())) {
                         throw new IllegalStateException("K2 recovery lacks its original unresolved Source obligation");
                     }
                     final byte[] slotKey = com.nereusstream.delay.protocol.TargetKafkaReceiptSlot.key(body.channel());
@@ -563,6 +559,16 @@ public final class TargetPublishOutcomeStore {
                     return result;
                 },
                 authority);
+    }
+
+    /** The first UNKNOWN moves the frozen Admission obligation to its exact UNCERTAIN inflight key. */
+    static boolean hasKafkaRecoveryObligation(
+            TargetGenerationRuntimeIndex runtime, AttemptObligationRef admitted, TargetQuotaAttemptBudget.Phase phase) {
+        return switch (phase) {
+            case ADMITTED -> runtime.attemptObligations().contains(admitted);
+            case UNKNOWN -> runtime.attemptObligations().contains(admitted.uncertain());
+            default -> false;
+        };
     }
 
     /** Exact retained Source resolution and free stable slot; grants neither SEND nor Floor/accounting release. */

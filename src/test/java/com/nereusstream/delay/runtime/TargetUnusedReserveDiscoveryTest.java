@@ -6,6 +6,7 @@ import static com.nereusstream.delay.runtime.TargetBaselinePublicationFixture.ve
 import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.budget;
 import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.bytes;
 import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.guard;
+import static com.nereusstream.delay.runtime.TargetPublishOutcomeStore.hasKafkaRecoveryObligation;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -41,6 +42,7 @@ import com.nereusstream.delay.protocol.TargetDispatchCompatibility;
 import com.nereusstream.delay.protocol.TargetQuotaAttemptBudget;
 import com.nereusstream.delay.protocol.TargetQuotaUsage;
 import com.nereusstream.delay.store.BoundedReadBudget;
+import com.nereusstream.delay.store.KeyCodec;
 import com.nereusstream.delay.store.ShardStore;
 import com.nereusstream.delay.store.ShardStoreConfig;
 import com.nereusstream.delay.store.TargetCheckpointRootVerifier.UnusedReserveWriter;
@@ -61,6 +63,63 @@ import org.junit.jupiter.api.io.TempDir;
 class TargetUnusedReserveDiscoveryTest {
     @TempDir
     Path directory;
+
+    @Test
+    void k2RecoveryMatchesOnlyTheObligationForThePersistedOutcomePhase() throws Exception {
+        final var source = new OrderedSource(new TargetProtocolStoreTestFixture().origin);
+        final var physical = CanonicalTargetPartition.decode(vector("target-compatibility", "kafka.target"));
+        final var artifacts = ArtifactGenerationSet.current(1, PulsarSourceLock.digest(), bytes(32, 0x76));
+        try (var state = TargetBaselinePublicationFixture.open(directory, physical, artifacts, source)) {
+            final long due = state.deliverAtEpochMs();
+            source.notBefore(due);
+            final var applied = state.admit(due);
+            final var admitted = applied.body().obligation();
+            final var before = state.message().runtime();
+            final var admittedBudget = state.attemptBudget();
+            assertEquals(TargetQuotaAttemptBudget.Phase.ADMITTED, admittedBudget.phase());
+            assertEquals(List.of(admitted), before.attemptObligations());
+            assertTrue(hasKafkaRecoveryObligation(before, admitted, admittedBudget.phase()));
+
+            final var payload = applied.message().inlinePayload();
+            final var request = TargetOrdinaryPublishRequest.fromApplied(
+                    applied, PayloadForPublish.inline(payload), ResolvedPayload.of(payload), artifacts);
+            final var unknown = DestinationPublishResult.unknown(StableCode.DESTINATION_OUTCOME_UNKNOWN, null);
+            final var outcome = new TargetPublishOutcomeMutationFactory(
+                            1, state.fixture().keys.getPrivate())
+                    .create(applied, unknown, state.outcomeContext(request, unknown));
+            assertEquals(
+                    ApplyStatus.APPLIED, state.applyOutcome(outcome, unknown).applyStatus());
+            assertSystemResult(state.store(), outcome, state.outcomeSource(), unknown.stableCode());
+
+            final var after = state.message().runtime();
+            final var unknownBudget = state.attemptBudget();
+            assertEquals(TargetQuotaAttemptBudget.Phase.UNKNOWN, unknownBudget.phase());
+            assertFalse(after.attemptObligations().contains(admitted));
+            assertEquals(List.of(admitted.uncertain()), after.attemptObligations());
+            assertTrue(hasKafkaRecoveryObligation(after, admitted, unknownBudget.phase()));
+            assertFalse(hasKafkaRecoveryObligation(after, admitted, admittedBudget.phase()));
+            assertFalse(hasKafkaRecoveryObligation(before, admitted, unknownBudget.phase()));
+            final var otherAttempt = bytes(32, 0x77);
+            final var other = new AttemptObligationRef(
+                    otherAttempt,
+                    admitted.generation(),
+                    AttemptLedgerState.PUBLISHING,
+                    KeyCodec.inflight((byte) 2, admitted.ownerEpoch(), otherAttempt));
+            final var otherOwner = new AttemptObligationRef(
+                    admitted.publishAttemptId(),
+                    admitted.generation(),
+                    AttemptLedgerState.PUBLISHING,
+                    KeyCodec.inflight((byte) 2, admitted.ownerEpoch() + 1, admitted.publishAttemptId()));
+            final var otherGeneration = new AttemptObligationRef(
+                    admitted.publishAttemptId(),
+                    admitted.generation() + 1,
+                    AttemptLedgerState.PUBLISHING,
+                    admitted.encodedInflightKey());
+            assertFalse(hasKafkaRecoveryObligation(after, other, unknownBudget.phase()));
+            assertFalse(hasKafkaRecoveryObligation(after, otherOwner, unknownBudget.phase()));
+            assertFalse(hasKafkaRecoveryObligation(after, otherGeneration, unknownBudget.phase()));
+        }
+    }
 
     @Test
     void managedRecoveryAdvancesPastAnUnfinishedJournalAndRevisitsItAtTheSameSourceCut() throws Exception {
