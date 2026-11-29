@@ -40,6 +40,7 @@ target_baseline_checkpoint_only="${NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT
 target_native_checkpoint_only="${NEREUS_DELAY_KAFKA_TARGET_NATIVE_CHECKPOINT_ONLY:-0}"
 target_native_recovery_only="${NEREUS_DELAY_KAFKA_TARGET_NATIVE_RECOVERY_ONLY:-0}"
 target_baseline_reclaim_only="${NEREUS_DELAY_KAFKA_TARGET_BASELINE_RECLAIM_ONLY:-0}"
+target_legacy_catalog_only="${NEREUS_DELAY_KAFKA_TARGET_LEGACY_CATALOG_ONLY:-0}"
 pulsar_target_baseline_publication_only="${NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY:-0}"
 pulsar_target_managed_completion_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_COMPLETION_ONLY:-0}"
 pulsar_target_managed_unknown_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_UNKNOWN_ONLY:-0}"
@@ -132,11 +133,14 @@ if [[ "${target_baseline_checkpoint_only}" != "0" && "${target_baseline_checkpoi
   echo "NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT_ONLY must be 0 or 1" >&2
   exit 1
 fi
-case "${target_baseline_checkpoint_only}:${target_native_checkpoint_only}:${target_native_recovery_only}:${target_baseline_reclaim_only}" in
-  0:0:0:0|0:0:1:0|0:0:0:1) target_checkpoint_only=0 ;;
-  1:0:0:0|0:1:0:0) target_checkpoint_only=1 ;;
-  *) echo "Select at most one Target checkpoint, Native recovery or BASELINE reclaim mode (0 or 1)" >&2; exit 1 ;;
+case "${target_baseline_checkpoint_only}:${target_native_checkpoint_only}:${target_native_recovery_only}:${target_baseline_reclaim_only}:${target_legacy_catalog_only}" in
+  0:0:0:0:0|0:0:1:0:0|0:0:0:1:0|0:0:0:0:1) target_checkpoint_only=0 ;;
+  1:0:0:0:0|0:1:0:0:0) target_checkpoint_only=1 ;;
+  *) echo "Select at most one Target checkpoint, Native recovery, BASELINE reclaim or legacy Catalog mode (0 or 1)" >&2; exit 1 ;;
 esac
+if [[ "${target_legacy_catalog_only}" == "1" ]]; then
+  test -r "${NEREUS_DELAY_K2_LEGACY_CATALOG_CLASSPATH:?provide the historical writer classpath file}"
+fi
 if [[ "${pulsar_target_baseline_publication_only}" != "0" && "${pulsar_target_baseline_publication_only}" != "1" ]]; then
   echo "NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY must be 0 or 1" >&2
   exit 1
@@ -485,7 +489,7 @@ if [[ "${source_ack_network_loss_only}" == "1" && "${source_ack_process_crash_on
   exit 1
 fi
 if [[ "${target_checkpoint_only}" == "1" || "${target_native_recovery_only}" == "1" \
-   || "${target_baseline_reclaim_only}" == "1" ]]; then
+   || "${target_baseline_reclaim_only}" == "1" || "${target_legacy_catalog_only}" == "1" ]]; then
   for focused_mode in "${target_baseline_publication_only}" "${route_failover}" "${route_failover_only}" \
     "${multi_shard_only}" "${k2_failover}" "${k2_failover_only}" "${k2_response_loss}" \
     "${k2_response_loss_only}" "${worker_destination_response_loss}" \
@@ -497,7 +501,7 @@ if [[ "${target_checkpoint_only}" == "1" || "${target_native_recovery_only}" == 
     "${worker_ack_process_crash_only}" "${broker_process_crash_only}" "${leader_placement_only}" \
     "${broker_network_partition_only}" "${broker_tcp_cut_only}" "${half_open_only}"; do
     if [[ "${focused_mode}" != "0" ]]; then
-      echo "Target checkpoint, Native recovery and BASELINE reclaim modes exclude other focused Kafka modes" >&2
+      echo "Target checkpoint, Native recovery, BASELINE reclaim and legacy Catalog modes exclude other focused Kafka modes" >&2
       exit 1
     fi
   done
@@ -510,7 +514,7 @@ fi
 if (( pulsar_target_baseline_publication_only + pulsar_target_managed_completion_only
     + pulsar_target_managed_unknown_only + pulsar_target_managed_recovery_only + pulsar_target_native_only > 0 )); then
   for focused_mode in "${with_oxia}" "${target_baseline_publication_only}" "${target_checkpoint_only}" \
-    "${target_native_recovery_only}" "${target_baseline_reclaim_only}" \
+    "${target_native_recovery_only}" "${target_baseline_reclaim_only}" "${target_legacy_catalog_only}" \
     "${route_failover}" "${route_failover_only}" "${multi_shard_only}" "${k2_failover}" \
     "${k2_failover_only}" "${k2_response_loss}" "${k2_response_loss_only}" \
     "${worker_destination_response_loss}" "${worker_destination_response_loss_only}" \
@@ -654,7 +658,7 @@ cleanup() {
   "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
   docker image rm "${image}" >/dev/null 2>&1 || true
   if [[ "${with_oxia}" == "1" || "${target_native_recovery_only}" == "1" \
-     || "${target_baseline_reclaim_only}" == "1" ]]; then
+     || "${target_baseline_reclaim_only}" == "1" || "${target_legacy_catalog_only}" == "1" ]]; then
     "${oxia_compose[@]}" down --volumes --remove-orphans --rmi local >/dev/null 2>&1 || true
   fi
   rm -rf "${image_context}"
@@ -1210,8 +1214,16 @@ if [[ "${pulsar_target_baseline_publication_only}" == "1" ]]; then
   exit 0
 fi
 
-if [[ "${target_native_recovery_only}" == "1" || "${target_baseline_reclaim_only}" == "1" ]]; then
-  if [[ "${target_baseline_reclaim_only}" == "1" ]]; then
+if [[ "${target_native_recovery_only}" == "1" || "${target_baseline_reclaim_only}" == "1" \
+   || "${target_legacy_catalog_only}" == "1" ]]; then
+  if [[ "${target_legacy_catalog_only}" == "1" ]]; then
+    test "$(git -C "${kafka_dir}" rev-parse HEAD)" = 20b6810994057a8afaf173fc300c65ca514b3479
+    test "$(git -C "${oxia_checkout}" rev-parse HEAD)" = 37a17bef17202d5fd6e23282da5fd26d94865484
+    test -z "$(git -C "${oxia_checkout}" status --porcelain)"
+    target_test="TargetKafkaLegacyCatalogUpgradeRealTest"
+    target_source_suffix="target-k2-legacy-catalog-source"
+    target_destination_suffix="target-k2-legacy-catalog-target"
+  elif [[ "${target_baseline_reclaim_only}" == "1" ]]; then
     target_test="TargetBaselineCheckpointRealKafkaTest.completedBaselineBudgetBindsManagedFloorAndPin"
     target_source_suffix="target-baseline-reclaim-source"
     target_destination_suffix="target-baseline-reclaim-destination"
