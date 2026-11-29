@@ -19,7 +19,11 @@ basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=clientAuth
 EOF
-    for identity in peer bootstrap manager worker; do
+    identities=(peer bootstrap manager worker)
+    if [[ "${NEREUS_DELAY_K2_VERIFY_RECOVERY_CREDENTIAL:-0}" == "1" ]]; then
+        identities+=(recovery)
+    fi
+    for identity in "${identities[@]}"; do
         extensions=client.extensions
         if [[ "${identity}" == peer ]]; then
             extensions=peer.extensions
@@ -51,5 +55,5 @@ EOF
     # The mounted directory is scoped to these brokers. No client-side private key is mounted.
     chmod 755 broker
     chmod 444 broker/peer.p12 broker/trust.p12 broker/server-ssl.properties
-    rm -f -- ca.key clients/peer.key clients/peer.pem peer.csr bootstrap.csr manager.csr worker.csr
+    rm -f -- ca.key clients/peer.key clients/peer.pem peer.csr bootstrap.csr manager.csr worker.csr recovery.csr
 )

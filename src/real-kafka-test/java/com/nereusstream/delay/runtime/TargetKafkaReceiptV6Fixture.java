@@ -122,6 +122,9 @@ final class TargetKafkaReceiptV6Fixture {
             String targetName,
             boolean cold)
             throws Exception {
+        final byte[] deployment = TargetKafkaK2RecoveryCredentialFixture.enabled()
+                ? Bytes.sha256(Bytes.utf8(prefix + "/recovery-deployment"))
+                : bytes(16, 0xbb);
         try (var session = TargetNativeRecoveryRealKafkaTest.connect(endpoint, "default", "k2-original", prefix)) {
             final var leases = new OxiaOwnerLeaseStore(session.backend());
             final var activated = new AtomicReference<OwnerLease>();
@@ -148,7 +151,7 @@ final class TargetKafkaReceiptV6Fixture {
                                 .orElseThrow();
                         activated.set(TargetWorkerOwnerActivation.activate(
                                 root, store, assignment, acquired, leases, System::currentTimeMillis));
-                        return TargetNativeRecoveryRealKafkaTest.identity(activated.get(), 0xbc);
+                        return TargetNativeRecoveryRealKafkaTest.identity(activated.get(), 0xbc, deployment);
                     },
                     (context, profile, until) -> {
                         final var opened = TargetKafkaK2CredentialFixture.open(
@@ -170,6 +173,13 @@ final class TargetKafkaReceiptV6Fixture {
                 final var activeManagement = management(tls, receipt, legacy, broker.target(), state, open, openSource);
                 final var managerImage = TargetKafkaReceiptManagementImage.decode(activeManagement.image());
                 tls.prepareAdmin(setup, receipt.name());
+                if (TargetKafkaK2RecoveryCredentialFixture.enabled()) {
+                    TargetKafkaK2RecoveryCredentialFixture.prepare(
+                            setup,
+                            targetName,
+                            receipt.name(),
+                            state.channel().context().producerIdentity());
+                }
                 final var active = withManaged(
                         endpoint,
                         prefix + "/v6-establish",

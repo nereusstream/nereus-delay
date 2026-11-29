@@ -55,6 +55,13 @@ record TargetKafkaReceiptMtlsFixture(
         Map<String, Object> bootstrap, Map<String, Object> manager, Map<String, Object> worker) {
     static final String MANAGER = "User:CN=k2-manager";
     static final String WORKER = "User:CN=k2-worker";
+
+    Map<String, Object> recovery() throws Exception {
+        final var directory =
+                Path.of(System.getenv("NEREUS_DELAY_K2_TLS_DIRECTORY")).resolve("clients");
+        return configuration(directory, (String) worker.get("bootstrap.servers"), "recovery");
+    }
+
     private static final Duration DEADLINE = Duration.ofSeconds(12);
     private static final Set<AclOperation> WORKER_ALLOWED =
             Set.of(AclOperation.DESCRIBE, AclOperation.READ, AclOperation.WRITE);

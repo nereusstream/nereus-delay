@@ -119,7 +119,8 @@ final class TargetKafkaReceiptColdFixture {
                 pending.requireUnknown(unknown);
                 assertEquals(
                         original.attempt().effectiveCharge(), unknown.budget().effectiveCharge());
-                final var owner = TargetNativeRecoveryRealKafkaTest.identity(successor, 0xbd);
+                final var owner = TargetNativeRecoveryRealKafkaTest.identity(
+                        successor, 0xbd, mapping.admission().owner().deploymentId());
                 final var renewed = renew(
                         tls,
                         setup,
@@ -155,18 +156,33 @@ final class TargetKafkaReceiptColdFixture {
                                 material.keys,
                                 catalogAuthority,
                                 manager);
-                        final var evidence = observe(
-                                actual.catalog(),
-                                prior.active(),
-                                outcomes,
-                                unknown,
-                                afterRenewal,
-                                renewed,
-                                leases,
-                                successor,
-                                owner,
-                                reads,
-                                io);
+                        final var evidence = TargetKafkaK2RecoveryCredentialFixture.enabled()
+                                ? TargetKafkaK2RecoveryCredentialFixture.observe(
+                                        tls,
+                                        setup,
+                                        directory.resolve("recovery-sdk-budget"),
+                                        actual.catalog(),
+                                        prior.active(),
+                                        outcomes,
+                                        unknown,
+                                        afterRenewal,
+                                        leases,
+                                        successor,
+                                        owner,
+                                        reads,
+                                        io)
+                                : observe(
+                                        actual.catalog(),
+                                        prior.active(),
+                                        outcomes,
+                                        unknown,
+                                        afterRenewal,
+                                        renewed,
+                                        leases,
+                                        successor,
+                                        owner,
+                                        reads,
+                                        io);
                         broker.requireRecoveredTransaction(mapping, evidence);
                         return null;
                     }

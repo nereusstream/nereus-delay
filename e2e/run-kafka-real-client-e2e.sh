@@ -158,6 +158,11 @@ case "${NEREUS_DELAY_K2_VERIFY_COLD:-0}" in
   1) test "${NEREUS_DELAY_K2_VERIFY_V6:-0}" = 1 ;;
   *) echo "NEREUS_DELAY_K2_VERIFY_COLD must be 0 or 1" >&2; exit 1 ;;
 esac
+case "${NEREUS_DELAY_K2_VERIFY_RECOVERY_CREDENTIAL:-0}" in
+  0) ;;
+  1) test "${NEREUS_DELAY_K2_VERIFY_COLD:-0}" = 1 ;;
+  *) echo "NEREUS_DELAY_K2_VERIFY_RECOVERY_CREDENTIAL must be 0 or 1" >&2; exit 1 ;;
+esac
 if [[ "${pulsar_target_baseline_publication_only}" != "0" && "${pulsar_target_baseline_publication_only}" != "1" ]]; then
   echo "NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY must be 0 or 1" >&2
   exit 1

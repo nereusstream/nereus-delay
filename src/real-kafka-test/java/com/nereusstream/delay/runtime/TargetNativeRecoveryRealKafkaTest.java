@@ -223,12 +223,16 @@ class TargetNativeRecoveryRealKafkaTest {
             throws Exception {
         final var scope = prior.fixture().scope;
         final byte[] lineage = prior.fixture().lineage;
-        final var owner = identity(lease, 0xbd);
+        final var originalOwner = com.nereusstream.delay.protocol.TargetPublishAdmissionBody.decode(
+                        prior.admission().canonicalBody())
+                .owner();
+        assertTrue(prior.lease().matchesTargetPublishOwner(originalOwner));
+        final var owner = identity(lease, 0xbd, originalOwner.deploymentId());
         final TargetStoreBackend.ReadAuthority reads = (metadata, requested) -> leaseGuard(leases, lease, store, true);
         final var discovery = new TargetPublishRecoveryDiscovery(backend, scope, lineage);
         final var reference = discovery.scan(budget(), null, 2, reads).entries().getFirst();
         assertEquals(prior.source(), reference.source());
-        assertEquals(identity(prior.lease(), 0xbc), reference.admittedOwner());
+        assertEquals(originalOwner, reference.admittedOwner());
         assertArrayEquals(prior.attempt().canonicalBytes(), reference.attempt().canonicalBytes());
         broker.requireOriginalAndCaptureBarrier(prior.admission(), prior.source());
         assertTrue(prior.admission().verifySignature(prior.fixture().keys.getPublic()));
@@ -377,7 +381,11 @@ class TargetNativeRecoveryRealKafkaTest {
     }
 
     static OwnerIdentity identity(OwnerLease lease, int worker) {
-        return new OwnerIdentity(bytes(16, 0xbb), bytes(16, worker), lease.ownerEpoch(), lease.leaseToken());
+        return identity(lease, worker, bytes(16, 0xbb));
+    }
+
+    static OwnerIdentity identity(OwnerLease lease, int worker, byte[] deployment) {
+        return new OwnerIdentity(deployment, bytes(16, worker), lease.ownerEpoch(), lease.leaseToken());
     }
 
     static void requirePublishWriter(OxiaOwnerLeaseStore leases, OwnerLease lease, SystemMutation image) {
