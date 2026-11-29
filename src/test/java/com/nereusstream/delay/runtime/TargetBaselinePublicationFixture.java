@@ -254,49 +254,11 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         this.physical = physical;
         this.artifacts = artifacts;
         this.source = source;
-        final String baseline =
-                switch (physical.resource().kind()) {
-                    case KAFKA -> "kafka";
-                    case PULSAR -> "pulsar";
-                };
-        final var template = TargetDispatchCompatibility.decode(vector(
-                "target-compatibility",
-                managedCapability == null ? baseline + ".baseline.dispatch" : "pulsar.journal.dispatch"));
-        dispatch = new TargetDispatchCompatibility(
-                physical.id(),
-                template.authorizationScope(),
-                template.adapterEncodingVersion(),
-                managedCapability == null ? template.capability() : managedCapability,
-                template.targetPrerequisitePolicyDigest(),
-                template.minimumTargetTopicTtlMs(),
-                template.minimumTargetTopicRetentionMs());
-        controls = new TargetControlScope(physical.id(), fixture.scope.shard(), List.of(), List.of());
-        capability = new ProfileSemanticEnvelope(
-                ProfileKind.DELIVERY_CAPABILITY, Bytes.utf8("cap"), 1, dispatch.capability());
-        destination = new ProfileSemanticEnvelope(
-                ProfileKind.DESTINATION,
-                Bytes.utf8("member"),
-                1,
-                new DestinationProfileSemantic(
-                        dispatch.capability().adapterKind(),
-                        physical.resource(),
-                        (int) physical.physicalPartition() + 1,
-                        TargetPartitionPolicy.EXPLICIT_ONLY,
-                        TargetPartitionHashInput.DELAY_MESSAGE_ID,
-                        List.of((int) physical.physicalPartition()),
-                        capability.ref(),
-                        3,
-                        0,
-                        dispatch.authorizationScope(),
-                        20_000,
-                        10_000,
-                        10_000,
-                        1,
-                        Bytes.utf8("member"),
-                        dispatch.minimumTargetTopicTtlMs(),
-                        dispatch.minimumTargetTopicRetentionMs(),
-                        dispatch.adapterEncodingVersion(),
-                        dispatch.targetPrerequisitePolicyDigest()));
+        final var profiles = queueProfiles(physical, fixture.scope.shard(), managedCapability);
+        dispatch = profiles.dispatch();
+        controls = profiles.controls();
+        destination = profiles.destination();
+        capability = profiles.capability();
         final var actor = new ControlAuthorizationContext(
                 fixture.actor.actorIdHash(),
                 ControlRoleSet.of(ControlRole.TENANT_POLICY_ADMINISTRATOR, ControlRole.PLATFORM_OPERATOR),
@@ -996,6 +958,61 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 && new ShardSubject(shard).equals(prepared.targets().getFirst().shard());
     }
 
+    record QueueProfiles(
+            TargetDispatchCompatibility dispatch,
+            TargetControlScope controls,
+            ProfileSemanticEnvelope destination,
+            ProfileSemanticEnvelope capability) {}
+
+    static QueueProfiles queueProfiles(
+            CanonicalTargetPartition physical, ShardId shard, DeliveryCapabilitySemantic managedCapability)
+            throws Exception {
+        final String baseline =
+                switch (physical.resource().kind()) {
+                    case KAFKA -> "kafka";
+                    case PULSAR -> "pulsar";
+                };
+        final var template = TargetDispatchCompatibility.decode(vector(
+                "target-compatibility",
+                managedCapability == null ? baseline + ".baseline.dispatch" : "pulsar.journal.dispatch"));
+        final var dispatch = new TargetDispatchCompatibility(
+                physical.id(),
+                template.authorizationScope(),
+                template.adapterEncodingVersion(),
+                managedCapability == null ? template.capability() : managedCapability,
+                template.targetPrerequisitePolicyDigest(),
+                template.minimumTargetTopicTtlMs(),
+                template.minimumTargetTopicRetentionMs());
+        final var controls = new TargetControlScope(physical.id(), shard, List.of(), List.of());
+        final var capability = new ProfileSemanticEnvelope(
+                ProfileKind.DELIVERY_CAPABILITY, Bytes.utf8("cap"), 1, dispatch.capability());
+        final var destination = new ProfileSemanticEnvelope(
+                ProfileKind.DESTINATION,
+                Bytes.utf8("member"),
+                1,
+                new DestinationProfileSemantic(
+                        dispatch.capability().adapterKind(),
+                        physical.resource(),
+                        (int) physical.physicalPartition() + 1,
+                        TargetPartitionPolicy.EXPLICIT_ONLY,
+                        TargetPartitionHashInput.DELAY_MESSAGE_ID,
+                        List.of((int) physical.physicalPartition()),
+                        capability.ref(),
+                        3,
+                        0,
+                        dispatch.authorizationScope(),
+                        20_000,
+                        10_000,
+                        10_000,
+                        1,
+                        Bytes.utf8("member"),
+                        dispatch.minimumTargetTopicTtlMs(),
+                        dispatch.minimumTargetTopicRetentionMs(),
+                        dispatch.adapterEncodingVersion(),
+                        dispatch.targetPrerequisitePolicyDigest()));
+        return new QueueProfiles(dispatch, controls, destination, capability);
+    }
+
     static byte[] createQueue(
             TargetProtocolStoreTestFixture fixture,
             TargetStoreBackend backend,
@@ -1050,7 +1067,9 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             List<OriginalProfileUse> profileUses,
             OriginalRetryUse retryUse,
             KafkaSourcePosition membershipSource,
-            ProfileCatalog profileCatalog) {
+            ProfileCatalog profileCatalog,
+            TargetCommandStore.Policy commandPolicy,
+            TargetCommandStore.Schedules schedules) {
         Queue {
             allocation = Bytes.copy(allocation);
             profileUses = List.copyOf(profileUses);
@@ -1236,6 +1255,29 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 10,
                 Set.of(ProtocolTuple.managedCommand()),
                 new TargetCommandStore.DeliveryWindow(Math.max(100_000, lifetime), 1, Math.max(100_000, lifetime)));
+        final TargetCommandStore.Schedules schedules = (incoming, at) -> new TargetCommandStore.ScheduleAdmission(
+                StableCode.OK,
+                new TargetScheduleRegistration.Authority(
+                        new TargetScheduleBinding(
+                                incoming.delayMessageId(),
+                                incoming.type(),
+                                incoming.canonicalBody(),
+                                at,
+                                physical.id(),
+                                new TargetKeyCodec.Domain(0, 1),
+                                allocation,
+                                membership.required().digest(),
+                                membership.offered().digest(),
+                                membership.controls().digest(),
+                                membership.digest(),
+                                null,
+                                null),
+                        physical,
+                        destination,
+                        capability,
+                        profiles,
+                        0),
+                TargetOrderState.OrderingContract.ADMISSION_WATERMARK);
         assertEquals(
                 StableCode.SCHEDULED,
                 commands.commit(
@@ -1246,35 +1288,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                                         commandPolicy,
                                         (reader, binding, position) -> false,
                                         (reader, binding) -> Optional.empty(),
-                                        (incoming, at) -> new TargetCommandStore.ScheduleAdmission(
-                                                StableCode.OK,
-                                                new TargetScheduleRegistration.Authority(
-                                                        new TargetScheduleBinding(
-                                                                incoming.delayMessageId(),
-                                                                incoming.type(),
-                                                                incoming.canonicalBody(),
-                                                                at,
-                                                                physical.id(),
-                                                                new TargetKeyCodec.Domain(0, 1),
-                                                                allocation,
-                                                                membership
-                                                                        .required()
-                                                                        .digest(),
-                                                                membership
-                                                                        .offered()
-                                                                        .digest(),
-                                                                membership
-                                                                        .controls()
-                                                                        .digest(),
-                                                                membership.digest(),
-                                                                null,
-                                                                null),
-                                                        physical,
-                                                        destination,
-                                                        capability,
-                                                        profiles,
-                                                        0),
-                                                TargetOrderState.OrderingContract.ADMISSION_WATERMARK),
+                                        schedules,
                                         (binding, at) -> {
                                             throw new AssertionError("inline Schedule cannot resolve payload proof");
                                         }),
@@ -1292,7 +1306,9 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 profileUses,
                 retryUse,
                 memberAt,
-                originalProfiles);
+                originalProfiles,
+                commandPolicy,
+                schedules);
     }
 
     static TargetProtocolStoreTestFixture.Signed signMembership(

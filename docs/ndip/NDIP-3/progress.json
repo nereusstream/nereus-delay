@@ -1741,12 +1741,13 @@
       "title": "N 与 L 分组测量",
       "status": "IN_PROGRESS",
       "evidence": [
-        "evidence/d3-target-scheduler-component.log"
+        "evidence/d3-target-scheduler-component.log",
+        "evidence/d3-target-store-head.log"
       ],
       "implementationStatus": "IN_PROGRESS",
       "validationStatus": "PENDING_CENTRAL_VALIDATION",
-      "progress": "2026-10-06: Re-ran the existing Target ordinary DRR component benchmark at main@9d8c209d4667b897c28f391d331baa653ace50d0. Six fixed-L/fixed-N groups completed with five timed samples each and stable operation counts; current-source results and Drr source hash are recorded in evidence/d3-target-scheduler-component.log. This remains synthetic one-Shard component evidence, not a before/after comparison or full D3 matrix.",
-      "validationScope": "Source-bound component-only measurement of the production ordinary DRR selection seam with synthetic one-Shard queues. It does not measure persistent Store I/O, Native/Profile mixes, quota work, multiple Shards, Broker behavior, or the full D3 matrix."
+      "progress": "2026-10-06: Re-ran the existing Target ordinary DRR component benchmark at main@9d8c209d4667b897c28f391d331baa653ace50d0. Six fixed-L/fixed-N groups completed with five timed samples each and stable operation counts; current-source results and Drr source hash are recorded in evidence/d3-target-scheduler-component.log. This remains synthetic one-Shard component evidence, not a before/after comparison or full D3 matrix. 2026-11-29: The opt-in real format-2 fixed-one-Target case completes 1k/10k/100k valid DUE rows. Head Cancel preparation charges 152 records (66732/66816/66962 bytes) and commit makes one native write. The independently verified next-head probe charges 6 records/2634 bytes and zero writes at each size.",
+      "validationScope": "The synthetic DRR N/L and physical format-2 fixed-L N results have independent scopes. The persistent case measures application Store budgets with one ordinary domain, 4 B inline and fixture Source/authority. Physical I/O, comparative latency, L-axis quota/fairness, Native/Profile mixes, multiple Shards, Host/Broker and the full D3 matrix remain open."
     },
     {
       "id": "E1",

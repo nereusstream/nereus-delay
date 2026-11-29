@@ -1,0 +1,25 @@
+# D3 fixed Target format-2 Store head reads
+
+Runtime: macOS 14.8.9 arm64, Amazon Corretto 21.0.10.
+Production source: 9fca2253d8274c25e764159e601d11fb3d00001f.
+Command:
+./gradlew runTargetSchedulerComponentBenchmark -PtargetSchedulerBenchmarkCases=store-head,1000,10000,100000 --no-daemon --max-workers=1 --console=plain
+
+Result: exit 0. BUILD SUCCESSFUL in 13m 45s. Temporary Store removed.
+# format-2 RocksDB; 1 Shard, 1 Target, 1 ordinary domain; inline_payload_bytes=4
+# fixture Source positions and authority; setup and assertions excluded from measured read budgets
+backlog,operation,read_records,read_bytes,denied_reads,exhaustion,native_write_calls,successful_write_calls
+1000,cancel_prepare_and_commit_writes,152,66732,0,null,1,1
+1000,next_head_cost_probe,6,2634,0,null,0,0
+10000,cancel_prepare_and_commit_writes,152,66816,0,null,1,1
+10000,next_head_cost_probe,6,2634,0,null,0,0
+100000,cancel_prepare_and_commit_writes,152,66962,0,null,1,1
+100000,next_head_cost_probe,6,2634,0,null,0,0
+
+The Cancel rows count the whole prepareFirst read budget and native WriteBatch calls from commit. Probe rows count a separate read budget and are read-only.
+These are application Store record and byte charges. OS and physical I/O, latency comparisons, concurrent load, L-axis and Broker measurements are outside this receipt.
+Original 2026-11-29 measured-input SHA-256:
+fcc4e214aaac066bf8c36936c5d7635c5ddd2d7c7bdbb5230e1a229da69ec386  src/test/java/com/nereusstream/delay/runtime/TargetStoreHeadMeasurement.java
+0590692616c89731a083becdda6408ada392a4abd73536da3bc96b3ab7fb5a46  src/test/java/com/nereusstream/delay/runtime/TargetBaselinePublicationFixture.java
+64481c43b86798b1d196a84856a63d2650d6515aabbfca8bbe804682b042d415  src/test/java/com/nereusstream/delay/ownership/TargetSchedulerComponentBenchmark.java
+659a5d13d6ab772ee332c25577314149dab8271474eebec2812daf06689367e7  build.gradle

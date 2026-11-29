@@ -15,6 +15,7 @@ import com.nereusstream.delay.protocol.TargetQueueState;
 import com.nereusstream.delay.protocol.TargetQuotaAccounting;
 import com.nereusstream.delay.runtime.TargetHeadCostProbe;
 import com.nereusstream.delay.runtime.TargetQueueSnapshotReader;
+import com.nereusstream.delay.runtime.TargetStoreHeadMeasurement;
 import com.nereusstream.delay.scheduler.SchedulerBudget;
 import com.nereusstream.delay.store.TargetKeyCodec;
 import java.lang.management.GarbageCollectorMXBean;
@@ -40,7 +41,11 @@ public final class TargetSchedulerComponentBenchmark {
 
     private TargetSchedulerComponentBenchmark() {}
 
-    public static void main(final String[] args) {
+    public static void main(final String[] args) throws Exception {
+        if (args.length > 0 && args[0].equals("store-head")) {
+            TargetStoreHeadMeasurement.run(java.util.Arrays.copyOfRange(args, 1, args.length));
+            return;
+        }
         final List<Case> cases = args.length == 0 ? defaultCases() : parseCases(args);
         run(new Case(10_000, 10, 1_024));
         System.out.println("# synthetic DRR; in-memory heads; no persistent I/O/Broker; payload affects cost only");
