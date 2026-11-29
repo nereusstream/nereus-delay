@@ -29,6 +29,7 @@ worker_process_crash_only="${NEREUS_DELAY_PULSAR_WORKER_PROCESS_CRASH_ONLY:-0}"
 multi_shard_only="${NEREUS_DELAY_PULSAR_MULTI_SHARD_ONLY:-0}"
 target_worker_source_only="${NEREUS_DELAY_PULSAR_TARGET_WORKER_SOURCE_ONLY:-0}"
 target_journal_only="${NEREUS_DELAY_PULSAR_TARGET_JOURNAL_ONLY:-0}"
+target_baseline_publication_only="${NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY:-0}"
 oxia_checkout="${NEREUS_DELAY_OXIA_CHECKOUT:-${delay_dir}/../oxia}"
 compose_project="nereus-delay-pulsar-e2e-$(date +%s)-$$"
 oxia_project="nereus-delay-pulsar-oxia-e2e-${compose_project#nereus-delay-pulsar-e2e-}"
@@ -176,6 +177,29 @@ if [[ "${target_worker_source_only}" != "0" && "${target_worker_source_only}" !=
   echo "NEREUS_DELAY_PULSAR_TARGET_WORKER_SOURCE_ONLY must be 0 or 1" >&2
   exit 1
 fi
+if [[ "${target_baseline_publication_only}" != "0" && "${target_baseline_publication_only}" != "1" ]]; then
+  echo "NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY must be 0 or 1" >&2
+  exit 1
+fi
+if [[ "${target_baseline_publication_only}" == "1" ]]; then
+  for other_mode in "${with_oxia}" "${multi_shard_only}" "${target_worker_source_only}" \
+    "${target_journal_only}" "${destination_response_loss}" "${destination_response_loss_only}" \
+    "${destination_response_loss_fresh_process}" "${source_ack_response_loss}" \
+    "${source_ack_response_loss_only}" "${source_ack_response_loss_process_crash_only}" \
+    "${worker_destination_response_loss}" "${worker_attempt_journal_response_loss}" \
+    "${worker_destination_response_loss_only}" "${worker_destination_response_loss_process_crash_only}" \
+    "${worker_admission_response_loss}" "${worker_admission_response_loss_only}" \
+    "${worker_admission_response_loss_process_crash_only}" "${worker_process_crash}" "${worker_process_crash_only}"; do
+    if [[ "${other_mode}" != "0" ]]; then
+      echo "Target BASELINE publication-only mode is exclusive with other Pulsar modes" >&2
+      exit 1
+    fi
+  done
+  : "${NEREUS_DELAY_KAFKA_BOOTSTRAP:?Target BASELINE publication requires the actual Kafka bootstrap}"
+  : "${NEREUS_DELAY_KAFKA_SOURCE_TOPIC:?Target BASELINE publication requires the actual Kafka Source topic}"
+  : "${NEREUS_DELAY_KAFKA_TARGET_TOPIC:?Target BASELINE publication requires the Kafka fixture target topic}"
+  : "${NEREUS_DELAY_KAFKA_CLIENT_JAR:?Target BASELINE publication requires the locked Kafka client JAR}"
+fi
 focused_response_loss_modes=(
   "${destination_response_loss_only}"
   "${destination_response_loss_fresh_process}"
@@ -283,6 +307,24 @@ require_clean_pulsar_checkout() {
     8dae0236c0a0d405ed7f8303081080520fe91551 HEAD
 }
 
+require_baseline_pulsar_artifacts() {
+  test -z "$(git -C "${pulsar_dir}" status --porcelain)"
+  test "$(git -C "${pulsar_dir}" rev-parse --verify HEAD)" = \
+    "678ff3121d32508caccaf0d866400108b7b3ed68"
+  local expected_hashes=(
+    5b29e7a099ade49348d7f1eb1a78e51d1a1fb6ff8ecd7b538ddc588f697092fc
+    431f95cf24d15604ed98329f0ad53748a6665c4712dac000c0ca3c800719d905
+    94a865b5d858ea62ec980bdad70316c3cba576a7ce37009a20f4acae89f2d8e8
+  )
+  local index
+  for index in "${!pulsar_client_artifacts[@]}"; do
+    test "$(shasum -a 256 "${pulsar_client_artifacts[${index}]}" | awk '{print $1}')" = \
+      "${expected_hashes[${index}]}"
+  done
+  test "$(shasum -a 256 "${tarball}" | awk '{print $1}')" = \
+    "373d8ac01bb82e6625a18690ed62a95719719acebf05145f8c2eefcfc23cd3f3"
+}
+
 wait_for_service() {
   local deadline=$((SECONDS + 120))
   while (( SECONDS < deadline )); do
@@ -313,7 +355,11 @@ wait_for_oxia() {
 }
 
 cd "${delay_dir}"
-require_clean_pulsar_checkout
+if [[ "${target_baseline_publication_only}" == "1" ]]; then
+  require_baseline_pulsar_artifacts
+else
+  require_clean_pulsar_checkout
+fi
 test -s "${tarball}"
 tar -xzf "${tarball}" -C "${runtime_dir}" --strip-components=1 "apache-pulsar-5.0.0-M1/lib"
 test -n "$(find "${runtime_dir}/lib" -type f -name '*.jar' -print -quit)"
@@ -333,7 +379,12 @@ export PULSAR_P1_IMAGE="${image}"
 export PULSAR_BROKER_PORT="${broker_port}"
 export PULSAR_WEB_PORT="${web_port}"
 
-echo "P1 checkout: $(git -C "${pulsar_dir}" rev-parse HEAD)"
+if [[ "${target_baseline_publication_only}" == "1" ]]; then
+  echo "P1 SDK checkout: $(git -C "${pulsar_dir}" rev-parse HEAD)"
+  echo "P1 distribution is locked independently by SHA256; SDK HEAD is not server Git attestation."
+else
+  echo "P1 checkout: $(git -C "${pulsar_dir}" rev-parse HEAD)"
+fi
 echo "P1 distribution SHA256: $(shasum -a 256 "${tarball}" | awk '{print $1}')"
 echo "P1 client SHA256:"
 for artifact in "${pulsar_client_artifacts[@]}"; do
@@ -347,6 +398,24 @@ echo "Pulsar Worker Oxia authority: ${with_oxia}"
 
 "${compose[@]}" up -d
 wait_for_service
+
+if [[ "${target_baseline_publication_only}" == "1" ]]; then
+  baseline_target_topic="${PULSAR_DELAY_TARGET_BASELINE_TOPIC:-p1-target-baseline-${compose_project##*-}}"
+  GRADLE_USER_HOME="${gradle_user_home}" ./gradlew \
+    --init-script "${script_dir}/target-baseline-publication.gradle" testRealPulsarTargetPublication \
+    --tests com.nereusstream.delay.runtime.TargetBaselinePulsarPublicationRealTest \
+    "-PkafkaClientJar=${NEREUS_DELAY_KAFKA_CLIENT_JAR}" \
+    "-PkafkaBootstrap=${NEREUS_DELAY_KAFKA_BOOTSTRAP}" \
+    "-PkafkaSourceTopic=${NEREUS_DELAY_KAFKA_SOURCE_TOPIC}" \
+    "-PkafkaTargetTopic=${NEREUS_DELAY_KAFKA_TARGET_TOPIC}" \
+    "-PpulsarClientClasspath=${pulsar_client_cp}" \
+    "-PpulsarRuntimeDir=${runtime_dir}/lib" \
+    "-PpulsarServiceUrl=${service_url}" "-PpulsarAdminUrl=${admin_url}" \
+    "-PpulsarTargetTopic=${baseline_target_topic}" \
+    --no-daemon --console=plain --max-workers=1
+  echo "Target BASELINE Pulsar publication passed: actual Kafka Source Admission, guarded P1 SEND and Source Outcome."
+  exit 0
+fi
 
 if [[ "${with_oxia}" == "1" ]]; then
   test -d "${oxia_checkout}"

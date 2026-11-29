@@ -11,7 +11,6 @@ import com.nereusstream.delay.adapter.TargetOrdinaryPublishRequest;
 import com.nereusstream.delay.ownership.TargetChannelControlMutationFactory;
 import com.nereusstream.delay.ownership.TargetPublishAdmissionMutationFactory;
 import com.nereusstream.delay.ownership.WorkerPublishOutcomeMutationFactory;
-import com.nereusstream.delay.protocol.AdapterKind;
 import com.nereusstream.delay.protocol.AdapterMetadata;
 import com.nereusstream.delay.protocol.ArtifactGenerationSet;
 import com.nereusstream.delay.protocol.AuthorIdentity;
@@ -53,6 +52,7 @@ import com.nereusstream.delay.protocol.ProfileSemanticEnvelope;
 import com.nereusstream.delay.protocol.ProtocolTuple;
 import com.nereusstream.delay.protocol.PublishEvidence;
 import com.nereusstream.delay.protocol.PublishOutcomeBody;
+import com.nereusstream.delay.protocol.PulsarMetadata;
 import com.nereusstream.delay.protocol.RetryJitter;
 import com.nereusstream.delay.protocol.RetryPolicyRef;
 import com.nereusstream.delay.protocol.RetryPolicySemantic;
@@ -218,8 +218,13 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         this.physical = physical;
         this.artifacts = artifacts;
         this.source = source;
+        final String baseline =
+                switch (physical.resource().kind()) {
+                    case KAFKA -> "kafka";
+                    case PULSAR -> "pulsar";
+                };
         final var template =
-                TargetDispatchCompatibility.decode(vector("target-compatibility", "kafka.baseline.dispatch"));
+                TargetDispatchCompatibility.decode(vector("target-compatibility", baseline + ".baseline.dispatch"));
         dispatch = new TargetDispatchCompatibility(
                 physical.id(),
                 template.authorizationScope(),
@@ -236,7 +241,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 Bytes.utf8("member"),
                 1,
                 new DestinationProfileSemantic(
-                        AdapterKind.KAFKA,
+                        dispatch.capability().adapterKind(),
                         physical.resource(),
                         (int) physical.physicalPartition() + 1,
                         TargetPartitionPolicy.EXPLICIT_ONLY,
@@ -1076,6 +1081,16 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         final byte[] allocation = activation.allocation().identity().accountingIncarnation();
         final var sample = TargetScheduleBinding.decode(vector("target-binding-channel", "binding.best"))
                 .intent();
+        final var metadata =
+                switch (dispatch.capability().adapterKind()) {
+                    case KAFKA -> AdapterMetadata.kafka(new KafkaMetadata(null, List.of()));
+                    case PULSAR ->
+                        AdapterMetadata.pulsar(new PulsarMetadata(
+                                null,
+                                null,
+                                null,
+                                List.of(new PulsarMetadata.Property("application", "baseline-component"))));
+                };
         final var intent = CanonicalScheduleIntent.create(
                 destination.ref(),
                 retry == null ? sample.retryPolicy() : retry,
@@ -1086,7 +1101,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 sample.orderingKey(),
                 bytes(4, 0x31),
                 null,
-                AdapterMetadata.kafka(new KafkaMetadata(null, List.of())),
+                metadata,
                 null,
                 null,
                 NativeDeliveryPolicy.FORBID);
@@ -1216,7 +1231,13 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             byte[] allocation,
             long generation)
             throws Exception {
-        final var template = TargetChannelIdentity.decode(vector("target-binding-channel", "channel.kafka.baseline"));
+        final String baseline =
+                switch (dispatch.capability().adapterKind()) {
+                    case KAFKA -> "kafka";
+                    case PULSAR -> "pulsar";
+                };
+        final var template =
+                TargetChannelIdentity.decode(vector("target-binding-channel", "channel." + baseline + ".baseline"));
         final var context = new TargetChannelIdentity.Context(
                 fixture.scope.shard(),
                 dispatch.target(),

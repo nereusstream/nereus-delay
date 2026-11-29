@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.adapter.BoundedDestinationPublishAdapter;
 import com.nereusstream.delay.adapter.DestinationPhysicalAdmission;
+import com.nereusstream.delay.adapter.DestinationPublishAdapter;
 import com.nereusstream.delay.adapter.DestinationPublishResult;
 import com.nereusstream.delay.adapter.TargetOrdinaryPublishRequest;
 import com.nereusstream.delay.ownership.TargetOrdinaryPublishExecutor;
@@ -13,6 +14,7 @@ import com.nereusstream.delay.ownership.TargetPublishOutcomeMutationFactory;
 import com.nereusstream.delay.ownership.TargetSdkArtifactIdentity;
 import com.nereusstream.delay.protocol.ArtifactGenerationSet;
 import com.nereusstream.delay.protocol.Bytes;
+import com.nereusstream.delay.protocol.CanonicalTargetPartition;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.PayloadForPublish;
 import com.nereusstream.delay.protocol.PreparedCommand;
@@ -30,6 +32,7 @@ import java.nio.file.Path;
 import java.util.EnumMap;
 import java.util.HexFormat;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -79,6 +82,20 @@ class TargetBaselinePublicationRealKafkaTest {
 
     static Delivered deliver(TargetBaselineKafkaBroker broker, TargetBaselinePublicationFixture state)
             throws Exception {
+        return deliver(state, broker.target(), () -> broker.adapter(state.channel()), broker::requirePublished);
+    }
+
+    @FunctionalInterface
+    interface PublishedRecord {
+        void require(TargetOrdinaryPublishRequest request, DestinationPublishResult result) throws Exception;
+    }
+
+    static Delivered deliver(
+            TargetBaselinePublicationFixture state,
+            CanonicalTargetPartition target,
+            Callable<DestinationPublishAdapter> opening,
+            PublishedRecord record)
+            throws Exception {
         final long wait = state.deliverAtEpochMs() - System.currentTimeMillis();
         if (wait > 0) {
             if (wait > 5000) {
@@ -93,15 +110,19 @@ class TargetBaselinePublicationRealKafkaTest {
         final var io = new ThreadPoolExecutor(
                 1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4), new ThreadPoolExecutor.AbortPolicy());
         final var physical = new DestinationPhysicalAdmission(1, 1 << 20);
-        physical.registerTargetCluster(broker.target().resource().kafka().authenticatedClusterId(), 1, 1 << 20);
-        physical.registerTargetChannel(new DestinationPhysicalAdmission.TargetChannelSpec(
-                state.channel(), broker.target(), 1, 1 << 20, 1, 1 << 20));
+        final String cluster =
+                switch (target.resource().kind()) {
+                    case KAFKA -> target.resource().kafka().authenticatedClusterId();
+                    case PULSAR -> target.resource().pulsar().authenticatedClusterId();
+                };
+        physical.registerTargetCluster(cluster, 1, 1 << 20);
+        physical.registerTargetChannel(
+                new DestinationPhysicalAdmission.TargetChannelSpec(state.channel(), target, 1, 1 << 20, 1, 1 << 20));
         physical.openTargetReady(state.channel());
         final var first = new CompletableFuture<SystemMutationResult>();
         final var result = new AtomicReference<DestinationPublishResult>();
         final var originalRequest = new AtomicReference<TargetOrdinaryPublishRequest>();
-        try (var bounded =
-                new BoundedDestinationPublishAdapter(broker.adapter(state.channel()), physical, workClasses(), io)) {
+        try (var bounded = new BoundedDestinationPublishAdapter(opening.call(), physical, workClasses(), io)) {
             final var sender = new TargetOrdinaryPublishExecutor(
                     bounded,
                     state.artifacts(),
@@ -112,11 +133,11 @@ class TargetBaselinePublicationRealKafkaTest {
                     },
                     (request, observed) -> {
                         try {
-                            broker.requirePublished(request, observed);
+                            record.require(request, observed);
                             originalRequest.set(request);
                             result.set(observed);
                             return state.outcomeContext(request, observed);
-                        } catch (Exception failure) {
+                        } catch (Exception | AssertionError failure) {
                             first.completeExceptionally(failure);
                             throw new IllegalStateException("actual Target record verification failed", failure);
                         }
@@ -126,7 +147,7 @@ class TargetBaselinePublicationRealKafkaTest {
                     mutation -> {
                         try {
                             first.complete(state.applyOutcome(mutation, result.get()));
-                        } catch (Exception failure) {
+                        } catch (Exception | AssertionError failure) {
                             first.completeExceptionally(failure);
                             throw new IllegalStateException("actual Source Outcome application failed", failure);
                         }

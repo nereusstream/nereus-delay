@@ -35,4 +35,56 @@ gradle.projectsEvaluated {
         }
         testLogging { events 'passed', 'failed', 'skipped'; showStandardStreams = true }
     }
+    def pulsar = p.findProperty('pulsarClientClasspath')
+    def pulsarFiles = pulsar == null ? p.files() : p.files(pulsar.toString().split(File.pathSeparator))
+    // Match the locked P1 SDK's compileOnly annotations without changing Delay dependencies or runtime.
+    def pulsarCompileOnly = pulsar == null ? p.files() : p.configurations.detachedConfiguration(
+            p.dependencies.create('com.github.spotbugs:spotbugs-annotations:4.9.6'))
+    if (pulsar != null) {
+        p.tasks.named('compileRealPulsar', JavaCompile).configure {
+            classpath = p.files(classpath, pulsarCompileOnly)
+        }
+    }
+    def pulsarRuntime = p.findProperty('pulsarRuntimeDir')
+    def pulsarRuntimeFiles = pulsarRuntime == null ? p.files() : p.fileTree(pulsarRuntime).include('**/*.jar').filter {
+        !(it.name ==~ /org\.apache\.pulsar-pulsar-(client-original|client-api|common)-.*\.jar/)
+    }
+    // Keep project RocksDB/JUnit/protobuf, but let the locked P1 distribution own unshaded Netty and logging.
+    def pulsarTestDependencies = p.configurations.testRuntimeClasspath.filter {
+        !(it.name ==~ /(netty-.*|slf4j-.*|log4j-.*|logback-.*|jcl-over-slf4j-.*|jul-to-slf4j-.*)\.jar/)
+    }
+    def pulsarClasses = p.layout.buildDirectory.dir('classes/java/realPulsarTest')
+    def compilePulsar = p.tasks.register('compileRealPulsarTargetPublicationTest', JavaCompile) {
+        dependsOn p.tasks.named('testClasses'), p.tasks.named('compileRealKafka'), p.tasks.named('compileRealPulsar')
+        source = p.files(p.fileTree('src/real-kafka-test/java') { include '**/*.java' },
+                p.fileTree('src/real-pulsar-test/java') { include '**/*.java' })
+        classpath = p.files(compilation, p.sourceSets.realPulsar.output, pulsarFiles, pulsarCompileOnly)
+        destinationDirectory = pulsarClasses
+        options.release = 21
+        options.encoding = 'UTF-8'
+        options.compilerArgs += ['-Xlint:all', '-Werror']
+    }
+    p.tasks.register('testRealPulsarTargetPublication', Test) {
+        dependsOn compilePulsar
+        useJUnitPlatform()
+        testClassesDirs = p.files(pulsarClasses)
+        classpath = p.files(pulsarClasses, p.sourceSets.test.output, p.sourceSets.main.output,
+                p.sourceSets.realKafka.output, p.sourceSets.realPulsar.output,
+                kafka == null ? p.files() : p.files(kafka), pulsarFiles, pulsarTestDependencies, pulsarRuntimeFiles)
+        include '**/TargetBaselinePulsarPublicationRealTest.class'
+        maxParallelForks = 1
+        outputs.upToDateWhen { false }
+        doFirst {
+            ['kafkaBootstrap', 'kafkaSourceTopic', 'kafkaTargetTopic', 'kafkaClientJar',
+             'pulsarServiceUrl', 'pulsarAdminUrl', 'pulsarTargetTopic',
+             'pulsarClientClasspath', 'pulsarRuntimeDir'].each { key ->
+                def value = p.findProperty(key)
+                if (value == null || value.toString().isBlank()) {
+                    throw new GradleException("testRealPulsarTargetPublication requires -P${key}=...")
+                }
+                systemProperty "nereus.delay.${key}", value.toString()
+            }
+        }
+        testLogging { events 'passed', 'failed', 'skipped'; showStandardStreams = true }
+    }
 }
