@@ -274,6 +274,9 @@ final class TargetKafkaReceiptV6Fixture {
                                     io,
                                     !cold);
                             if (!cold) {
+                                final var checkpointHistory = TargetKafkaReceiptCheckpointFixture.enabled()
+                                        ? TargetKafkaReceiptCheckpointFixture.captureFirst(state, adoption, broker)
+                                        : null;
                                 final var first = state.admission();
                                 final var firstAt = state.admissionSource();
                                 final var firstOutcome = state.outcome();
@@ -339,6 +342,17 @@ final class TargetKafkaReceiptV6Fixture {
                                                         .get(key)
                                                         .version()
                                                         .versionId());
+                                        if (checkpointHistory != null) {
+                                            TargetKafkaReceiptCheckpointFixture.verify(
+                                                    directory.resolve("v6-shared-checkpoint"),
+                                                    state,
+                                                    checkpointHistory,
+                                                    secondAdoption,
+                                                    independent,
+                                                    broker,
+                                                    leases,
+                                                    lease);
+                                        }
                                     }
                                     return null;
                                 });

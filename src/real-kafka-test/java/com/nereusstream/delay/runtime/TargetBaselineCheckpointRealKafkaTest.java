@@ -542,7 +542,7 @@ class TargetBaselineCheckpointRealKafkaTest {
         return ArtifactGenerationSet.current(1, PulsarSourceLock.digest(), bytes(32, 0x7e));
     }
 
-    private static TargetCheckpointControlAuthority controls(
+    static TargetCheckpointControlAuthority controls(
             TargetBaselinePublicationFixture state, TargetBaselineKafkaBroker broker) {
         return new TargetCheckpointControlAuthority(
                 state.fixture().registrations,
