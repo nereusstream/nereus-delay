@@ -1,5 +1,6 @@
 package com.nereusstream.delay.runtime;
 
+import static com.nereusstream.delay.runtime.TargetBaselinePublicationFixture.vector;
 import static com.nereusstream.delay.runtime.TargetBaselinePublicationRealKafkaTest.required;
 import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.budget;
 import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.bytes;
@@ -14,12 +15,15 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.ownership.InMemoryOwnerLeaseStore;
 import com.nereusstream.delay.ownership.OxiaOwnerLeaseStore;
 import com.nereusstream.delay.ownership.ShardLifecycleState;
 import com.nereusstream.delay.ownership.SourceAssignment;
+import com.nereusstream.delay.protocol.ArtifactGenerationSet;
 import com.nereusstream.delay.protocol.Bytes;
+import com.nereusstream.delay.protocol.CanonicalTargetPartition;
 import com.nereusstream.delay.protocol.CapacityDimension;
 import com.nereusstream.delay.protocol.CheckpointUploadIntent;
 import com.nereusstream.delay.protocol.CheckpointUploadState;
@@ -27,9 +31,11 @@ import com.nereusstream.delay.protocol.KafkaActivationBarrier;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.OwnerIdentity;
 import com.nereusstream.delay.protocol.PreparedCommand;
+import com.nereusstream.delay.protocol.PulsarSourceLock;
 import com.nereusstream.delay.protocol.RecoveryInstallPhase;
 import com.nereusstream.delay.protocol.ShardSubject;
 import com.nereusstream.delay.protocol.SystemMutation;
+import com.nereusstream.delay.protocol.TargetDispatchCompatibility;
 import com.nereusstream.delay.protocol.TargetPublishAdmissionBody;
 import com.nereusstream.delay.protocol.TargetQueueState;
 import com.nereusstream.delay.protocol.TargetQuotaAttemptBudget;
@@ -58,6 +64,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -73,6 +80,16 @@ class TargetBaselineCheckpointRealKafkaTest {
     @Test
     @Tag("real-service")
     void deliveredBaselineMessageRestoresFromRealPublishedNonemptyCheckpoint() throws Exception {
+        exerciseCheckpoint(false);
+    }
+
+    @Test
+    @Tag("real-service")
+    void pendingNativeAdmissionRestoresWithoutFirstSendAuthority() throws Exception {
+        exerciseCheckpoint(true);
+    }
+
+    private void exerciseCheckpoint(boolean pendingNative) throws Exception {
         // This entry must never silently substitute local metadata or object storage.
         for (var name : List.of(
                 "NEREUS_DELAY_OXIA_ENDPOINT",
@@ -91,22 +108,28 @@ class TargetBaselineCheckpointRealKafkaTest {
                         required("kafkaSourceTopic"),
                         required("kafkaTargetTopic"),
                         identity.scope.shard());
-                var state = TargetBaselinePublicationFixture.open(
-                        directory.resolve("original"),
-                        broker.target(),
-                        TargetBaselinePublicationRealKafkaTest.artifacts(),
-                        new TargetBaselinePublicationFixture.Source() {
-                            @Override
-                            public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
-                                return broker.append(mutation);
-                            }
-
-                            @Override
-                            public KafkaSourcePosition append(PreparedCommand command) throws Exception {
-                                return broker.append(command);
-                            }
-                        })) {
-            final var delivered = TargetBaselinePublicationRealKafkaTest.deliver(broker, state);
+                var policy = pendingNative
+                        ? new TargetNativePublicationTestPolicy(
+                                nativeArtifacts(),
+                                System.getenv("NEREUS_DELAY_OXIA_ENDPOINT"),
+                                System.getenv().getOrDefault("NEREUS_DELAY_OXIA_NAMESPACE", "default"))
+                        : null;
+                var state = openState(broker, policy)) {
+            final var delivered = pendingNative ? null : TargetBaselinePublicationRealKafkaTest.deliver(broker, state);
+            if (pendingNative) {
+                final var applied = state.admit(System.currentTimeMillis());
+                assertEquals(5, applied.body().bodyVersion());
+                assertEquals(
+                        CurrentSendWorkKind.PUBLISHING,
+                        applied.message().runtime().currentWorkKind());
+                assertEquals(
+                        TargetQuotaAttemptBudget.Phase.ADMITTED,
+                        state.attemptBudget().phase());
+                assertEquals(1, state.attemptBudget().effectiveCharge().amount(CapacityDimension.INFLIGHT_MESSAGES));
+                assertNull(state.outcome());
+                policy.closeCurrentHeadReader();
+            }
+            final var cut = pendingNative ? state.admissionSource() : state.outcomeSource();
             broker.requireOriginal(state.schedule(), state.scheduleSource());
             final var registry = TargetRootCheckpointIntegrationTest.workClasses();
             final var leases = new OxiaOwnerLeaseStore(new InMemoryOwnerLeaseStore());
@@ -116,9 +139,9 @@ class TargetBaselineCheckpointRealKafkaTest {
                     1,
                     new KafkaActivationBarrier(
                             state.fixture().scope.shard(),
-                            state.outcomeSource().authenticatedClusterId(),
-                            state.outcomeSource().nativeTopicUuid(),
-                            state.outcomeSource().offset() + 1));
+                            cut.authenticatedClusterId(),
+                            cut.nativeTopicUuid(),
+                            cut.offset() + 1));
             final long now = System.currentTimeMillis();
             final var acquiring = leases.acquire(assignment, "nonempty-checkpoint", bytes(32, 0xe2), now, 120_000)
                     .orElseThrow();
@@ -129,6 +152,11 @@ class TargetBaselineCheckpointRealKafkaTest {
                     state.store(), state.fixture().scope, WRITES, budget(), (view, read) -> guard(), LEDGER);
             final var dependencies = fold.dependencies().withAdmissionImages(state.admissionInputs(), 4L << 20);
             final Runnable protection = broker::requireOpen;
+            final TargetCheckpointDependencies.OutcomeImageAuthority outcomes = pendingNative
+                    ? (input, first) -> {
+                        throw new AssertionError("pending Native cut has no Outcome");
+                    }
+                    : outcomes(dependencies, state, broker, delivered);
             final var snapshot = TargetCheckpointSemanticSnapshot.collect(
                             dependencies,
                             state.admissionInputs(),
@@ -147,10 +175,10 @@ class TargetBaselineCheckpointRealKafkaTest {
                             protection)
                     .withOutcomeInputs(
                             dependencies,
-                            state.outcomeInputs(),
+                            pendingNative ? List.of() : state.outcomeInputs(),
                             budget(),
                             SEMANTIC,
-                            outcomes(dependencies, state, broker, delivered),
+                            outcomes,
                             protection);
             final var objectProfile = TargetRootCheckpointIntegrationTest.minioProfile();
             final var pending = new CheckpointUploadIntent(
@@ -214,15 +242,14 @@ class TargetBaselineCheckpointRealKafkaTest {
                                 assertArrayEquals(
                                         fold.root().canonicalBytes(),
                                         ledger.root().root().canonicalBytes());
+                                assertEquals(cut, ledger.root().source());
                                 assertEquals(
-                                        state.outcomeSource(), ledger.root().source());
-                                assertEquals(
-                                        4,
+                                        pendingNative ? 7 : 4,
                                         ledger.dependencies().controlResults().size());
                                 assertEquals(
                                         1, ledger.dependencies().admissions().size());
                                 assertEquals(
-                                        1,
+                                        pendingNative ? 0 : 1,
                                         ledger.dependencies()
                                                 .outcomeReferences()
                                                 .size());
@@ -232,7 +259,7 @@ class TargetBaselineCheckpointRealKafkaTest {
                                                 companion,
                                                 SEMANTIC,
                                                 state.initialControlAuthority(protection));
-                                ledger.dependencies()
+                                final var authenticated = ledger.dependencies()
                                         .authenticateAdmissionImages(
                                                 companion.admissions(),
                                                 4L << 20,
@@ -248,6 +275,15 @@ class TargetBaselineCheckpointRealKafkaTest {
                                                 },
                                                 state.originalAdmissionAuthority(protection),
                                                 protection);
+                                if (pendingNative) {
+                                    assertTrue(authenticated.artifactDigests().stream()
+                                            .anyMatch(digest -> Arrays.equals(
+                                                    digest, state.artifacts().setDigest())));
+                                    assertTrue(authenticated.artifactDigests().stream()
+                                            .anyMatch(digest -> Arrays.equals(
+                                                    digest,
+                                                    policy.scope().artifacts().digest())));
+                                }
                                 companion.authenticateProfiles(
                                         ledger.dependencies(),
                                         SEMANTIC,
@@ -263,15 +299,11 @@ class TargetBaselineCheckpointRealKafkaTest {
                                         companion.retryPolicies().getFirst().canonicalBytes());
                                 originalSchedule(broker, state);
                                 companion.authenticateOutcomes(
-                                        ledger.dependencies(),
-                                        SEMANTIC,
-                                        budget(),
-                                        outcomes(ledger.dependencies(), state, broker, delivered),
-                                        protection);
+                                        ledger.dependencies(), SEMANTIC, budget(), outcomes, protection);
                             },
                             protection));
             assertEquals(2, image.manifest().storeFormatVersion());
-            assertEquals(state.outcomeSource(), image.manifest().appliedShardLogPosition());
+            assertEquals(cut, image.manifest().appliedShardLogPosition());
             final var expected = retainedRows(state);
             final var metadata = state.store().metadata();
             final long sequence = state.store().shardMutationSequence();
@@ -302,7 +334,7 @@ class TargetBaselineCheckpointRealKafkaTest {
                         directory.resolve("published-objects"),
                         (installed, recovery) -> {
                             assertTrue(state.store().isClosed());
-                            TargetStoreBootstrap.reopen(
+                            final var reopened = TargetStoreBootstrap.reopen(
                                     installed,
                                     state.fixture().scope,
                                     WRITES,
@@ -312,7 +344,7 @@ class TargetBaselineCheckpointRealKafkaTest {
                             for (var row : expected) {
                                 assertArrayEquals(row.value(), installed.get(row.family(), row.key()));
                             }
-                            assertEquals(state.outcomeSource(), installed.appliedShardLogPosition());
+                            assertEquals(cut, installed.appliedShardLogPosition());
                             assertEquals(sequence, installed.shardMutationSequence());
                             assertArrayEquals(
                                     metadata.dbIdentity(), installed.metadata().dbIdentity());
@@ -322,6 +354,10 @@ class TargetBaselineCheckpointRealKafkaTest {
                             assertEquals(
                                     RecoveryInstallPhase.INSTALLED,
                                     installed.recoveryMetadata().installState().phase());
+                            if (pendingNative) {
+                                requirePendingNative(installed, reopened.backend(), state);
+                                return;
+                            }
                             requirePublishedState(installed, state);
                             try {
                                 broker.requirePublished(delivered.request(), delivered.actualResult());
@@ -343,6 +379,40 @@ class TargetBaselineCheckpointRealKafkaTest {
                 assertEquals(0, adapter.requireProviderQuiescence().activeOperationCount());
             }
         }
+    }
+
+    private TargetBaselinePublicationFixture openState(
+            TargetBaselineKafkaBroker broker, TargetNativePublicationTestPolicy policy) throws Exception {
+        final var source = new TargetBaselinePublicationFixture.Source() {
+            @Override
+            public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
+                return broker.append(mutation);
+            }
+
+            @Override
+            public KafkaSourcePosition append(PreparedCommand command) throws Exception {
+                return broker.append(command);
+            }
+        };
+        if (policy == null) {
+            return TargetBaselinePublicationFixture.open(
+                    directory.resolve("original"),
+                    broker.target(),
+                    TargetBaselinePublicationRealKafkaTest.artifacts(),
+                    source);
+        }
+        return TargetBaselinePublicationFixture.openNative(
+                directory.resolve("original"),
+                CanonicalTargetPartition.decode(vector("target-compatibility", "pulsar.target")),
+                nativeArtifacts(),
+                source,
+                TargetDispatchCompatibility.decode(vector("target-compatibility", "pulsar.journal.dispatch"))
+                        .capability(),
+                policy);
+    }
+
+    private static ArtifactGenerationSet nativeArtifacts() {
+        return ArtifactGenerationSet.current(1, PulsarSourceLock.digest(), bytes(32, 0x7e));
     }
 
     private static TargetCheckpointControlAuthority controls(
@@ -430,7 +500,9 @@ class TargetBaselineCheckpointRealKafkaTest {
             retainFirst(rows, state.store(), input.image(), (KafkaSourcePosition) input.source());
         }
         retainFirst(rows, state.store(), state.admission(), state.admissionSource());
-        retainFirst(rows, state.store(), state.outcome(), state.outcomeSource());
+        if (state.outcome() != null) {
+            retainFirst(rows, state.store(), state.outcome(), state.outcomeSource());
+        }
         retain(
                 rows,
                 state.store(),
@@ -472,6 +544,46 @@ class TargetBaselineCheckpointRealKafkaTest {
         rows.add(new Row(family, key, value));
     }
 
+    private static void requirePendingNative(
+            ShardStore installed, TargetStoreBackend backend, TargetBaselinePublicationFixture state) {
+        final var image = state.admission();
+        final var admission = TargetPublishAdmissionBody.decode(image.canonicalBody());
+        final var admissions =
+                new TargetPublishAdmissionStore(backend, state.fixture().scope, state.fixture().lineage, 16, 1, 1);
+        final TargetStoreBackend.ReadAuthority reads = (view, scope) -> guard();
+        final long sequence = installed.latestSequenceNumber();
+        final var recovery = admissions.readRecovery(budget(), image, reads);
+        assertArrayEquals(image.encodeFrame(), recovery.image().encodeFrame());
+        assertEquals(state.admissionSource(), recovery.source());
+        assertEquals(5, recovery.body().bodyVersion());
+        assertArrayEquals(admission.canonicalBytes(), recovery.body().canonicalBytes());
+        assertEquals(
+                admission.nativePublication().policyHead(),
+                recovery.body().nativePublication().policyHead());
+        assertEquals(
+                admission.nativePublication().policyScope(),
+                recovery.body().nativePublication().policyScope());
+        assertEquals(
+                admission.nativePublication().policySnapshot(),
+                recovery.body().nativePublication().policySnapshot());
+        assertEquals(CurrentSendWorkKind.PUBLISHING, recovery.runtime().currentWorkKind());
+        assertEquals(List.of(admission.obligation()), recovery.runtime().attemptObligations());
+        assertTrue(recovery.terminal().isEmpty());
+        final var budget = attemptBudget(installed, admission);
+        assertEquals(TargetQuotaAttemptBudget.Phase.ADMITTED, budget.phase());
+        assertEquals(1, budget.effectiveCharge().amount(CapacityDimension.INFLIGHT_MESSAGES));
+        final var rejection =
+                assertThrows(IllegalStateException.class, () -> admissions.readApplied(budget(), image, reads));
+        assertEquals("Target first send belongs to another Store incarnation", rejection.getMessage());
+        assertEquals(sequence, installed.latestSequenceNumber());
+        System.out.printf(
+                "C5 Native v5 installed at Kafka offset %d: PUBLISHING, ADMITTED, inflight=%d, "
+                        + "policy revision=%d, old first SEND rejected, recovery writes=0%n",
+                state.admissionSource().offset(),
+                budget.effectiveCharge().amount(CapacityDimension.INFLIGHT_MESSAGES),
+                admission.nativePublication().policyHead().oxiaVersion());
+    }
+
     private static void requirePublishedState(ShardStore installed, TargetBaselinePublicationFixture state) {
         final var message = TargetMessageRecord.decode(TargetValueEnvelope.decode(
                         installed.get(
@@ -495,7 +607,14 @@ class TargetBaselineCheckpointRealKafkaTest {
         });
         final var admission =
                 TargetPublishAdmissionBody.decode(state.admission().canonicalBody());
-        final var budget = TargetQuotaAttemptBudget.decode(TargetValueEnvelope.decode(
+        final var budget = attemptBudget(installed, admission);
+        assertEquals(TargetQuotaAttemptBudget.Phase.RESOLVED_AWAITING_FLOOR, budget.phase());
+        assertEquals(0, budget.effectiveCharge().amount(CapacityDimension.INFLIGHT_MESSAGES));
+        assertFalse(budget.effectiveCharge().isZero());
+    }
+
+    private static TargetQuotaAttemptBudget attemptBudget(ShardStore installed, TargetPublishAdmissionBody admission) {
+        return TargetQuotaAttemptBudget.decode(TargetValueEnvelope.decode(
                         installed.get(
                                 ColumnFamily.META,
                                 Bytes.concat(
@@ -503,8 +622,5 @@ class TargetBaselineCheckpointRealKafkaTest {
                                         admission.publishAttemptId())),
                         TargetQuotaAttemptBudget.VALUE_TYPE)
                 .payload());
-        assertEquals(TargetQuotaAttemptBudget.Phase.RESOLVED_AWAITING_FLOOR, budget.phase());
-        assertEquals(0, budget.effectiveCharge().amount(CapacityDimension.INFLIGHT_MESSAGES));
-        assertFalse(budget.effectiveCharge().isZero());
     }
 }

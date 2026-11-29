@@ -37,6 +37,7 @@ k2_response_loss="${NEREUS_DELAY_KAFKA_K2_RESPONSE_LOSS:-0}"
 k2_response_loss_only="${NEREUS_DELAY_KAFKA_K2_RESPONSE_LOSS_ONLY:-0}"
 target_baseline_publication_only="${NEREUS_DELAY_KAFKA_TARGET_BASELINE_PUBLICATION_ONLY:-0}"
 target_baseline_checkpoint_only="${NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT_ONLY:-0}"
+target_native_checkpoint_only="${NEREUS_DELAY_KAFKA_TARGET_NATIVE_CHECKPOINT_ONLY:-0}"
 pulsar_target_baseline_publication_only="${NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY:-0}"
 pulsar_target_managed_completion_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_COMPLETION_ONLY:-0}"
 pulsar_target_managed_unknown_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_UNKNOWN_ONLY:-0}"
@@ -127,6 +128,11 @@ if [[ "${target_baseline_checkpoint_only}" != "0" && "${target_baseline_checkpoi
   echo "NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT_ONLY must be 0 or 1" >&2
   exit 1
 fi
+case "${target_baseline_checkpoint_only}:${target_native_checkpoint_only}" in
+  0:0) target_checkpoint_only=0 ;;
+  1:0|0:1) target_checkpoint_only=1 ;;
+  *) echo "Select at most one Target checkpoint mode, using 0 or 1 for each" >&2; exit 1 ;;
+esac
 if [[ "${pulsar_target_baseline_publication_only}" != "0" && "${pulsar_target_baseline_publication_only}" != "1" ]]; then
   echo "NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY must be 0 or 1" >&2
   exit 1
@@ -466,7 +472,7 @@ if [[ "${source_ack_network_loss_only}" == "1" && "${source_ack_process_crash_on
   echo "Kafka Target source ACK network-loss and process-crash-only modes are mutually exclusive" >&2
   exit 1
 fi
-if [[ "${target_baseline_checkpoint_only}" == "1" ]]; then
+if [[ "${target_checkpoint_only}" == "1" ]]; then
   for focused_mode in "${target_baseline_publication_only}" "${route_failover}" "${route_failover_only}" \
     "${multi_shard_only}" "${k2_failover}" "${k2_failover_only}" "${k2_response_loss}" \
     "${k2_response_loss_only}" "${worker_destination_response_loss}" \
@@ -478,7 +484,7 @@ if [[ "${target_baseline_checkpoint_only}" == "1" ]]; then
     "${worker_ack_process_crash_only}" "${broker_process_crash_only}" "${leader_placement_only}" \
     "${broker_network_partition_only}" "${broker_tcp_cut_only}" "${half_open_only}"; do
     if [[ "${focused_mode}" != "0" ]]; then
-      echo "Target BASELINE checkpoint-only mode is exclusive with other focused Kafka modes" >&2
+      echo "Target checkpoint-only mode is exclusive with other focused Kafka modes" >&2
       exit 1
     fi
   done
@@ -489,7 +495,7 @@ if (( pulsar_target_baseline_publication_only + pulsar_target_managed_completion
 fi
 if [[ "${pulsar_target_baseline_publication_only}" == "1" || "${pulsar_target_managed_completion_only}" == "1" \
     || "${pulsar_target_managed_unknown_only}" == "1" ]]; then
-  for focused_mode in "${with_oxia}" "${target_baseline_publication_only}" "${target_baseline_checkpoint_only}" \
+  for focused_mode in "${with_oxia}" "${target_baseline_publication_only}" "${target_checkpoint_only}" \
     "${route_failover}" "${route_failover_only}" "${multi_shard_only}" "${k2_failover}" \
     "${k2_failover_only}" "${k2_response_loss}" "${k2_response_loss_only}" \
     "${worker_destination_response_loss}" "${worker_destination_response_loss_only}" \
@@ -1151,8 +1157,9 @@ if [[ "${pulsar_target_baseline_publication_only}" == "1" ]]; then
   exit 0
 fi
 
-if [[ "${target_baseline_checkpoint_only}" == "1" ]]; then
-  env NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT_ONLY=1 \
+if [[ "${target_checkpoint_only}" == "1" ]]; then
+  env "NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT_ONLY=${target_baseline_checkpoint_only}" \
+    "NEREUS_DELAY_KAFKA_TARGET_NATIVE_CHECKPOINT_ONLY=${target_native_checkpoint_only}" \
     "NEREUS_DELAY_KAFKA_BOOTSTRAP=${bootstrap_all}" \
     "NEREUS_DELAY_KAFKA_SOURCE_TOPIC=${source_topic}-target-baseline-checkpoint-source" \
     "NEREUS_DELAY_KAFKA_TARGET_TOPIC=${source_topic}-target-baseline-checkpoint-target" \
@@ -1160,7 +1167,7 @@ if [[ "${target_baseline_checkpoint_only}" == "1" ]]; then
     "NEREUS_DELAY_OXIA_CHECKOUT=${NEREUS_DELAY_OXIA_CHECKOUT:-${oxia_checkout}}" \
     "NEREUS_DELAY_E2E_GRADLE_USER_HOME=${NEREUS_DELAY_E2E_GRADLE_USER_HOME:-${gradle_user_home}}" \
     "${script_dir}/run-oxia-minio-checkpoint-e2e.sh"
-  echo "Target BASELINE checkpoint E2E passed against the locked three-Broker Kafka, Oxia and MinIO fixtures."
+  echo "Target checkpoint E2E passed against the locked three-Broker Kafka, Oxia and MinIO fixtures."
   exit 0
 fi
 

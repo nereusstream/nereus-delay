@@ -11,6 +11,7 @@ import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.CanonicalTargetPartition;
 import com.nereusstream.delay.protocol.ControlAuthor;
 import com.nereusstream.delay.protocol.ControlAuthorizationContext;
+import com.nereusstream.delay.protocol.ControlOperationAuthorization;
 import com.nereusstream.delay.protocol.ControlRef;
 import com.nereusstream.delay.protocol.ControlTargetKind;
 import com.nereusstream.delay.protocol.ControlTargetRef;
@@ -19,6 +20,7 @@ import com.nereusstream.delay.protocol.HandoffPolicyMode;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.PreparedControlOperation;
 import com.nereusstream.delay.protocol.ShardSubject;
+import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
@@ -30,15 +32,18 @@ import com.nereusstream.delay.protocol.TargetNativePolicyControlBody;
 import com.nereusstream.delay.protocol.TargetNativePolicyControlRequest;
 import com.nereusstream.delay.protocol.TargetNativePolicyScope;
 import com.nereusstream.delay.protocol.TargetNativePolicySnapshot;
+import com.nereusstream.delay.protocol.TargetPublishAdmissionBody;
 import com.nereusstream.delay.semantic.OxiaSyncTargetNativePolicyAuthority;
 import com.nereusstream.delay.semantic.TargetNativePolicyAuthority;
 import com.nereusstream.delay.semantic.TargetNativePolicyTrust;
 import com.nereusstream.delay.store.ShardStore;
+import com.nereusstream.delay.store.TargetCheckpointDependencies;
 import com.nereusstream.delay.store.TargetKeyCodec;
 import com.nereusstream.delay.store.TargetStoreBackend;
 import java.io.IOException;
 import java.security.KeyPairGenerator;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
@@ -54,6 +59,7 @@ final class TargetNativePublicationTestPolicy implements AutoCloseable {
     private final TargetNativeArtifactSet artifacts;
     private final String endpoint;
     private final String namespace;
+    private final List<TargetBaselinePublicationFixture.OriginalControl> originalControls = new ArrayList<>();
     private TargetNativePolicyScope scope;
     private TargetNativePolicyTrustStore trust;
     private OxiaSyncTargetNativePolicyAuthority.ClientHandle reader;
@@ -83,6 +89,38 @@ final class TargetNativePublicationTestPolicy implements AutoCloseable {
 
     HandoffPolicyHeadRef unactivatedHead() {
         return unactivatedHead;
+    }
+
+    List<TargetBaselinePublicationFixture.OriginalControl> originalControls() {
+        return List.copyOf(originalControls);
+    }
+
+    /** Capture Source-verified policy trust and the independently observed publication while applying the Admission. */
+    TargetPublishAdmissionVerifier.MaterializationAuthority captureAdmission(
+            TargetPublishAdmissionBody original,
+            KafkaSourcePosition at,
+            SourcePosition appliedFrontier,
+            TargetNativePolicyAuthority.Publication publication) {
+        final var binding = original.nativePublication();
+        publication.requireScope(scope);
+        final var snapshot = publication.head().snapshot();
+        TargetNativePolicyTrust.requireAtOrBefore(appliedFrontier, at);
+        final var activation = trust.requireTrusted(scope, snapshot, appliedFrontier);
+        final var issuer = trust.publisher(scope.digest(), snapshot.issuerKeyGeneration(), activation.activeFrom())
+                .orElseThrow();
+        assertEquals(snapshot, binding.policySnapshot());
+        assertEquals(publication.head().ref(publication.revision()), binding.policyHead());
+        return (body, source) -> {
+            assertEquals(at, source);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(original.canonicalBytes(), body.canonicalBytes());
+            final var actual = body.nativePublication();
+            assertEquals(activation.scope(), actual.policyScope());
+            assertEquals(activation.snapshot(), actual.policySnapshot());
+            assertEquals(publication.head().ref(publication.revision()), actual.policyHead());
+            TargetNativePolicyTrust.requireAtOrBefore(issuer.activeFrom(), activation.activeFrom());
+            TargetNativePolicyTrust.requireAtOrBefore(activation.activeFrom(), source);
+            org.junit.jupiter.api.Assertions.assertTrue(actual.policySnapshot().verifySignature(issuer.key()));
+        };
     }
 
     TargetNativePolicyScope install(
@@ -195,7 +233,7 @@ final class TargetNativePublicationTestPolicy implements AutoCloseable {
         return scope;
     }
 
-    private static KafkaSourcePosition apply(
+    private KafkaSourcePosition apply(
             final TargetProtocolStoreTestFixture fixture,
             final ShardStore store,
             final TargetNativePolicyControlStore controls,
@@ -243,12 +281,17 @@ final class TargetNativePublicationTestPolicy implements AutoCloseable {
                 fixture.keys.getPrivate());
         fixture.registrations.register(control);
         final var at = source.append(mutation);
+        final ControlOperationAuthorization.TargetScopeProof scopeProof =
+                prepared -> prepared.request().equals(control.request())
+                        && prepared.targets().equals(List.of(target));
+        final var original = TargetBaselinePublicationFixture.controlAuthorization(control, actor, scopeProof);
+        originalControls.add(new TargetBaselinePublicationFixture.OriginalControl(
+                new TargetCheckpointDependencies.ControlImage(at, mutation), control, original));
         final var authority = new TargetNativePolicyControlVerifier.Authority(
                 fixture.registrations,
                 (version, position) -> version == 1 && at.equals(position) ? fixture.keys.getPublic() : null,
                 actor,
-                prepared -> prepared.request().equals(control.request())
-                        && prepared.targets().equals(List.of(target)));
+                scopeProof);
         final var applied = controls.commit(
                 controls.prepareFirst(budget(), control, mutation, at, authority),
                 (metadata, writeScope, position) -> guard());
@@ -260,8 +303,14 @@ final class TargetNativePublicationTestPolicy implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        closeCurrentHeadReader();
+    }
+
+    void closeCurrentHeadReader() throws IOException {
         if (reader != null) {
-            reader.close();
+            final var original = reader;
+            original.close();
+            reader = null;
         }
     }
 }

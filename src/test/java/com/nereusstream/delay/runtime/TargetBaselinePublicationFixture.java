@@ -81,6 +81,7 @@ import com.nereusstream.delay.protocol.TargetMembershipGrant;
 import com.nereusstream.delay.protocol.TargetMembershipPolicy;
 import com.nereusstream.delay.protocol.TargetPartitionHashInput;
 import com.nereusstream.delay.protocol.TargetPartitionPolicy;
+import com.nereusstream.delay.protocol.TargetPublishAdmissionBody;
 import com.nereusstream.delay.protocol.TargetQueueState;
 import com.nereusstream.delay.protocol.TargetQuotaAttemptBudget;
 import com.nereusstream.delay.protocol.TargetQuotaGrant;
@@ -145,6 +146,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     private final TargetProtocolStoreTestFixture fixture;
     private final Source source;
     private final ArtifactGenerationSet artifacts;
+    private final TargetNativePublicationTestPolicy nativePolicy;
     private final CanonicalTargetPartition physical;
     private final TargetDispatchCompatibility dispatch;
     private final TargetControlScope controls;
@@ -187,7 +189,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     static TargetBaselinePublicationFixture open(
             Path root, CanonicalTargetPartition physical, ArtifactGenerationSet artifacts, Source source)
             throws Exception {
-        return open(root, physical, artifacts, source, null);
+        return open(root, physical, artifacts, source, null, null);
     }
 
     static TargetBaselinePublicationFixture openManagedPulsar(
@@ -203,7 +205,18 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 || managedCapability.outcomeCapability() != OutcomeCapability.PULSAR_BROKER_DEDUP) {
             throw new IllegalArgumentException("managed Pulsar fixture requires its bound Target/Journal capability");
         }
-        return open(root, physical, artifacts, source, managedCapability);
+        return open(root, physical, artifacts, source, managedCapability, null);
+    }
+
+    static TargetBaselinePublicationFixture openNative(
+            Path root,
+            CanonicalTargetPartition physical,
+            ArtifactGenerationSet artifacts,
+            Source source,
+            DeliveryCapabilitySemantic managedCapability,
+            TargetNativePublicationTestPolicy nativePolicy)
+            throws Exception {
+        return open(root, physical, artifacts, source, managedCapability, nativePolicy);
     }
 
     private static TargetBaselinePublicationFixture open(
@@ -211,7 +224,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             CanonicalTargetPartition physical,
             ArtifactGenerationSet artifacts,
             Source source,
-            DeliveryCapabilitySemantic managedCapability)
+            DeliveryCapabilitySemantic managedCapability,
+            TargetNativePublicationTestPolicy nativePolicy)
             throws Exception {
         final long deadline = Math.addExact(System.currentTimeMillis(), WINDOW_MS);
         final var fixture = new TargetProtocolStoreTestFixture(deadline, deadline);
@@ -221,7 +235,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         try {
             store = ShardStore.createTarget(config, fixture.scope.shard(), resources);
             return new TargetBaselinePublicationFixture(
-                    resources, store, fixture, physical, artifacts, source, managedCapability);
+                    resources, store, fixture, physical, artifacts, source, managedCapability, nativePolicy);
         } catch (Exception | Error failure) {
             try {
                 if (store != null) {
@@ -246,7 +260,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             CanonicalTargetPartition physical,
             ArtifactGenerationSet artifacts,
             Source source,
-            DeliveryCapabilitySemantic managedCapability)
+            DeliveryCapabilitySemantic managedCapability,
+            TargetNativePublicationTestPolicy nativePolicy)
             throws Exception {
         this.resources = resources;
         this.store = store;
@@ -254,7 +269,13 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         this.physical = physical;
         this.artifacts = artifacts;
         this.source = source;
-        final var profiles = queueProfiles(physical, fixture.scope.shard(), managedCapability);
+        this.nativePolicy = nativePolicy;
+        final var profiles = queueProfiles(
+                physical,
+                fixture.scope.shard(),
+                managedCapability,
+                "member",
+                nativePolicy == null ? 0 : TargetNativePublicationTestPolicy.LEAD_CAP);
         dispatch = profiles.dispatch();
         controls = profiles.controls();
         destination = profiles.destination();
@@ -288,11 +309,16 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 rootSource,
                 System.currentTimeMillis(),
                 WINDOW_MS,
-                1000,
+                nativePolicy == null ? 1_000 : TargetNativePublicationTestPolicy.LEAD,
                 WINDOW_MS,
-                retryPolicy.ref());
+                retryPolicy.ref(),
+                defaultQueueSeed(fixture),
+                nativePolicy);
         originalControls.add(queue.targetControl());
         originalControls.add(queue.membershipControl());
+        if (nativePolicy != null) {
+            originalControls.addAll(nativePolicy.originalControls());
+        }
         originalProfileUses.addAll(queue.profileUses());
         final var templateChannel = channel(fixture, destination, dispatch, controls, queue.allocation(), 1);
         final var oldLease = templateChannel.credentialLease();
@@ -345,7 +371,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 channelAuthority,
                 owner,
                 StableCode.OK,
-                5);
+                nativePolicy == null ? 5 : 8);
         requireNewWork(backend, channel, fixture);
     }
 
@@ -615,7 +641,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                                 TargetQueueState.VALUE_TYPE)
                         .payload()),
                 (a, b) -> guard());
-        final var head = queueState.domains().getFirst().ordinaryHead();
+        final var domain = queueState.domains().getFirst();
+        final var head = nativePolicy == null ? domain.ordinaryHead() : domain.nativeHead();
         assertNotNull(head);
         final var cost = new TargetHeadCostProbe(backend, fixture.scope, 1).probe(budget(), head, (a, b) -> guard());
         final var priorSource = store.appliedShardLogPosition();
@@ -626,14 +653,27 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 throw new IllegalStateException("Claim must retain the original Source frontier");
             }
         });
-        final var claim =
-                claims.prepareClaim(budget(), head, owner, now, now + 30_000, cost.executionBytes(), bytes(32, 0x95));
+        final var time = clock(now);
+        final var currentPolicy = nativePolicy == null ? null : nativePolicy.currentPolicy();
+        final var publication = nativePolicy == null
+                ? null
+                : currentPolicy.requireCurrent(nativePolicy.scope().digest());
+        final var claim = nativePolicy == null
+                ? claims.prepareClaim(budget(), head, owner, now, now + 30_000, cost.executionBytes(), bytes(32, 0x95))
+                : claims.prepareClaim(
+                        budget(),
+                        head,
+                        owner,
+                        now,
+                        now + 10_000,
+                        cost.executionBytes(),
+                        bytes(32, 0x95),
+                        nativeDecision(cost, publication, priorSource, time).policyHeadRef());
         claims.commit(claim, (a, b, c) -> guard());
         assertEquals(CurrentSendWorkKind.CLAIMED, message().runtime().currentWorkKind());
         final long[] reserve = new long[CapacityDimension.COUNT];
         reserve[CapacityDimension.RESULT_BYTES.wireValue() - 1] = 64 << 10;
         final var admissions = admissions();
-        final var time = clock(now);
         final var body = admissions.prepareBody(
                 budget(),
                 claim.claim(),
@@ -644,7 +684,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 new CapacityVector(reserve),
                 CapacityVector.empty(),
                 time,
-                null,
+                currentPolicy,
                 (a, b) -> guard());
         admission = new TargetPublishAdmissionMutationFactory(1, fixture.keys.getPrivate(), 1 << 20).sign(body);
         admissionSource = source.append(admission);
@@ -652,21 +692,27 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         originalProfileUses.add(new OriginalProfileUse(destination, admissionSource, queue.profiles()));
         originalProfileUses.add(new OriginalProfileUse(capability, admissionSource, queue.profiles()));
         final var originalSource = admissionSource;
-        admissionAuthorization = new TargetPublishAdmissionVerifier.Authorization(
-                fixture.keys.getPublic(),
-                ProtocolTuple.targetMaterializedPublishAdmission(),
-                1,
-                CLOCK_DIVERGENCE_MS,
-                ENQUEUE_AGE_MS,
-                (s, w, p, evidence) -> time.equals(evidence) && originalSource.equals(p),
-                (actual, p) -> {
+        final TargetPublishAdmissionVerifier.MaterializationAuthority originalMaterial = nativePolicy == null
+                ? (actual, p) -> {
                     assertArrayEquals(body.canonicalBytes(), actual.canonicalBytes());
                     assertEquals(originalSource, p);
                     actual.channel().requireExactFrozenIdentity(channel);
                     assertArrayEquals(
                             artifacts.setDigest(), actual.publication().artifactGenerationSetDigest());
                     assertEquals(physical, actual.publication().physical());
-                });
+                }
+                : nativePolicy.captureAdmission(body, originalSource, priorSource, publication);
+        admissionAuthorization = new TargetPublishAdmissionVerifier.Authorization(
+                fixture.keys.getPublic(),
+                nativePolicy == null
+                        ? ProtocolTuple.targetMaterializedPublishAdmission()
+                        : ProtocolTuple.targetNativeMaterializedPublishAdmission(),
+                1,
+                CLOCK_DIVERGENCE_MS,
+                ENQUEUE_AGE_MS,
+                (s, w, p, evidence) -> time.equals(evidence) && originalSource.equals(p),
+                originalMaterial,
+                currentPolicy);
         final var result = admissions.commit(
                 admissions.prepareFirst(budget(), admission, admissionSource, (scope, writer, image, at) -> {
                     requireWriter(scope, writer, image, admission, at, admissionSource);
@@ -680,6 +726,29 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         admittedBudget = attemptBudget();
         assertEquals(TargetQuotaAttemptBudget.Phase.ADMITTED, admittedBudget.phase());
         return currentApplied();
+    }
+
+    private com.nereusstream.delay.scheduler.TargetNativePolicyChecks.Decision nativeDecision(
+            TargetHeadCostProbe.Cost cost,
+            com.nereusstream.delay.semantic.TargetNativePolicyAuthority.Publication publication,
+            SourcePosition priorSource,
+            TrustedUtcIntervalEvidence time) {
+        final var intent = cost.nativeProjection();
+        assertEquals(nativePolicy.scope(), intent.scope());
+        final var selected = com.nereusstream.delay.scheduler.TargetNativePolicyChecks.resolve(
+                intent.scope(),
+                true,
+                deliverAtEpochMs(),
+                intent.work().ordinaryEligibilityAtEpochMs(),
+                publication,
+                nativePolicy.trust(),
+                priorSource,
+                time);
+        assertEquals(
+                com.nereusstream.delay.scheduler.TargetNativePolicyChecks.Action.NATIVE_CANDIDATE,
+                selected.action(),
+                selected.toString());
+        return selected;
     }
 
     TargetPublishAdmissionStore.Applied currentApplied() {
@@ -862,10 +931,10 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         assertSystemResult(store, outcome, outcomeSource, authenticatedResult.stableCode());
     }
 
-    private TargetQuotaAttemptBudget attemptBudget() {
+    TargetQuotaAttemptBudget attemptBudget() {
         final byte[] key = Bytes.concat(
                 new byte[] {TargetKeyCodec.QUOTA_ATTEMPT_BUDGET_TAG, TargetKeyCodec.KEY_FORMAT},
-                currentPublication().publishAttemptId());
+                TargetPublishAdmissionBody.decode(admission.canonicalBody()).publishAttemptId());
         return TargetQuotaAttemptBudget.decode(
                 TargetValueEnvelope.decode(store.get(ColumnFamily.META, key), TargetQuotaAttemptBudget.VALUE_TYPE)
                         .payload());
@@ -943,7 +1012,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         assertArrayEquals(source.canonicalBytes(), actual.appliedSourcePosition());
     }
 
-    private static TargetCheckpointControlAuthority.Authorization controlAuthorization(
+    static TargetCheckpointControlAuthority.Authorization controlAuthorization(
             PreparedControlOperation original,
             ControlAuthorizationContext actor,
             ControlOperationAuthorization.TargetScopeProof scope) {

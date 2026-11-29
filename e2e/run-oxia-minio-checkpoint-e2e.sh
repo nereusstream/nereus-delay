@@ -21,6 +21,7 @@ minio_request_timeout_ms=${NEREUS_DELAY_CHECKPOINT_MINIO_REQUEST_TIMEOUT_MS:-600
 fresh_process_authority=${NEREUS_DELAY_FRESH_PROCESS_AUTHORITY:-0}
 fresh_process_reaping=${NEREUS_DELAY_CHECKPOINT_REAPING_FRESH_PROCESS:-0}
 target_baseline_checkpoint_only=${NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT_ONLY:-0}
+target_native_checkpoint_only=${NEREUS_DELAY_KAFKA_TARGET_NATIVE_CHECKPOINT_ONLY:-0}
 reaping_state_dir=${NEREUS_DELAY_CHECKPOINT_REAPING_STATE_DUMP_DIR:-}
 reaping_prefix=${NEREUS_DELAY_CHECKPOINT_REAPING_PREFIX:-nereus-delay-real-reaping-fresh-process/$(date +%s)-$$}
 minio_fault_proxy_port=${NEREUS_DELAY_CHECKPOINT_MINIO_FAULT_PROXY_PORT:-$((minio_port + 100))}
@@ -31,19 +32,21 @@ fault_proxy_pid=""
 minio_started=0
 oxia_image="${compose_project}-oxia"
 
-if [[ "${target_baseline_checkpoint_only}" != "0" && "${target_baseline_checkpoint_only}" != "1" ]]; then
-    echo "NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT_ONLY must be 0 or 1" >&2
-    exit 1
-fi
-if [[ "${target_baseline_checkpoint_only}" == "1" ]]; then
+case "${target_baseline_checkpoint_only}:${target_native_checkpoint_only}" in
+    0:0) target_checkpoint_test='' ;;
+    1:0) target_checkpoint_test=deliveredBaselineMessageRestoresFromRealPublishedNonemptyCheckpoint ;;
+    0:1) target_checkpoint_test=pendingNativeAdmissionRestoresWithoutFirstSendAuthority ;;
+    *) echo "Select at most one Target checkpoint mode, using 0 or 1 for each" >&2; exit 1 ;;
+esac
+if [[ -n "${target_checkpoint_test}" ]]; then
     if [[ "${fresh_process_authority}" != "0" || "${fresh_process_reaping}" != "0" \
         || "${minio_fault_mode}" != "NONE" ]]; then
-        echo "Target BASELINE checkpoint-only mode requires no other checkpoint/fault mode" >&2
+        echo "Target checkpoint-only mode requires no other checkpoint/fault mode" >&2
         exit 1
     fi
     if [[ -z "${NEREUS_DELAY_KAFKA_BOOTSTRAP:-}" || -z "${NEREUS_DELAY_KAFKA_SOURCE_TOPIC:-}" \
         || -z "${NEREUS_DELAY_KAFKA_TARGET_TOPIC:-}" || ! -s "${NEREUS_DELAY_KAFKA_CLIENT_JAR:-}" ]]; then
-        echo "Target BASELINE checkpoint-only mode requires the Kafka bootstrap, Source/Target topics and client JAR" >&2
+        echo "Target checkpoint-only mode requires the Kafka bootstrap, Source/Target topics and client JAR" >&2
         exit 1
     fi
 fi
@@ -299,16 +302,16 @@ run_fresh_process_reaping() {
         --rerun-tasks --no-daemon --console=plain
 }
 
-if [[ "${target_baseline_checkpoint_only}" == "1" ]]; then
+if [[ -n "${target_checkpoint_test}" ]]; then
     env "${smoke_environment[@]}" "$delay_root/gradlew" --project-dir "$delay_root" \
         --init-script "$e2e_root/target-baseline-publication.gradle" testRealKafkaTargetPublication \
-        --tests com.nereusstream.delay.runtime.TargetBaselineCheckpointRealKafkaTest \
+        --tests "com.nereusstream.delay.runtime.TargetBaselineCheckpointRealKafkaTest.${target_checkpoint_test}" \
         "-PkafkaClientJar=${NEREUS_DELAY_KAFKA_CLIENT_JAR}" \
         "-PkafkaBootstrap=${NEREUS_DELAY_KAFKA_BOOTSTRAP}" \
         "-PkafkaSourceTopic=${NEREUS_DELAY_KAFKA_SOURCE_TOPIC}" \
         "-PkafkaTargetTopic=${NEREUS_DELAY_KAFKA_TARGET_TOPIC}" \
         --no-daemon --console=plain --max-workers=1
-    echo "Target BASELINE checkpoint-only E2E passed with real Kafka, Oxia and MinIO."
+    echo "Target checkpoint-only E2E passed with real Kafka, Oxia and MinIO."
     exit 0
 fi
 
