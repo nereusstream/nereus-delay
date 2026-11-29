@@ -1,0 +1,11 @@
+x-k2-tls: &k2-tls
+  environment:
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:SSL,EXTERNAL:SSL,CONTROLLER:SSL
+    KAFKA_K2_SSL_FIXTURE: "1"
+  volumes:
+    - "${NEREUS_DELAY_K2_TLS_DIRECTORY}/broker:/opt/kafka/k2-tls:ro"
+
+services:
+  kafka-1: *k2-tls
+  kafka-2: *k2-tls
+  kafka-3: *k2-tls

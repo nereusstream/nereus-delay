@@ -1282,11 +1282,8 @@ public final class OxiaSyncTargetKafkaReceiptProtectionCatalog {
             return b;
         }
 
-        static Root decode(byte[] b) {
-            if (b.length == 0 || b.length > MAX_ROOT_BYTES) {
-                throw new IllegalArgumentException("invalid receipt capacity root length");
-            }
-            final var f = QueryCodecSupport.read(b, "receipt capacity root");
+        static Root decode(byte[] b, Limits expected) {
+            final var f = readRootFields(b, expected);
             if (f.size() < 7) {
                 throw new IllegalArgumentException("incomplete receipt capacity root");
             }
@@ -4177,12 +4174,30 @@ public final class OxiaSyncTargetKafkaReceiptProtectionCatalog {
         return persistent(reads == null ? read(key) : read(key, reads, maximum));
     }
 
+    static List<CanonicalProtobuf.Reader.Field> readRootFields(byte[] encoded, Limits expected) {
+        if (encoded.length == 0 || encoded.length > MAX_ROOT_BYTES) {
+            throw new IllegalArgumentException("invalid receipt capacity root length");
+        }
+        // Seven header fields, closure sequence and guard binding. Publications and recoveries share their limit;
+        // each may also have a closure and a marker reservation.
+        final int maximum = 9 + expected.maximumTopics() + 3 * expected.maximumPublications();
+        final var reader = new CanonicalProtobuf.Reader(encoded, true);
+        final var fields = new ArrayList<CanonicalProtobuf.Reader.Field>();
+        while (reader.hasRemaining()) {
+            if (fields.size() == maximum) {
+                throw new IllegalArgumentException("receipt capacity root exceeds its field bound");
+            }
+            fields.add(reader.next());
+        }
+        return fields;
+    }
+
     private Observed rawRoot(BoundedReadBudget reads) {
         final var stored = rootRead(ledgerKey, reads, MAX_ROOT_BYTES);
         if (stored == null) {
             return new Observed(null, null);
         }
-        final var root = Root.decode(stored.value());
+        final var root = Root.decode(stored.value(), limits);
         requireLimits(root.limits);
         requireMarkerOwnerBindings(root);
         return new Observed(stored, root);

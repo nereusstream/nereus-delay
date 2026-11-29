@@ -141,6 +141,13 @@ esac
 if [[ "${target_legacy_catalog_only}" == "1" ]]; then
   test -r "${NEREUS_DELAY_K2_LEGACY_CATALOG_CLASSPATH:?provide the historical writer classpath file}"
 fi
+case "${NEREUS_DELAY_K2_MANAGEMENT_MTLS:-0}" in
+  0) ;;
+  1) test "${target_legacy_catalog_only}" = 1
+     test -r "${NEREUS_DELAY_K2_TLS_DIRECTORY:?use the legacy Catalog runner}/broker/server-ssl.properties"
+     compose+=(-f "${script_dir}/docker-compose.kafka-k2-mtls.yml") ;;
+  *) echo "NEREUS_DELAY_K2_MANAGEMENT_MTLS must be 0 or 1" >&2; exit 1 ;;
+esac
 if [[ "${pulsar_target_baseline_publication_only}" != "0" && "${pulsar_target_baseline_publication_only}" != "1" ]]; then
   echo "NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY must be 0 or 1" >&2
   exit 1

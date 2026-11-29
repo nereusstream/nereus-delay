@@ -49,6 +49,7 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 /** Disposable Broker I/O only; Store/Owner/credential permissions remain explicit integration-test inputs. */
 public final class TargetBaselineKafkaBroker implements AutoCloseable {
     private final String bootstrap;
+    private final Map<String, Object> connection;
     private final String sourceTopic;
     private final String targetTopic;
     private final ShardId shard;
@@ -63,15 +64,21 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
 
     public TargetBaselineKafkaBroker(String bootstrap, String sourceTopic, String targetTopic, ShardId shard)
             throws Exception {
+        this(bootstrap, sourceTopic, targetTopic, shard, Map.of());
+    }
+
+    public TargetBaselineKafkaBroker(
+            String bootstrap, String sourceTopic, String targetTopic, ShardId shard, Map<String, Object> connection)
+            throws Exception {
         this.bootstrap = bootstrap;
+        this.connection = Map.copyOf(connection);
         this.sourceTopic = sourceTopic;
         this.targetTopic = targetTopic;
         this.shard = shard;
-        admin = Admin.create(Map.of(
-                AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
-                bootstrap,
-                AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG,
-                10_000));
+        final var adminConfiguration = new HashMap<>(this.connection);
+        adminConfiguration.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        adminConfiguration.put(AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG, 10_000);
+        admin = Admin.create(adminConfiguration);
         KafkaProducer<byte[], byte[]> opened = null;
         try {
             final var configs = Map.of(
@@ -289,7 +296,7 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
 
     private GuardedRead readGuarded(String topic, UUID id, int partition, long offset) throws Exception {
         final var guard = new ConsumerResourceGuard(cluster, topic, kafkaUuid(id), partition);
-        final var config = new HashMap<String, Object>();
+        final var config = new HashMap<>(connection);
         config.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
         config.put(ConsumerConfig.GROUP_ID_CONFIG, "target-baseline-independent-" + UUID.randomUUID());
         config.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
@@ -334,7 +341,7 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
     }
 
     private KafkaProducer<byte[], byte[]> producer(String label) {
-        final var config = new HashMap<String, Object>();
+        final var config = new HashMap<>(connection);
         config.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
         config.put(ProducerConfig.CLIENT_ID_CONFIG, label);
         config.put(ProducerConfig.ACKS_CONFIG, "all");

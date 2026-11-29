@@ -34,6 +34,10 @@ printf '%s\n' \
   "replica.fetch.max.bytes=${KAFKA_REPLICA_FETCH_MAX_BYTES:-1048576}" \
   >"${config_file}"
 
+if [[ "${KAFKA_K2_SSL_FIXTURE:-0}" == "1" ]]; then
+  cat /opt/kafka/k2-tls/server-ssl.properties >>"${config_file}"
+fi
+
 mkdir -p "${log_dir}"
 /opt/kafka/bin/kafka-storage.sh format --ignore-formatted -t "${CLUSTER_ID}" -c "${config_file}"
 exec /opt/kafka/bin/kafka-server-start.sh "${config_file}"

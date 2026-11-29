@@ -79,16 +79,33 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
         final var material = new TargetProtocolStoreTestFixture();
         final var controlKeys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         final Path inputs = directory.toRealPath();
+        final var tls = TargetKafkaReceiptMtlsFixture.configured(bootstrap);
+        final var connection = tls == null ? Map.<String, Object>of("bootstrap.servers", bootstrap) : tls.bootstrap();
         try (var source = new TargetBaselineKafkaBroker(
-                        bootstrap, required("kafkaSourceTopic"), required("kafkaTargetTopic"), material.scope.shard());
-                var admin = Admin.create(Map.of("bootstrap.servers", bootstrap));
+                        bootstrap,
+                        required("kafkaSourceTopic"),
+                        required("kafkaTargetTopic"),
+                        material.scope.shard(),
+                        connection);
+                var admin = Admin.create(connection);
                 var inspector = TargetKafkaLegacyCatalogFixture.connect(endpoint, prefix + "/inspector");
                 var resources = WorkerRuntimeTestSupport.openWithSyntheticObservation(
                         ShardStoreConfig.defaults(inputs.resolve("ledger")));
                 var io = new ThreadPoolExecutor(
                         1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(4), new ThreadPoolExecutor.AbortPolicy())) {
-            final var artifact =
-                    management(source, admin, bootstrap, receiptTopic, prefix, controlKeys, inspector, material);
+            final byte[] deploymentRoot = Bytes.sha256(Bytes.utf8(prefix + "/deployment"));
+            final var artifact = management(
+                    source,
+                    admin,
+                    tls == null ? connection : tls.manager(),
+                    receiptTopic,
+                    prefix,
+                    controlKeys,
+                    inspector,
+                    material,
+                    deploymentRoot,
+                    false,
+                    tls != null);
             assertNull(inspector.client().get(rootKey));
             assertNull(inspector.client().get(rootKey + "-guard"));
             writeLegacyInputs(inputs, artifact, controlKeys.getPublic().getEncoded());
@@ -198,7 +215,44 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
                     legacy.get(2),
                     ready.version().versionId(),
                     guard.version().versionId());
-            observeNextManagementPrerequisite(admin, management.physicalTopic());
+            if (tls == null) {
+                observeNextManagementPrerequisite(admin, management.physicalTopic());
+                return;
+            }
+            final var next = management(
+                    source,
+                    admin,
+                    tls.manager(),
+                    receiptTopic + "-active",
+                    prefix,
+                    controlKeys,
+                    inspector,
+                    material,
+                    deploymentRoot,
+                    true,
+                    true);
+            tls.prepareAdmin(
+                    admin,
+                    TargetKafkaReceiptManagementImage.decode(next.image()).physicalTopic());
+            final var active = withManaged(
+                    endpoint,
+                    prefix + "/establish",
+                    resources,
+                    io,
+                    handle -> tls.establish(
+                            handle,
+                            prefix,
+                            inputs,
+                            artifact,
+                            next,
+                            controlKeys,
+                            signed.authority(),
+                            required("kafkaTargetTopic"),
+                            io));
+            withManaged(endpoint, prefix + "/active-observer", resources, io, handle -> {
+                tls.requireActive(handle, prefix, inputs, artifact, next, controlKeys, signed.authority(), active);
+                return null;
+            });
         }
     }
 
@@ -220,16 +274,20 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
     private static TargetKafkaReceiptControlArtifact management(
             TargetBaselineKafkaBroker source,
             Admin admin,
-            String bootstrap,
+            Map<String, Object> manager,
             String receiptTopic,
             String prefix,
             java.security.KeyPair keys,
             OxiaSyncOwnerLeaseBackend.ClientHandle registry,
-            TargetProtocolStoreTestFixture fixture)
+            TargetProtocolStoreTestFixture fixture,
+            byte[] deploymentRoot,
+            boolean activeTopic,
+            boolean mtls)
             throws Exception {
         final var receiptConfiguration = Map.of(
                 "cleanup.policy", "delete", "message.timestamp.type", "LogAppendTime", "min.insync.replicas", "2");
-        admin.createTopics(List.of(new NewTopic(receiptTopic, 1, (short) 3).configs(receiptConfiguration)))
+        final int partitions = activeTopic ? Math.addExact(fixture.scope.shard().partition(), 1) : 1;
+        admin.createTopics(List.of(new NewTopic(receiptTopic, partitions, (short) 3).configs(receiptConfiguration)))
                 .all()
                 .get(20, TimeUnit.SECONDS);
         final String cluster = admin.describeCluster().clusterId().get(10, TimeUnit.SECONDS);
@@ -237,7 +295,7 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
                 .allTopicNames()
                 .get(10, TimeUnit.SECONDS)
                 .get(receiptTopic);
-        assertEquals(1, topic.partitions().size());
+        assertEquals(partitions, topic.partitions().size());
         assertEquals(3, topic.partitions().getFirst().replicas().size());
         final var topicId = new UUID(
                 topic.topicId().getMostSignificantBits(), topic.topicId().getLeastSignificantBits());
@@ -249,7 +307,7 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
                 original.outcomeCapability(),
                 original.timingCapabilityBits(),
                 receipt,
-                1,
+                partitions,
                 original.minimumEvidenceRetentionMs(),
                 original.minimumDedupHorizonMs(),
                 original.maximumCertifiedProducerKeys(),
@@ -273,8 +331,7 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
                 Bytes.sha256(receipt.canonicalBytes()));
         final long now = System.currentTimeMillis();
         final long until = now + Duration.ofMinutes(5).toMillis();
-        final byte[] fingerprint = KafkaClientArtifactTargetReceiptManagement.configurationFingerprint(
-                Map.of("bootstrap.servers", bootstrap));
+        final byte[] fingerprint = KafkaClientArtifactTargetReceiptManagement.configurationFingerprint(manager);
         final var lease = new CredentialUseLease(
                 profiles.destination().ref(),
                 CredentialUseKind.DESTINATION_CHANNEL,
@@ -298,7 +355,7 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
                         Bytes.sha256(context.canonicalBytes())));
         final var prepared = new TargetChannelControlMutationFactory(1, keys.getPrivate(), 1, 1 << 20)
                 .prepare(
-                        Bytes.sha256(Bytes.utf8(prefix + "/management")),
+                        Bytes.sha256(Bytes.utf8(prefix + "/management/" + receiptTopic)),
                         request,
                         actor,
                         TargetBaselinePublicationFixture.scopeProof(fixture),
@@ -312,10 +369,10 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
                 receiptTopic,
                 profiles.capability(),
                 context.controlScopeRef(),
-                TargetProtocolStoreTestFixture.bytes(16, 0x76),
-                List.of("User:catalog-test-manager"),
-                List.of("User:catalog-test-worker"),
-                Bytes.sha256(Bytes.utf8(prefix + "/deployment"), receipt.canonicalBytes()),
+                TargetProtocolStoreTestFixture.bytes(16, activeTopic ? 0x77 : 0x76),
+                List.of(mtls ? TargetKafkaReceiptMtlsFixture.MANAGER : "User:catalog-test-manager"),
+                List.of(mtls ? TargetKafkaReceiptMtlsFixture.WORKER : "User:catalog-test-worker"),
+                deploymentRoot,
                 fingerprint,
                 Bytes.sha256(
                         receipt.canonicalBytes(),

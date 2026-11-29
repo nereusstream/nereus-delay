@@ -10,12 +10,22 @@ scratch="$(cd "${scratch}" && pwd -P)"
 legacy_checkout="${scratch}/checkout"
 
 cleanup() {
+    if [[ -n "${k2_tls_scratch:-}" ]]; then
+        rm -rf -- "${k2_tls_scratch}"
+    fi
     if [[ -f "${legacy_checkout}/.git" ]]; then
         git -C "${delay_dir}" worktree remove "${legacy_checkout}" || return
     fi
     rm -rf -- "${scratch}"
 }
 trap cleanup EXIT
+if [[ "${NEREUS_DELAY_K2_MANAGEMENT_MTLS:-0}" == "1" ]]; then
+    source "${script_dir}/kafka-k2-test-tls.sh"
+    k2_tls_scratch="${scratch}/tls"
+    export NEREUS_DELAY_K2_TLS_DIRECTORY="${k2_tls_scratch}"
+    mkdir -m 700 "${NEREUS_DELAY_K2_TLS_DIRECTORY}"
+    k2_test_tls "${NEREUS_DELAY_K2_TLS_DIRECTORY}"
+fi
 
 export NEREUS_DELAY_KAFKA_GRADLE_USER_HOME="${NEREUS_DELAY_KAFKA_GRADLE_USER_HOME:-${GRADLE_USER_HOME:-${HOME}/.gradle}}"
 git -C "${delay_dir}" worktree add --detach "${legacy_checkout}" "${legacy_commit}"
