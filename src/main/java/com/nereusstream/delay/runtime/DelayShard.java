@@ -2469,11 +2469,7 @@ public final class DelayShard {
         };
     }
 
-    /**
-     * Applies the bounded source-ordered Lane PAUSE/RESUME control subset.
-     * Break/Close and the shard/profile/grant control branches remain fail-closed
-     * until their immutable target registrations and terminal guards are present.
-     */
+    /** Applies source-ordered shard control, including the bounded Lane gate and Close projections. */
     private SystemMutationResult applyShardControlMutation(
             final SystemMutation mutation, final SourcePosition sourcePosition) {
         final ApplyShardControlBody body = ApplyShardControlBody.decode(mutation.canonicalBody());
@@ -2540,13 +2536,19 @@ public final class DelayShard {
                     mutation, sourcePosition, ApplyStatus.REJECTED, StableCode.UNAUTHORIZED_SYSTEM_MUTATION);
         }
         if (body.controlKind() == 11) {
-            final boolean orderedWork;
+            final boolean requiresOrderLossAcknowledgements;
             try {
-                orderedWork = laneHasOrderedWork(target.laneId());
+                final ActiveLaneState typed = getActiveLaneState(target.laneId());
+                // A strict typed Lane remains strict even after its last nonterminal message leaves.
+                final boolean strictTypedLane = typed != null
+                        && CanonicalLaneTuple.orderingProjection(typed.canonicalLaneTuple())
+                                        .orderingMode()
+                                == com.nereusstream.delay.protocol.OrderingMode.DELIVERY_TIME_FIFO;
+                requiresOrderLossAcknowledgements = laneHasOrderedWork(target.laneId()) || strictTypedLane;
             } catch (IllegalStateException exception) {
                 return persistSystemResult(mutation, sourcePosition, ApplyStatus.REJECTED, StableCode.INTEGRITY_ERROR);
             }
-            if (orderedWork
+            if (requiresOrderLossAcknowledgements
                     && (!body.allowOrderBreak() || !body.hasAcknowledgement(1) || !body.hasAcknowledgement(3))) {
                 return persistSystemResult(
                         mutation, sourcePosition, ApplyStatus.REJECTED, StableCode.UNAUTHORIZED_SYSTEM_MUTATION);
@@ -10101,20 +10103,29 @@ public final class DelayShard {
         final LaneValue previousValue = readLaneValue(laneId);
         final ActiveLaneState typed = previousValue == null ? null : previousValue.typedActiveState();
         LaneRecord controlled = base;
-        if (typed != null
-                && typed.admissionGate() == AdmissionGate.OPEN
-                && base.admissionGate() == AdmissionGate.ADMIN_PAUSED
-                && base.runtimeReadiness() != typed.runtimeReadiness()) {
-            // Pause owns the admission gate only. Preserve the typed runtime evidence without renewing it.
-            controlled = new LaneRecord(
-                    base.laneId(),
-                    base.laneIncarnation(),
-                    base.laneControlVersion(),
-                    base.laneVersion(),
-                    base.admissionGate(),
-                    typed.runtimeReadiness(),
-                    base.weight(),
-                    base.nextEligibleAtEpochMs());
+        if (typed != null && typed.admissionGate() != base.admissionGate()) {
+            final RuntimeReadiness readiness =
+                    switch (base.admissionGate()) {
+                        case ADMIN_PAUSED -> typed.runtimeReadiness();
+                        // An irreversible gate retires the send certificate but does not supply a runtime failure
+                        // reason.
+                        case ORDERING_BROKEN, CLOSED ->
+                            typed.runtimeBlockReason() == null
+                                    ? RuntimeReadiness.RECOVERING_EVIDENCE
+                                    : RuntimeReadiness.BLOCKED;
+                        default -> base.runtimeReadiness();
+                    };
+            if (readiness != base.runtimeReadiness()) {
+                controlled = new LaneRecord(
+                        base.laneId(),
+                        base.laneIncarnation(),
+                        base.laneControlVersion(),
+                        base.laneVersion(),
+                        base.admissionGate(),
+                        readiness,
+                        base.weight(),
+                        base.nextEligibleAtEpochMs());
+            }
         }
         final long nextEligibleAt = candidate == null
                 ? 0

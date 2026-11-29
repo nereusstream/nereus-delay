@@ -10,9 +10,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.ownership.ControlTargetRegistrationAuthority;
 import com.nereusstream.delay.ownership.InMemoryControlTargetRegistrationAuthority;
+import com.nereusstream.delay.protocol.AcknowledgementSet;
 import com.nereusstream.delay.protocol.ActiveLaneState;
 import com.nereusstream.delay.protocol.AdapterKind;
 import com.nereusstream.delay.protocol.AuthorIdentity;
+import com.nereusstream.delay.protocol.BreakOrderingRequest;
 import com.nereusstream.delay.protocol.BrokerResourceIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalPayloadCommitProof;
@@ -24,6 +26,8 @@ import com.nereusstream.delay.protocol.CapacityGrantKind;
 import com.nereusstream.delay.protocol.CapacityVector;
 import com.nereusstream.delay.protocol.ClaimMaterialization;
 import com.nereusstream.delay.protocol.ClaimResultBody;
+import com.nereusstream.delay.protocol.CloseLaneRequest;
+import com.nereusstream.delay.protocol.ClosePolicy;
 import com.nereusstream.delay.protocol.CommandBodies;
 import com.nereusstream.delay.protocol.CommandId;
 import com.nereusstream.delay.protocol.CommittedPayloadDescriptor;
@@ -4591,25 +4595,7 @@ class DelayShardTest {
                 null,
                 null);
         final PreparedCommand schedule = PreparedCommand.schedule(shardId, intent, 9_000);
-        final ScheduleResolver resolver = new ScheduleResolver() {
-            @Override
-            public ResolvedSchedule resolveSchedule(
-                    final ShardId shard,
-                    final DelayMessageId id,
-                    final CanonicalScheduleIntent input,
-                    final SourcePosition source) {
-                return new ResolvedSchedule(lane, tuple, input.inlinePayload(), null);
-            }
-
-            @Override
-            public ResolvedPrepare resolvePrepare(
-                    final ShardId shard,
-                    final DelayMessageId id,
-                    final PrepareLargeScheduleBody body,
-                    final SourcePosition source) {
-                throw new AssertionError("fixture only schedules an inline payload");
-            }
-        };
+        final ScheduleResolver resolver = inlineLaneResolver(lane, tuple);
         final KeyPair keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         final InMemoryControlTargetRegistrationAuthority authority = new InMemoryControlTargetRegistrationAuthority();
         final ControlReason reason = new ControlReason(ControlReasonKind.OPERATOR_REQUEST, null, null);
@@ -4632,24 +4618,7 @@ class DelayShardTest {
             if (initialReadiness == RuntimeReadiness.READY) {
                 DelayShardTestSupport.activateTypedLaneReadinessForTest(shard, lane);
             } else if (initialBlockReason != null) {
-                // Represent persisted capability evidence without changing Lane identity or its pending work.
-                final ActiveLaneState blocked = created.withLocalProjection(
-                        created.admissionGate(),
-                        initialReadiness,
-                        initialBlockReason,
-                        created.laneControlVersion(),
-                        created.laneVersion(),
-                        created.schedulerWeight(),
-                        created.laneUsage(),
-                        created.earliestActionAtEpochMs(),
-                        created.nextEligibleAtEpochMs(),
-                        null,
-                        null);
-                store.write(batch -> batch.putValue(
-                        ColumnFamily.META,
-                        2,
-                        KeyCodec.metaLane(lane),
-                        LaneRecordEnvelope.active(blocked).canonicalBytes()));
+                persistBlockedLane(store, created, initialBlockReason);
             }
 
             final ActiveLaneState before = shard.getActiveLaneState(lane);
@@ -4735,6 +4704,49 @@ class DelayShardTest {
         }
     }
 
+    private static void persistBlockedLane(
+            final ShardStore store, final ActiveLaneState state, final LaneRuntimeBlockReason reason) {
+        final ActiveLaneState blocked = state.withLocalProjection(
+                state.admissionGate(),
+                RuntimeReadiness.BLOCKED,
+                reason,
+                state.laneControlVersion(),
+                state.laneVersion(),
+                state.schedulerWeight(),
+                state.laneUsage(),
+                state.earliestActionAtEpochMs(),
+                state.nextEligibleAtEpochMs(),
+                null,
+                null);
+        store.write(batch -> batch.putValue(
+                ColumnFamily.META,
+                2,
+                KeyCodec.metaLane(state.laneId()),
+                LaneRecordEnvelope.active(blocked).canonicalBytes()));
+    }
+
+    private static ScheduleResolver inlineLaneResolver(final DestinationLaneId lane, final byte[] tuple) {
+        return new ScheduleResolver() {
+            @Override
+            public ResolvedSchedule resolveSchedule(
+                    final ShardId shard,
+                    final DelayMessageId id,
+                    final CanonicalScheduleIntent input,
+                    final SourcePosition source) {
+                return new ResolvedSchedule(lane, tuple, input.inlinePayload(), null);
+            }
+
+            @Override
+            public ResolvedPrepare resolvePrepare(
+                    final ShardId shard,
+                    final DelayMessageId id,
+                    final PrepareLargeScheduleBody body,
+                    final SourcePosition source) {
+                throw new AssertionError("fixture only schedules an inline payload");
+            }
+        };
+    }
+
     private static SystemMutation registerLaneGate(
             final InMemoryControlTargetRegistrationAuthority authority,
             final ShardId shardId,
@@ -4745,7 +4757,9 @@ class DelayShardTest {
                 switch (request.kind()) {
                     case PAUSE_DESTINATION_LANE -> 8;
                     case RESUME_DESTINATION_LANE -> 9;
-                    default -> throw new AssertionError("fixture only registers Pause and Resume");
+                    case BREAK_ORDERING_DOMAIN -> 10;
+                    case CLOSE_DESTINATION_LANE -> 11;
+                    default -> throw new AssertionError("fixture only registers Lane gate controls");
                 };
         final byte[] operationId = Bytes.sha256(Bytes.u32be(kind));
         final ControlRef ref =
@@ -4754,8 +4768,9 @@ class DelayShardTest {
                 Bytes.sha256(Bytes.utf8("registered-control-actor")),
                 Bytes.sha256(Bytes.utf8("registered-control-roles")),
                 Bytes.sha256(Bytes.utf8("registered-control-scope")));
+        final CloseLaneRequest close = request.branch() instanceof CloseLaneRequest branch ? branch : null;
         final byte[] body = applyShardControlBody(
-                shardId, ref, kind, lane.laneId(), lane.laneIncarnation(), lane.laneControlVersion());
+                shardId, ref, kind, lane.laneId(), lane.laneIncarnation(), lane.laneControlVersion(), close);
         final SystemMutation mutation = SystemMutation.signed(
                 shardId,
                 SystemMutationType.APPLY_SHARD_CONTROL,
@@ -4871,6 +4886,172 @@ class DelayShardTest {
             assertEquals(AdmissionGate.CLOSED, shard.getLane(lane).admissionGate());
             assertEquals(0, shard.discoverReady(10_000, 10).size());
         }
+    }
+
+    private enum StrictLaneCloseScenario {
+        DIRECT_CLOSE,
+        BREAK_THEN_CLOSE,
+        EMPTY_WITHOUT_ACKNOWLEDGEMENTS
+    }
+
+    @ParameterizedTest
+    @EnumSource(StrictLaneCloseScenario.class)
+    void registeredTypedStrictLaneBreakAndCloseAreDurable(final StrictLaneCloseScenario scenario) throws Exception {
+        final ShardStoreConfig config = ShardStoreConfig.defaults(tempDir.resolve("typed-strict-close"));
+        final ShardId shardId = new ShardId(RouteIncarnation.random(), 68);
+        final ProfileRef destination =
+                new ProfileRef(Bytes.utf8("destination"), 1, bytes(32, 1), ProfileKind.DESTINATION);
+        final ProfileRef capability =
+                new ProfileRef(Bytes.utf8("capability"), 1, bytes(32, 2), ProfileKind.DELIVERY_CAPABILITY);
+        final byte[] tuple = ProtocolTestFixtures.canonicalKafkaLaneTuple(destination, capability);
+        final DestinationLaneId lane = DestinationLaneId.derive(tuple);
+        final CanonicalScheduleIntent intent = CanonicalScheduleIntent.create(
+                destination,
+                new RetryPolicyRef(Bytes.utf8("retry"), 1, bytes(32, 3)),
+                2_000,
+                5_000,
+                DeliveryMode.MANAGED,
+                OrderingMode.DELIVERY_TIME_FIFO,
+                Bytes.utf8("typed-strict"),
+                Bytes.utf8("close-me"),
+                null,
+                com.nereusstream.delay.protocol.AdapterMetadata.kafka(
+                        new com.nereusstream.delay.protocol.KafkaMetadata(null, List.of())),
+                null,
+                null);
+        final PreparedCommand schedule = PreparedCommand.schedule(shardId, intent, 9_000);
+        final KeyPair keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        final InMemoryControlTargetRegistrationAuthority authority = new InMemoryControlTargetRegistrationAuthority();
+        final AcknowledgementSet acknowledgements = AcknowledgementSet.decode(acknowledgementSet());
+        final ControlReason reason = new ControlReason(ControlReasonKind.OPERATOR_REQUEST, null, null);
+        final ClosePolicy policy = ClosePolicy._FREEZE_UNADMITTED_AND_PRESERVE_ADMITTED;
+        final SystemMutation close;
+        final KafkaSourcePosition closePosition;
+        try (SharedRocksDbResources resources = new SharedRocksDbResources(config);
+                ShardStore store = ShardStore.open(config, shardId, resources)) {
+            final DelayShard shard = new DelayShard(
+                    store,
+                    DelayShardConfig.defaults(),
+                    null,
+                    null,
+                    inlineLaneResolver(lane, tuple),
+                    null,
+                    null,
+                    authority);
+            assertEquals(
+                    StableCode.SCHEDULED,
+                    shard.apply(schedule, position(shardId, 0, 1_000)).stableCode());
+            assertEquals(1, shard.quota().pendingMessages());
+            if (scenario == StrictLaneCloseScenario.EMPTY_WITHOUT_ACKNOWLEDGEMENTS) {
+                final PreparedCommand cancel = PreparedCommand.cancel(shardId, schedule.delayMessageId(), 0, 9_000);
+                assertEquals(
+                        StableCode.CANCELED,
+                        shard.apply(cancel, position(shardId, 1, 1_001)).stableCode());
+                assertEquals(0, shard.quota().pendingMessages());
+                final ActiveLaneState current = shard.getActiveLaneState(lane);
+                // An already BLOCKED Lane can be persisted by the old Close path, exposing the separate ACK guard.
+                persistBlockedLane(store, current, LaneRuntimeBlockReason.CAPABILITY);
+                final var unacknowledged = registerLaneGate(
+                        authority,
+                        shardId,
+                        shard.getLane(lane),
+                        ControlOperationRequest.closeDestinationLane(
+                                new CloseLaneRequest(reason, policy, false, AcknowledgementSet.empty())),
+                        keyPair);
+                final KafkaSourcePosition rejectedAt = position(shardId, 2, 1_002);
+                final var result = shard.applySystemMutation(unacknowledged, rejectedAt, keyPair.getPublic());
+                assertEquals(StableCode.UNAUTHORIZED_SYSTEM_MUTATION, result.stableCode());
+                assertEquals(ApplyStatus.REJECTED, result.applyStatus());
+                assertEquals(result, shard.getSystemMutationResult(unacknowledged.systemMutationId()));
+                assertArrayEquals(
+                        unacknowledged.systemMutationId(),
+                        store.getValue(ColumnFamily.DEDUPE, KeyCodec.dedupePosition(rejectedAt.canonicalBytes()), 3)
+                                .payload());
+                assertEquals(AdmissionGate.OPEN, shard.getActiveLaneState(lane).admissionGate());
+                assertEquals(
+                        current.laneControlVersion(),
+                        shard.getActiveLaneState(lane).laneControlVersion());
+                assertNull(shard.getLaneCloseCursor(lane));
+                assertEquals(0, shard.quota().pendingMessages());
+                return;
+            }
+
+            DelayShardTestSupport.activateTypedLaneReadinessForTest(shard, lane);
+            final ActiveLaneState ready = shard.getActiveLaneState(lane);
+            assertNotNull(ready.readyCertificate());
+            assertNotNull(ready.encodedReadyKey());
+            assertNotNull(store.get(ColumnFamily.TIMELINE, ready.encodedReadyKey()));
+            final MessageRecord pending = shard.getMessage(schedule.delayMessageId());
+            final byte[] expiry = KeyCodec.timelineExpiry(5_000, lane, schedule.delayMessageId(), 0);
+            assertNotNull(store.get(ColumnFamily.TIMELINE, expiry));
+            long nextOffset = 1;
+            if (scenario == StrictLaneCloseScenario.BREAK_THEN_CLOSE) {
+                final var breakOrder = registerLaneGate(
+                        authority,
+                        shardId,
+                        shard.getLane(lane),
+                        ControlOperationRequest.breakOrdering(new BreakOrderingRequest(acknowledgements)),
+                        keyPair);
+                applyRegisteredLaneGate(store, shard, breakOrder, position(shardId, nextOffset++, 1_001), keyPair);
+                final var broken = shard.getActiveLaneState(lane);
+                assertClosedTypedGate(broken, AdmissionGate.ORDERING_BROKEN);
+                assertEquals(ready.laneControlVersion() + 1, broken.laneControlVersion());
+                assertNull(store.get(ColumnFamily.TIMELINE, ready.encodedReadyKey()));
+                assertEquals(1, shard.quota().pendingMessages());
+                assertNull(shard.getLaneCloseCursor(lane));
+                assertArrayEquals(
+                        pending.encode(),
+                        shard.getMessage(schedule.delayMessageId()).encode());
+                assertNotNull(store.get(ColumnFamily.TIMELINE, expiry));
+            }
+
+            final LaneRecord beforeClose = shard.getLane(lane);
+            close = registerLaneGate(
+                    authority,
+                    shardId,
+                    beforeClose,
+                    ControlOperationRequest.closeDestinationLane(
+                            new CloseLaneRequest(reason, policy, true, acknowledgements)),
+                    keyPair);
+            closePosition = position(shardId, nextOffset, 1_000 + nextOffset);
+            applyRegisteredLaneGate(store, shard, close, closePosition, keyPair);
+            final var closed = shard.getActiveLaneState(lane);
+            assertClosedTypedGate(closed, AdmissionGate.CLOSED);
+            assertEquals(beforeClose.laneControlVersion() + 1, closed.laneControlVersion());
+            assertEquals(0, shard.quota().pendingMessages());
+            assertTrue(store.scan(ColumnFamily.TIMELINE, new byte[] {3, 1}, new byte[] {3, 2}, 2)
+                    .isEmpty());
+            final var cursor = shard.getLaneCloseCursor(lane);
+            assertNotNull(cursor);
+            assertArrayEquals(closePosition.canonicalBytes(), cursor.closeSourcePosition());
+        }
+        try (SharedRocksDbResources resources = new SharedRocksDbResources(config);
+                ShardStore store = ShardStore.open(config, shardId, resources)) {
+            final DelayShard reopened =
+                    new DelayShard(store, DelayShardConfig.defaults(), null, null, null, null, null, authority);
+            assertClosedTypedGate(reopened.getActiveLaneState(lane), AdmissionGate.CLOSED);
+            final var original = reopened.getSystemMutationResult(close.systemMutationId());
+            assertEquals(StableCode.OK, original.stableCode());
+            assertEquals(original, reopened.applySystemMutation(close, closePosition, keyPair.getPublic()));
+            assertEquals(closePosition, reopened.lastAppliedSourcePosition());
+            assertEquals(0, reopened.quota().pendingMessages());
+            final LaneCloseMaterializer materializer = new LaneCloseMaterializer();
+            assertEquals(1, materializer.runTurn(reopened, 1, 1).materializedMessages());
+            assertEquals(
+                    StableCode.LANE_CLOSED_BEFORE_ADMISSION,
+                    reopened.getTerminalGeneration(schedule.delayMessageId(), 0).terminalCode());
+            assertTrue(materializer.runTurn(reopened, 1, 1).complete());
+            assertNull(reopened.getLaneCloseCursor(lane));
+            assertEquals(0, reopened.quota().pendingMessages());
+        }
+    }
+
+    private static void assertClosedTypedGate(final ActiveLaneState lane, final AdmissionGate expectedGate) {
+        assertEquals(expectedGate, lane.admissionGate());
+        assertEquals(RuntimeReadiness.RECOVERING_EVIDENCE, lane.runtimeReadiness());
+        assertNull(lane.runtimeBlockReason());
+        assertNull(lane.readyCertificate());
+        assertNull(lane.encodedReadyKey());
     }
 
     @Test
@@ -11735,6 +11916,18 @@ class DelayShardTest {
             final DestinationLaneId lane,
             final byte[] laneIncarnation,
             final long expectedControlVersion) {
+        return applyShardControlBody(
+                shard, controlRef, controlKind, lane, laneIncarnation, expectedControlVersion, null);
+    }
+
+    private static byte[] applyShardControlBody(
+            final ShardId shard,
+            final ControlRef controlRef,
+            final int controlKind,
+            final DestinationLaneId lane,
+            final byte[] laneIncarnation,
+            final long expectedControlVersion,
+            final CloseLaneRequest close) {
         final byte[] subject = CanonicalProtobuf.message(output -> {
             CanonicalProtobuf.bytes(output, 1, shard.routeIncarnation().bytes());
             CanonicalProtobuf.uint32(output, 2, shard.partition());
@@ -11761,8 +11954,13 @@ class DelayShardTest {
                             CanonicalProtobuf.bytes(output, 1, laneTarget);
                             CanonicalProtobuf.bytes(output, 2, controlReason());
                             CanonicalProtobuf.uint32(output, 3, 1);
-                            CanonicalProtobuf.uint32(output, 4, 1);
-                            CanonicalProtobuf.bytes(output, 5, acknowledgementSet());
+                            CanonicalProtobuf.uint32(output, 4, close == null || close.allowOrderBreak() ? 1 : 0);
+                            CanonicalProtobuf.bytes(
+                                    output,
+                                    5,
+                                    close == null
+                                            ? acknowledgementSet()
+                                            : close.acknowledgements().canonicalBytes());
                         });
                     default -> throw new IllegalArgumentException("unsupported test lane control kind");
                 };
