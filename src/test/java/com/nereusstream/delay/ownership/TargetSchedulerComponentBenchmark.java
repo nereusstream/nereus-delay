@@ -16,6 +16,7 @@ import com.nereusstream.delay.protocol.TargetQuotaAccounting;
 import com.nereusstream.delay.runtime.TargetHeadCostProbe;
 import com.nereusstream.delay.runtime.TargetQueueSnapshotReader;
 import com.nereusstream.delay.runtime.TargetStoreHeadMeasurement;
+import com.nereusstream.delay.runtime.TargetStoreQuotaMeasurement;
 import com.nereusstream.delay.scheduler.SchedulerBudget;
 import com.nereusstream.delay.store.TargetKeyCodec;
 import java.lang.management.GarbageCollectorMXBean;
@@ -42,6 +43,10 @@ public final class TargetSchedulerComponentBenchmark {
     private TargetSchedulerComponentBenchmark() {}
 
     public static void main(final String[] args) throws Exception {
+        if (args.length == 1 && args[0].equals("store-quota")) {
+            TargetStoreQuotaMeasurement.run();
+            return;
+        }
         if (args.length > 0 && args[0].equals("store-head")) {
             TargetStoreHeadMeasurement.run(java.util.Arrays.copyOfRange(args, 1, args.length));
             return;

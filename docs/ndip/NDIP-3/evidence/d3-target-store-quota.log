@@ -1,0 +1,21 @@
+# D3 format-2 quota isolation with fixed total backlog
+
+Runtime: macOS 14.8.9 arm64, Amazon Corretto 21.0.10.
+Production source: 930d6eefa28c5bb704111ab562aebdaa7c138293.
+Command:
+./gradlew runTargetSchedulerComponentBenchmark -PtargetSchedulerBenchmarkCases=store-quota --no-daemon --max-workers=1 --console=plain
+
+Result: exit 0. BUILD SUCCESSFUL in 23s in the scoped style, compile and measurement invocation. Temporary Stores removed.
+# format-2 RocksDB; fixed N=128, measured Target depth=16; 4 B inline
+targets,total_backlog,measured_depth,other_counter_pairs_unchanged,other_totals_unchanged,prepare_read_records,prepare_read_bytes,denied_reads,exhaustion,native_writes,successful_writes
+2,128,16,1,1,152,66607,0,null,1,1
+8,128,16,7,7,152,66608,0,null,1,1
+16,128,16,15,15,152,66616,0,null,1,1
+
+An unchanged pair means complete equality of the Target counter and its tenant mirror before and after the same Cancel. The selected Target and Shard aggregate both decrease by one active message. The Source position and external authority are test fixture inputs. Setup and verification reads are outside the measured Cancel preparation budget. Write counts are per commit. Per-key physical I/O and actual Worker fairness are outside this receipt.
+Original 2026-11-29 measured-input SHA-256:
+57c3a041194039b920cb64060fad65c147897bc94b4e9e7e38b56ceca9e3b64e  src/test/java/com/nereusstream/delay/runtime/TargetStoreQuotaMeasurement.java
+78b690005297a41d5031321ecfd985e125b86c9228254288df3bd91a2574a5c0  src/test/java/com/nereusstream/delay/runtime/TargetStoreHeadMeasurement.java
+70818b6af79bbfb0c778fe59e366084d0f968030cf950c96f84bb24c8303a401  src/test/java/com/nereusstream/delay/runtime/TargetBaselinePublicationFixture.java
+1e8374cb98a347133b7f0739310720435be4fcb81c5432ea6e18b0a287fa5666  src/test/java/com/nereusstream/delay/ownership/TargetSchedulerComponentBenchmark.java
+659a5d13d6ab772ee332c25577314149dab8271474eebec2812daf06689367e7  build.gradle

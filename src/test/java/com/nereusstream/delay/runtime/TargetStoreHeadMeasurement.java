@@ -211,13 +211,13 @@ public final class TargetStoreHeadMeasurement {
         }
     }
 
-    private static TargetQueueState readQueue(final ShardStore store, final CanonicalTargetPartition physical) {
+    static TargetQueueState readQueue(final ShardStore store, final CanonicalTargetPartition physical) {
         final var value = store.get(ColumnFamily.META, TargetKeyCodec.state(physical.id()));
         return TargetQueueState.decode(
                 TargetValueEnvelope.decode(value, TargetQueueState.VALUE_TYPE).payload());
     }
 
-    private static void requireHead(
+    static void requireHead(
             final TargetHeadRef head,
             final CanonicalTargetPartition physical,
             final DelayMessageId expected,
@@ -230,7 +230,7 @@ public final class TargetStoreHeadMeasurement {
         assertFalse(head.nativeCandidate());
     }
 
-    private static int countOrdinary(final ShardStore store, final CanonicalTargetPartition physical, final int n) {
+    static int countOrdinary(final ShardStore store, final CanonicalTargetPartition physical, final int n) {
         final byte[] lower = TargetKeyCodec.candidatePrefix(TargetKeyCodec.CandidateKind.DUE, physical.id(), DOMAIN);
         final byte[] upper = lower.clone();
         upper[upper.length - 1]++;
@@ -245,7 +245,7 @@ public final class TargetStoreHeadMeasurement {
         return visited.visited();
     }
 
-    private static void requireFirstAndPosition(
+    static void requireFirstAndPosition(
             final ShardStore store,
             final PreparedCommand cancel,
             final KafkaSourcePosition at,
@@ -292,7 +292,7 @@ public final class TargetStoreHeadMeasurement {
                 successfulWrites);
     }
 
-    private static BoundedReadBudget budget() {
+    static BoundedReadBudget budget() {
         return new BoundedReadBudget(16_384, 64L << 20, TimeUnit.SECONDS.toNanos(30), System::nanoTime);
     }
 
@@ -300,22 +300,22 @@ public final class TargetStoreHeadMeasurement {
         return TargetProtocolStoreTestFixture.guard();
     }
 
-    private static UUID uuid(final long time, final long tie) {
+    static UUID uuid(final long time, final long tie) {
         return new UUID((time << 16) | 0x7000L, 0x8000000000000000L | tie);
     }
 
-    private static final class LocalSource implements TargetBaselinePublicationFixture.Source {
+    static final class LocalSource implements TargetBaselinePublicationFixture.Source {
         private final KafkaSourcePosition original;
         private final long time;
         private long offset;
 
-        private LocalSource(final KafkaSourcePosition original, final long time) {
+        LocalSource(final KafkaSourcePosition original, final long time) {
             this.original = original;
             this.time = time;
             offset = original.offset();
         }
 
-        private KafkaSourcePosition next() {
+        KafkaSourcePosition next() {
             return TargetProtocolStoreTestFixture.source(original, offset++, time);
         }
 

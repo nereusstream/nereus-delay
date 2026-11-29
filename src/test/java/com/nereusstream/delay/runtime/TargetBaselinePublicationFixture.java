@@ -967,6 +967,15 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     static QueueProfiles queueProfiles(
             CanonicalTargetPartition physical, ShardId shard, DeliveryCapabilitySemantic managedCapability)
             throws Exception {
+        return queueProfiles(physical, shard, managedCapability, "member");
+    }
+
+    static QueueProfiles queueProfiles(
+            CanonicalTargetPartition physical,
+            ShardId shard,
+            DeliveryCapabilitySemantic managedCapability,
+            String memberName)
+            throws Exception {
         final String baseline =
                 switch (physical.resource().kind()) {
                     case KAFKA -> "kafka";
@@ -988,7 +997,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 ProfileKind.DELIVERY_CAPABILITY, Bytes.utf8("cap"), 1, dispatch.capability());
         final var destination = new ProfileSemanticEnvelope(
                 ProfileKind.DESTINATION,
-                Bytes.utf8("member"),
+                Bytes.utf8(memberName),
                 1,
                 new DestinationProfileSemantic(
                         dispatch.capability().adapterKind(),
@@ -1005,7 +1014,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                         10_000,
                         10_000,
                         1,
-                        Bytes.utf8("member"),
+                        Bytes.utf8(memberName),
                         dispatch.minimumTargetTopicTtlMs(),
                         dispatch.minimumTargetTopicRetentionMs(),
                         dispatch.adapterEncodingVersion(),
@@ -1101,20 +1110,77 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             throws Exception {
         final var amounts = fixture.rootRequest.next().limit().resources().amounts();
         Arrays.fill(amounts, 50, 55, 0);
+        return createQueue(
+                fixture,
+                backend,
+                store,
+                actor,
+                physical,
+                dispatch,
+                controls,
+                destination,
+                capability,
+                source,
+                rootAt,
+                time,
+                commandWindow,
+                deliverDelay,
+                lifetime,
+                retry,
+                new QueueSeed(
+                        new TargetQuotaUsage(new CapacityVector(amounts), 1, 64, 64, 64),
+                        bytes(32, 0x81),
+                        bytes(32, 0x82),
+                        bytes(32, 0x83),
+                        1));
+    }
+
+    record QueueSeed(
+            TargetQuotaUsage limit,
+            byte[] grantId,
+            byte[] grantOperation,
+            byte[] membershipOperation,
+            long messageSuffix) {}
+
+    static Queue createQueue(
+            TargetProtocolStoreTestFixture fixture,
+            TargetStoreBackend backend,
+            ShardStore store,
+            ControlAuthorizationContext actor,
+            CanonicalTargetPartition physical,
+            TargetDispatchCompatibility dispatch,
+            TargetControlScope controls,
+            ProfileSemanticEnvelope destination,
+            ProfileSemanticEnvelope capability,
+            Source source,
+            KafkaSourcePosition rootAt,
+            long time,
+            long commandWindow,
+            long deliverDelay,
+            long lifetime,
+            RetryPolicyRef retry,
+            QueueSeed seed)
+            throws Exception {
+        final long sequenceBefore = store.shardMutationSequence();
         final var target = new TargetQuotaGrantControlRequest(
                 new TargetQuotaGrant(
                         fixture.scope.forTarget(physical.id()),
-                        bytes(32, 0x81),
+                        seed.grantId(),
                         1,
                         fixture.rootRequest.next().accounting(),
-                        new TargetQuotaUsage(new CapacityVector(amounts), 1, 64, 64, 64),
+                        seed.limit(),
                         fixture.rootRequest.next().tenantPolicyVersion(),
                         fixture.rootRequest.next().tenantPolicyHash()),
                 null,
                 null);
         final var targetScope = controlScope(target.operationRequest(), fixture.scope.shard());
         final var signedTarget = TargetProtocolStoreTestFixture.signed(
-                target, bytes(32, 0x82), actor, fixture.keys, fixture.registrationRetryUntil, fixture.sourceRetryUntil);
+                target,
+                seed.grantOperation(),
+                actor,
+                fixture.keys,
+                fixture.registrationRetryUntil,
+                fixture.sourceRetryUntil);
         fixture.registrations.register(signedTarget.control());
         final var targetAuthorization = controlAuthorization(signedTarget.control(), actor, targetScope);
         final var targetAt = source.append(signedTarget.mutation());
@@ -1155,7 +1221,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 dispatch,
                 controls,
                 actor.tenantResourceScopeHash());
-        final byte[] operation = bytes(32, 0x83);
+        final byte[] operation = seed.membershipOperation();
         final byte[] registration = TargetMembershipGrant.prepareRegistration(
                 fixture.scope.tenantScope(),
                 destination.ref(),
@@ -1239,8 +1305,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 NativeDeliveryPolicy.FORBID);
         final var command = PreparedCommand.schedule(
                 fixture.scope.shard(),
-                new UUID((time << 16) | 0x7001L, 0x8000000000000001L),
-                new UUID((time << 16) | 0x7002L, 0x8000000000000002L),
+                new UUID((time << 16) | 0x7001L, 0x8000000000000000L | seed.messageSuffix()),
+                new UUID((time << 16) | 0x7002L, 0x8000000000000000L | (seed.messageSuffix() + 1)),
                 intent,
                 time + commandWindow);
         final var scheduleAt = source.append(command);
@@ -1295,7 +1361,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                                 (a, b, c) -> guard())
                         .stableCode());
         assertEquals(scheduleAt, store.appliedShardLogPosition());
-        assertEquals(4, store.shardMutationSequence());
+        assertEquals(sequenceBefore + 3, store.shardMutationSequence());
         return new Queue(
                 allocation,
                 command,

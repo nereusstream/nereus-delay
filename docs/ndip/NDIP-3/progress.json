@@ -1742,12 +1742,13 @@
       "status": "IN_PROGRESS",
       "evidence": [
         "evidence/d3-target-scheduler-component.log",
-        "evidence/d3-target-store-head.log"
+        "evidence/d3-target-store-head.log",
+        "evidence/d3-target-store-quota.log"
       ],
       "implementationStatus": "IN_PROGRESS",
       "validationStatus": "PENDING_CENTRAL_VALIDATION",
-      "progress": "2026-10-06: Re-ran the existing Target ordinary DRR component benchmark at main@9d8c209d4667b897c28f391d331baa653ace50d0. Six fixed-L/fixed-N groups completed with five timed samples each and stable operation counts; current-source results and Drr source hash are recorded in evidence/d3-target-scheduler-component.log. This remains synthetic one-Shard component evidence, not a before/after comparison or full D3 matrix. 2026-11-29: The opt-in real format-2 fixed-one-Target case completes 1k/10k/100k valid DUE rows. Head Cancel preparation charges 152 records (66732/66816/66962 bytes) and commit makes one native write. The independently verified next-head probe charges 6 records/2634 bytes and zero writes at each size.",
-      "validationScope": "The synthetic DRR N/L and physical format-2 fixed-L N results have independent scopes. The persistent case measures application Store budgets with one ordinary domain, 4 B inline and fixture Source/authority. Physical I/O, comparative latency, L-axis quota/fairness, Native/Profile mixes, multiple Shards, Host/Broker and the full D3 matrix remain open."
+      "progress": "2026-10-06: Re-ran the existing Target ordinary DRR component benchmark at main@9d8c209d4667b897c28f391d331baa653ace50d0. Six fixed-L/fixed-N groups completed with five timed samples each and stable operation counts; current-source results and Drr source hash are recorded in evidence/d3-target-scheduler-component.log. This remains synthetic one-Shard component evidence, not a before/after comparison or full D3 matrix. 2026-11-29: The opt-in real format-2 fixed-one-Target case completes 1k/10k/100k valid DUE rows. Head Cancel preparation charges 152 records (66732/66816/66962 bytes) and commit makes one native write. The independently verified next-head probe charges 6 records/2634 bytes and zero writes at each size. At fixed N=128 and measured Target depth 16, the persistent L=2/8/16 quota case verifies the selected Target and Shard aggregate decrement and byte-identical quota counters, mirror counters and totals for every other Target. Whole Cancel preparation charges 152 records (66607/66608/66616 bytes), with one successful WriteBatch per group.",
+      "validationScope": "The synthetic DRR N/L, format-2 fixed-L N and format-2 fixed-N L quota results have independent scopes. The persistent cases measure application Store budgets with one ordinary domain per Target, 4 B inline and fixture Source/authority. Physical I/O, comparative latency, actual Worker fairness, Native/Profile mixes, multiple Shards, Host/Broker and the full D3 matrix remain open."
     },
     {
       "id": "E1",
