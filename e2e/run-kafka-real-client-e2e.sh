@@ -42,6 +42,7 @@ target_native_recovery_only="${NEREUS_DELAY_KAFKA_TARGET_NATIVE_RECOVERY_ONLY:-0
 pulsar_target_baseline_publication_only="${NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY:-0}"
 pulsar_target_managed_completion_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_COMPLETION_ONLY:-0}"
 pulsar_target_managed_unknown_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_UNKNOWN_ONLY:-0}"
+pulsar_target_native_only="${NEREUS_DELAY_PULSAR_TARGET_NATIVE_ONLY:-0}"
 worker_destination_response_loss="${NEREUS_DELAY_KAFKA_WORKER_DESTINATION_RESPONSE_LOSS:-0}"
 worker_destination_response_loss_only="${NEREUS_DELAY_KAFKA_WORKER_DESTINATION_RESPONSE_LOSS_ONLY:-0}"
 source_ack_response_loss="${NEREUS_DELAY_KAFKA_SOURCE_ACK_RESPONSE_LOSS:-0}"
@@ -144,6 +145,10 @@ if [[ "${pulsar_target_managed_completion_only}" != "0" && "${pulsar_target_mana
 fi
 if [[ "${pulsar_target_managed_unknown_only}" != "0" && "${pulsar_target_managed_unknown_only}" != "1" ]]; then
   echo "NEREUS_DELAY_PULSAR_TARGET_MANAGED_UNKNOWN_ONLY must be 0 or 1" >&2
+  exit 1
+fi
+if [[ "${pulsar_target_native_only}" != "0" && "${pulsar_target_native_only}" != "1" ]]; then
+  echo "NEREUS_DELAY_PULSAR_TARGET_NATIVE_ONLY must be 0 or 1" >&2
   exit 1
 fi
 if [[ "${worker_destination_response_loss}" != "0" && "${worker_destination_response_loss}" != "1" ]]; then
@@ -490,12 +495,13 @@ if [[ "${target_checkpoint_only}" == "1" || "${target_native_recovery_only}" == 
     fi
   done
 fi
-if (( pulsar_target_baseline_publication_only + pulsar_target_managed_completion_only + pulsar_target_managed_unknown_only > 1 )); then
+if (( pulsar_target_baseline_publication_only + pulsar_target_managed_completion_only
+    + pulsar_target_managed_unknown_only + pulsar_target_native_only > 1 )); then
   echo "Pulsar Target publication modes are mutually exclusive" >&2
   exit 1
 fi
-if [[ "${pulsar_target_baseline_publication_only}" == "1" || "${pulsar_target_managed_completion_only}" == "1" \
-    || "${pulsar_target_managed_unknown_only}" == "1" ]]; then
+if (( pulsar_target_baseline_publication_only + pulsar_target_managed_completion_only
+    + pulsar_target_managed_unknown_only + pulsar_target_native_only > 0 )); then
   for focused_mode in "${with_oxia}" "${target_baseline_publication_only}" "${target_checkpoint_only}" \
     "${target_native_recovery_only}" \
     "${route_failover}" "${route_failover_only}" "${multi_shard_only}" "${k2_failover}" \
@@ -634,6 +640,9 @@ cleanup() {
   if [[ -n "${k2_failover_pid}" ]]; then
     kill "${k2_failover_pid}" >/dev/null 2>&1 || true
     wait "${k2_failover_pid}" >/dev/null 2>&1 || true
+  fi
+  if [[ "${pulsar_target_native_only}" == "1" ]]; then
+    "${oxia_compose[@]}" down --volumes --remove-orphans --rmi local >/dev/null 2>&1 || true
   fi
   "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
   docker image rm "${image}" >/dev/null 2>&1 || true
@@ -1122,6 +1131,24 @@ fi
 wait_for_broker kafka-1
 wait_for_broker kafka-2
 wait_for_broker kafka-3
+
+if [[ "${pulsar_target_native_only}" == "1" ]]; then
+  test "$(git -C "${kafka_dir}" rev-parse HEAD)" = 20b6810994057a8afaf173fc300c65ca514b3479
+  test "$(git -C "${oxia_checkout}" rev-parse HEAD)" = 37a17bef17202d5fd6e23282da5fd26d94865484
+  test -z "$(git -C "${oxia_checkout}" status --porcelain)"
+  start_oxia
+  kafka_network="${compose_project}_default"
+  docker network connect --alias target-native-oxia "${kafka_network}" "$("${oxia_compose[@]}" ps -q oxia)"
+  env NEREUS_DELAY_PULSAR_TARGET_NATIVE_ONLY=1 \
+    "NEREUS_DELAY_P1_MTLS_NETWORK=${kafka_network}" \
+    NEREUS_DELAY_P1_MTLS_OXIA=target-native-oxia:6648 \
+    NEREUS_DELAY_KAFKA_BOOTSTRAP=kafka-1:19092,kafka-2:19092,kafka-3:19092 \
+    "NEREUS_DELAY_KAFKA_SOURCE_TOPIC=${source_topic}-target-native-positive-source" \
+    "NEREUS_DELAY_KAFKA_TARGET_TOPIC=${source_topic}-target-native-positive-unused" \
+    "NEREUS_DELAY_KAFKA_CLIENT_JAR=${client_jar}" "GRADLE_USER_HOME=${gradle_user_home}" \
+    "${script_dir}/run-pulsar-target-mtls-e2e.sh"
+  exit 0
+fi
 
 if [[ "${pulsar_target_managed_unknown_only}" == "1" ]]; then
   env NEREUS_DELAY_PULSAR_TARGET_MANAGED_UNKNOWN_ONLY=1 \

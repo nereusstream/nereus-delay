@@ -369,17 +369,17 @@ class TargetNativeRecoveryRealKafkaTest {
         return new OutcomeContext(body.retryUntilEpochMs(), 4, transfer, now, retry);
     }
 
-    private static OxiaSyncOwnerLeaseBackend.ClientHandle connect(
+    static OxiaSyncOwnerLeaseBackend.ClientHandle connect(
             String endpoint, String namespace, String worker, String prefix) throws Exception {
         return OxiaSyncOwnerLeaseBackend.connect(
                 endpoint, namespace, worker + '-' + UUID.randomUUID(), Duration.ofSeconds(15), prefix);
     }
 
-    private static OwnerIdentity identity(OwnerLease lease, int worker) {
+    static OwnerIdentity identity(OwnerLease lease, int worker) {
         return new OwnerIdentity(bytes(16, 0xbb), bytes(16, worker), lease.ownerEpoch(), lease.leaseToken());
     }
 
-    private static void requirePublishWriter(OxiaOwnerLeaseStore leases, OwnerLease lease, SystemMutation image) {
+    static void requirePublishWriter(OxiaOwnerLeaseStore leases, OwnerLease lease, SystemMutation image) {
         requireCurrent(leases, lease);
         assertEquals(ShardLifecycleState.ACTIVE_FOR_COMMANDS, lease.state());
         assertEquals(lease.shardId(), image.shardId());
@@ -390,7 +390,7 @@ class TargetNativeRecoveryRealKafkaTest {
                 "signed Source author must carry the current lease epoch and exact fencing bytes");
     }
 
-    private static void requireCurrent(OxiaOwnerLeaseStore leases, OwnerLease expected) {
+    static void requireCurrent(OxiaOwnerLeaseStore leases, OwnerLease expected) {
         final var current = leases.current(expected.shardId()).orElseThrow();
         assertTrue(current.sameIdentity(expected));
         assertEquals(expected.state(), current.state());

@@ -183,7 +183,7 @@ public final class TargetBaselinePulsarBroker implements AutoCloseable {
     }
 
     @SuppressWarnings("unchecked")
-    private static Producer<byte[]> countSends(
+    public static Producer<byte[]> countSends(
             Producer<byte[]> original, AtomicInteger count, Consumer<Throwable> sdkFailure) {
         return (Producer<byte[]>) Proxy.newProxyInstance(
                 Producer.class.getClassLoader(), new Class<?>[] {Producer.class}, (proxy, method, arguments) -> {

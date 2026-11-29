@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.google.gson.JsonParser;
+import com.nereusstream.delay.adapter.PulsarJournalResource;
 import com.nereusstream.delay.ownership.LocalBrokerMtlsResolver;
 import com.nereusstream.delay.ownership.TargetDestinationSdkBudget;
 import com.nereusstream.delay.ownership.TargetSdkArtifactIdentity;
@@ -45,6 +46,7 @@ import com.nereusstream.delay.runtime.ProfileCatalog;
 import com.nereusstream.delay.store.SharedRocksDbResources;
 import com.nereusstream.delay.store.TargetKeyCodec;
 import com.nereusstream.delay.store.WorkerRuntimeResourceObservation;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -67,6 +69,9 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
 import org.apache.pulsar.client.api.PulsarClient;
+import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.TopicResourceGuard;
+import org.apache.pulsar.client.api.TopicResourceGuardAttestation;
 import org.apache.pulsar.client.impl.auth.AuthenticationTls;
 import org.apache.pulsar.common.protocol.Commands;
 import org.junit.jupiter.api.Tag;
@@ -74,7 +79,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /** Real P1 Broker TLS with test-scoped registration and Worker resource inputs. */
-class TargetPulsarMtlsRealTest {
+public class TargetPulsarMtlsRealTest {
     private static final int TIMEOUT_MS = 10_000;
     private static final long MIB = 1L << 20;
     private static final String ROLE = "delay-p1-target";
@@ -99,19 +104,12 @@ class TargetPulsarMtlsRealTest {
         final var cert = material.resolve("client-cert-chain.pem");
         final var key = material.resolve("client-key.pk8.pem");
         assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(key));
-        final var physical = originalTarget(root, topic);
+        final var physical = originalTarget(root, topic, "topic", 0, Set.of("consume"));
         final var leaf = certificate(cert);
         assertEquals("CN=" + ROLE, leaf.getSubjectX500Principal().getName());
         final var probe = verifierProbe(endpoint, topic, physical, ca, cert, key);
         final var authorization = authorize(physical, endpoint, reference, leaf, material, probe);
-        final var resolver = new LocalBrokerMtlsResolver(
-                root.resolve("credentials"),
-                ca,
-                ca,
-                new LocalBrokerMtlsResolver.Limits(16_384, 32_768, 3, 1, 64 * 1024),
-                new LocalBrokerMtlsResolver.EndpointPolicy(Set.of(), Set.of(endpoint)));
-        final var receipt = resolver.resolve(
-                authorization.channel(), physical, authorization, authorization.trust(), TargetPulsarMtlsRealTest::now);
+        final var receipt = resolve(root, endpoint, physical, authorization);
         receipt.requireChannel(authorization.channel(), now());
         useOwnedClient(endpoint, topic, authorization, receipt);
         requireClientCertificate(endpoint, certificate(ca));
@@ -119,18 +117,19 @@ class TargetPulsarMtlsRealTest {
                 + "; same listener rejected a certificate-less handshake; native exit and budget return verified");
     }
 
-    private static CanonicalTargetPartition originalTarget(Path root, String topic) throws Exception {
+    private static CanonicalTargetPartition originalTarget(
+            Path root, String topic, String kind, int partition, Set<String> actions) throws Exception {
         final var clusters = JsonParser.parseString(Files.readString(root.resolve("clusters.json")))
                 .getAsJsonArray();
         assertEquals(1, clusters.size());
         assertEquals("standalone", clusters.get(0).getAsString());
-        final var permissions = JsonParser.parseString(Files.readString(root.resolve("topic-permissions.json")))
+        final var permissions = JsonParser.parseString(Files.readString(root.resolve(kind + "-permissions.json")))
                 .getAsJsonObject();
         assertEquals(Set.of(ROLE), permissions.keySet());
         final var role = permissions.getAsJsonArray(ROLE);
-        assertEquals(1, role.size());
-        assertEquals("consume", role.get(0).getAsString());
-        final var properties = JsonParser.parseString(Files.readString(root.resolve("topic-properties.json")))
+        assertEquals(actions.size(), role.size());
+        role.forEach(action -> assertTrue(actions.contains(action.getAsString())));
+        final var properties = JsonParser.parseString(Files.readString(root.resolve(kind + "-properties.json")))
                 .getAsJsonObject();
         assertEquals("1", properties.get("nereus.resource.guard.version").getAsString());
         return new CanonicalTargetPartition(
@@ -142,7 +141,20 @@ class TargetPulsarMtlsRealTest {
                                         .getAsString()),
                         topic,
                         properties.get("nereus.resource.created-at").getAsLong())),
-                0);
+                partition);
+    }
+
+    private static LocalBrokerMtlsResolver.Receipt resolve(
+            Path root, String endpoint, CanonicalTargetPartition physical, Authorization authorization) {
+        final var ca = root.resolve("ca.pem");
+        final var resolver = new LocalBrokerMtlsResolver(
+                root.resolve("credentials"),
+                ca,
+                ca,
+                new LocalBrokerMtlsResolver.Limits(16_384, 32_768, 3, 1, 64 * 1024),
+                new LocalBrokerMtlsResolver.EndpointPolicy(Set.of(), Set.of(endpoint)));
+        return resolver.resolve(
+                authorization.channel(), physical, authorization, authorization.trust(), TargetPulsarMtlsRealTest::now);
     }
 
     private static void requireClientCertificate(String endpoint, X509Certificate ca) throws Exception {
@@ -243,6 +255,38 @@ class TargetPulsarMtlsRealTest {
                         0,
                         1,
                         prerequisite));
+        final var use = new TargetChannelIdentity.Context(
+                new ShardId(RouteIncarnation.random(), 0),
+                physical.id(),
+                new TargetKeyCodec.Domain(0, 1),
+                Bytes.utf8("mtls-probe-scope"),
+                capability.ref().semanticHash(),
+                scope,
+                ChannelKind.BASELINE_PRODUCER,
+                0,
+                1,
+                null,
+                prerequisite);
+        return authorize(
+                use,
+                destination,
+                reference,
+                leaf,
+                material,
+                probe,
+                now().latestEpochMs() + TimeUnit.MINUTES.toMillis(2));
+    }
+
+    private static Authorization authorize(
+            TargetChannelIdentity.Context use,
+            ProfileSemanticEnvelope destination,
+            URI reference,
+            X509Certificate leaf,
+            Path material,
+            byte[] probe,
+            long validUntil)
+            throws Exception {
+        final byte[] scope = ((DestinationProfileSemantic) destination.body()).credentialAuthorizationScopeDigest();
         final byte[] ref = Bytes.utf8(reference.toString());
         final byte[] fingerprint = Bytes.sha256(leaf.getEncoded());
         final byte[] chain = Bytes.sha256(Bytes.lp32(leaf.getEncoded()));
@@ -258,7 +302,7 @@ class TargetPulsarMtlsRealTest {
             CanonicalProtobuf.bytes(out, 8, fingerprint);
             CanonicalProtobuf.bytes(out, 9, chain);
             CanonicalProtobuf.bytes(out, 10, Bytes.sha256(leaf.getPublicKey().getEncoded()));
-            CanonicalProtobuf.bytes(out, 11, prerequisite);
+            CanonicalProtobuf.bytes(out, 11, Bytes.sha256(probe));
             CanonicalProtobuf.bytes(out, 12, probe);
             CanonicalProtobuf.bytes(out, 13, secretDigest);
         });
@@ -266,7 +310,6 @@ class TargetPulsarMtlsRealTest {
         final var issuer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         final byte[] verifierId = Bytes.utf8(LocalBrokerMtlsResolver.VERIFIER_ID);
         final var at = now();
-        final long validUntil = at.latestEpochMs() + TimeUnit.MINUTES.toMillis(2);
         final var attestation = CredentialEquivalenceAttestation.signed(
                 destination.ref(),
                 1,
@@ -281,18 +324,6 @@ class TargetPulsarMtlsRealTest {
                 1,
                 issuer.getPrivate());
         final var binding = CredentialBinding.create(destination.ref(), 1, ref, attestation);
-        final var use = new TargetChannelIdentity.Context(
-                new ShardId(RouteIncarnation.random(), 0),
-                physical.id(),
-                new TargetKeyCodec.Domain(0, 1),
-                Bytes.utf8("mtls-probe-scope"),
-                capability.ref().semanticHash(),
-                scope,
-                ChannelKind.BASELINE_PRODUCER,
-                0,
-                1,
-                null,
-                prerequisite);
         final var lease = new CredentialUseLease(
                 destination.ref(),
                 CredentialUseKind.DESTINATION_CHANNEL,
@@ -310,6 +341,138 @@ class TargetPulsarMtlsRealTest {
                 new TargetChannelIdentity(use, lease),
                 CredentialAttestationTrustSet.single(
                         LocalBrokerMtlsResolver.VERIFIER_VERSION, verifierId, 1, issuer.getPublic(), 0, validUntil));
+    }
+
+    /** Broker-provisioned mTLS resources for the actual Native publication experiment. */
+    public static final class PublishingTls {
+        private final Path root = Path.of(required("ROOT"));
+        private final URI reference = URI.create(required("REFERENCE"));
+        private final Path material = root.resolve("credentials").resolve(reference.getHost() + reference.getPath());
+        private final String endpoint = required("URL");
+        private final CanonicalTargetPartition physical;
+        private final CanonicalTargetPartition journal;
+
+        public PublishingTls(int journalPartition) throws Exception {
+            final var actions = Set.of("consume", "produce");
+            physical = originalTarget(root, required("TOPIC"), "topic", 0, actions);
+            journal = originalTarget(root, required("JOURNAL"), "journal", journalPartition, actions);
+        }
+
+        public CanonicalTargetPartition physical() {
+            return physical;
+        }
+
+        public PulsarJournalResource journalResource() {
+            final var broker = journal.resource().pulsar();
+            return new PulsarJournalResource(
+                    broker.authenticatedClusterId(),
+                    broker.resourceIncarnation(),
+                    broker.physicalTopic(),
+                    broker.physicalTopicCreationTimestamp(),
+                    Math.toIntExact(journal.physicalPartition()));
+        }
+
+        public BrokerResourceIdentity journalBrokerResource() {
+            return journal.resource();
+        }
+
+        public PublishingCredential authorize(
+                TargetChannelIdentity.Context template, ProfileSemanticEnvelope profile, long validUntil)
+                throws Exception {
+            final var target = physical.resource().pulsar();
+            final var guard = new TopicResourceGuard(
+                    target.authenticatedClusterId(),
+                    target.resourceIncarnation(),
+                    target.physicalTopicCreationTimestamp());
+            final int partition = Math.toIntExact(physical.physicalPartition());
+            final var guardDigest = PulsarClientArtifactSourceRecordConsumer.attestationDigest(
+                    new TopicResourceGuardAttestation(guard, target.physicalTopic(), partition));
+            final var context = new TargetChannelIdentity.Context(
+                    template.sourceShard(),
+                    template.target(),
+                    template.domain(),
+                    template.accountingIncarnation(),
+                    template.dispatchCompatibilityRef(),
+                    template.controlScopeRef(),
+                    template.kind(),
+                    template.channelSlot(),
+                    template.channelGeneration(),
+                    template.evidenceGeneration(),
+                    guardDigest);
+            final var cert = material.resolve("client-cert-chain.pem");
+            final var key = material.resolve("client-key.pk8.pem");
+            assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(key));
+            final var leaf = certificate(cert);
+            assertEquals("CN=" + ROLE, leaf.getSubjectX500Principal().getName());
+            final var producerName = new String(context.producerIdentity(), java.nio.charset.StandardCharsets.UTF_8);
+            final var original = journalResource();
+            final byte[] probe;
+            try (var client = clientBuilder(endpoint)
+                            .authentication(new AuthenticationTls(cert.toString(), key.toString()))
+                            .tlsTrustCertsFilePath(root.resolve("ca.pem").toString())
+                            .build();
+                    var business = PulsarClientArtifactProducerFactory.create(
+                            client,
+                            target.authenticatedClusterId(),
+                            target.resourceIncarnation(),
+                            target.physicalTopic(),
+                            target.physicalTopicCreationTimestamp(),
+                            producerName);
+                    var writer = PulsarClientArtifactProducerFactory.createExclusiveJournal(
+                            client,
+                            original.authenticatedClusterId(),
+                            original.resourceIncarnation(),
+                            original.physicalTopic(),
+                            original.physicalTopicCreationTimestamp(),
+                            "native-journal-probe")) {
+                assertEquals(producerName, business.getProducerName());
+                assertEquals(target.physicalTopic(), business.getTopic());
+                assertEquals(original.physicalTopic(), writer.getTopic());
+                probe = CanonicalProtobuf.message(out -> {
+                    CanonicalProtobuf.bytes(out, 1, Bytes.utf8(endpoint));
+                    CanonicalProtobuf.bytes(out, 2, physical.canonicalBytes());
+                    CanonicalProtobuf.bytes(out, 3, Bytes.utf8(business.getProducerName()));
+                    CanonicalProtobuf.bytes(out, 4, journal.canonicalBytes());
+                    CanonicalProtobuf.bytes(out, 5, Bytes.utf8(writer.getProducerName()));
+                    CanonicalProtobuf.bytes(out, 6, Bytes.utf8(ROLE));
+                });
+            }
+            final var authorization =
+                    TargetPulsarMtlsRealTest.authorize(context, profile, reference, leaf, material, probe, validUntil);
+            return new PublishingCredential(
+                    authorization.channel(), resolve(root, endpoint, physical, authorization), endpoint);
+        }
+    }
+
+    public record PublishingCredential(
+            TargetChannelIdentity channel, LocalBrokerMtlsResolver.Receipt receipt, String endpoint) {
+        public PulsarClient openClient() throws PulsarClientException {
+            requireActive();
+            receipt.requirePulsarEndpoint(endpoint);
+            final byte[] cert = receipt.certificateChainPem();
+            final byte[] key = receipt.privateKeyPem();
+            final byte[] ca = receipt.serverTrustPem();
+            return clientBuilder(endpoint)
+                    .authentication(new AuthenticationTls(
+                            () -> new ByteArrayInputStream(cert),
+                            () -> new ByteArrayInputStream(key),
+                            () -> new ByteArrayInputStream(ca)))
+                    .build();
+        }
+
+        public void requireActive() {
+            receipt.requireChannel(channel, now());
+        }
+    }
+
+    private static org.apache.pulsar.client.api.ClientBuilder clientBuilder(String endpoint) {
+        return PulsarClient.builder()
+                .serviceUrl(endpoint)
+                .enableTlsHostnameVerification(true)
+                .allowTlsInsecureConnection(false)
+                .ioThreads(1)
+                .listenerThreads(1)
+                .operationTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS);
     }
 
     private void useOwnedClient(

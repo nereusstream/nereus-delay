@@ -14,6 +14,11 @@ web_port=$((20500 + $$ % 500))
 role=delay-p1-target
 topic="credential-${project}"
 image="${project}:local"
+native="${NEREUS_DELAY_PULSAR_TARGET_NATIVE_ONLY:-0}"
+case "${native}" in
+    0|1) ;;
+    *) echo 'NEREUS_DELAY_PULSAR_TARGET_NATIVE_ONLY must be 0 or 1' >&2; exit 1 ;;
+esac
 
 cleanup() {
     local status=$?
@@ -100,11 +105,24 @@ brokerClientTrustCertsFilePath=/tls/ca.pem
 brokerClientAuthenticationPlugin=org.apache.pulsar.client.impl.auth.AuthenticationTls
 brokerClientAuthenticationParameters=tlsCertFile:/tls/admin.pem,tlsKeyFile:/tls/admin-key.pem
 EOF
+if [[ "${native}" == "1" ]]; then
+    cat >>"${work}/broker/standalone.conf" <<'EOF'
+brokerEntryMetadataInterceptors=org.apache.pulsar.common.intercept.AppendBrokerTimestampMetadataInterceptor,org.apache.pulsar.common.intercept.AppendIndexMetadataInterceptor
+exposingBrokerEntryMetadataToClientEnabled=true
+delayedDeliveryEnabled=true
+isDelayedDeliveryDeliverAtTimeStrict=true
+EOF
+    : "${NEREUS_DELAY_P1_MTLS_NETWORK:?missing disposable K1/Oxia network}"
+    : "${NEREUS_DELAY_P1_MTLS_OXIA:?missing Oxia endpoint}"
+    check_sha "${NEREUS_DELAY_KAFKA_CLIENT_JAR:?missing locked K1 client}" \
+        b16ca8c157e456ff388cd44524201838a30c5ff1c9ccbccab594da085cadcef1
+fi
 cp "${dist}" "${work}/image/apache-pulsar-5.0.0-M1-bin.tar.gz"
 cp "${e2e_dir}/Dockerfile.pulsar-p1" "${e2e_dir}"/pulsar-p1{,-cluster}-entrypoint.sh "${work}/image/"
 docker build --pull=false -t "${image}" -f "${work}/image/Dockerfile.pulsar-p1" "${work}/image"
 docker image inspect "${image}" --format 'P1 server image {{.Id}}'
-docker run --detach --name "${project}" --mount "type=bind,src=${work}/broker,dst=/tls,readonly" \
+docker run --detach --name "${project}" --network "${NEREUS_DELAY_P1_MTLS_NETWORK:-bridge}" \
+    --mount "type=bind,src=${work}/broker,dst=/tls,readonly" \
     -p "127.0.0.1:${broker_port}:${broker_port}" -p "127.0.0.1:${web_port}:${web_port}" \
     --entrypoint /opt/pulsar/bin/pulsar "${image}" standalone -c /tls/standalone.conf \
     --advertised-address 127.0.0.1 --no-functions-worker
@@ -121,21 +139,61 @@ done
 "${admin[@]}" "${admin_url}/namespaces/public/default" >/dev/null
 "${admin[@]}" "${admin_url}/clusters" >"${fixture}/clusters.json"
 topic_url="${admin_url}/persistent/public/default/${topic}"
-creation_ms="$(python3 -c 'import time; print(time.time_ns() // 1000000)')"
-incarnation="$(openssl rand -base64 32 | tr -d '=' | tr '+/' '-_')"
-properties="{\"nereus.resource.guard.version\":\"1\",\"nereus.resource.incarnation\":\"${incarnation}\",\"nereus.resource.created-at\":\"${creation_ms}\"}"
-"${admin[@]}" -X PUT -H 'Content-Type: application/json' --data "${properties}" "${topic_url}"
-"${admin[@]}" -X POST -H 'Content-Type: application/json' --data '["consume"]' "${topic_url}/permissions/${role}"
+guard_properties() {
+    local creation_ms incarnation
+    creation_ms="$(python3 -c 'import time; print(time.time_ns() // 1000000)')"
+    incarnation="$(openssl rand -base64 32 | tr -d '=' | tr '+/' '-_')"
+    printf '{"nereus.resource.guard.version":"1","nereus.resource.incarnation":"%s","nereus.resource.created-at":"%s"}' \
+        "${incarnation}" "${creation_ms}"
+}
+"${admin[@]}" -X PUT -H 'Content-Type: application/json' --data "$(guard_properties)" "${topic_url}"
+actions='["consume"]'
+journal=""
+test_class=com.nereusstream.delay.transport.TargetPulsarMtlsRealTest
+report_name=testRealPulsarTargetMtls
+gradle_args=("-PpulsarMtlsNative=${native}")
+if [[ "${native}" == "1" ]]; then
+    actions='["consume","produce"]'
+    test_class=com.nereusstream.delay.runtime.TargetNativePulsarPublicationRealTest
+    report_name=testRealPulsarTargetNative
+    gradle_args+=("-PkafkaClientJar=${NEREUS_DELAY_KAFKA_CLIENT_JAR}")
+    "${admin[@]}" -X POST -H 'Content-Type: application/json' --data true "${topic_url}/deduplicationEnabled"
+    test "$("${admin[@]}" "${topic_url}/deduplicationEnabled")" = true
+    journal_parent="${topic}-journal"
+    journal="${journal_parent}-partition-3"
+    journal_url="${admin_url}/persistent/public/default/${journal}"
+    "${admin[@]}" -X PUT -H 'Content-Type: application/json' --data 4 \
+        "${admin_url}/persistent/public/default/${journal_parent}/partitions"
+    "${admin[@]}" -X PUT -H 'Content-Type: application/json' --data "$(guard_properties)" "${journal_url}/resourceGuard"
+    "${admin[@]}" -X POST -H 'Content-Type: application/json' --data "${actions}" "${journal_url}/permissions/${role}"
+    "${admin[@]}" "${journal_url}/properties" >"${fixture}/journal-properties.json"
+    "${admin[@]}" "${journal_url}/permissions" >"${fixture}/journal-permissions.json"
+fi
+"${admin[@]}" -X POST -H 'Content-Type: application/json' --data "${actions}" "${topic_url}/permissions/${role}"
 "${admin[@]}" "${topic_url}/properties" >"${fixture}/topic-properties.json"
 "${admin[@]}" "${topic_url}/permissions" >"${fixture}/topic-permissions.json"
 
 ./gradlew --offline --no-daemon --no-parallel --max-workers=1 --console=plain \
     -I e2e/target-baseline-publication.gradle stageRealPulsarTargetMtlsTest \
     "-PpulsarClientClasspath=${client}:${api}:${common}" "-PpulsarRuntimeDir=${work}/runtime/lib" \
-    "-PpulsarMtlsTestStage=${work}/test"
+    "-PpulsarMtlsTestStage=${work}/test" "${gradle_args[@]}"
 cp "${console}" "${work}/test/console.jar"
-reports="$(pwd -P)/build/test-results/testRealPulsarTargetMtls"
+reports="$(pwd -P)/build/test-results/${report_name}"
 mkdir -p "${reports}"
+java_args=(-Xmx512m -XX:MaxDirectMemorySize=256m)
+if [[ "${native}" == "1" ]]; then
+    staged() {
+        local original
+        original="$(find "${work}/test" -name "$(basename "$1")" -print -quit)"
+        test -n "${original}"
+        printf '/test/%s' "${original#"${work}/test/"}"
+    }
+    java_args+=("-Dnereus.delay.kafkaClientJar=$(staged "${NEREUS_DELAY_KAFKA_CLIENT_JAR}")"
+        "-Dnereus.delay.kafkaBootstrap=${NEREUS_DELAY_KAFKA_BOOTSTRAP}"
+        "-Dnereus.delay.kafkaSourceTopic=${NEREUS_DELAY_KAFKA_SOURCE_TOPIC}"
+        "-Dnereus.delay.kafkaTargetTopic=${NEREUS_DELAY_KAFKA_TARGET_TOPIC}"
+        "-Dnereus.delay.pulsarClientClasspath=$(staged "${client}"):$(staged "${api}"):$(staged "${common}")")
+fi
 # Share the disposable Broker's network so localhost and the signed endpoint stay identical.
 # Mount only the client fixture into the Linux JVM, where SecureDirectoryStream is available.
 docker run --rm --network "container:${project}" --memory 1g --pids-limit 256 \
@@ -144,16 +202,18 @@ docker run --rm --network "container:${project}" --memory 1g --pids-limit 256 \
     --mount "type=bind,src=${work}/test,dst=/test,readonly" \
     --mount "type=bind,src=${reports},dst=/reports" \
     --env NEREUS_DELAY_P1_MTLS_ROOT=/fixture \
+    --env "NEREUS_DELAY_OXIA_ENDPOINT=${NEREUS_DELAY_P1_MTLS_OXIA:-}" \
     --env "NEREUS_DELAY_P1_MTLS_TOPIC=persistent://public/default/${topic}" \
+    --env "NEREUS_DELAY_P1_MTLS_JOURNAL=persistent://public/default/${journal}" \
     --env "NEREUS_DELAY_P1_MTLS_URL=pulsar+ssl://localhost:${broker_port}" \
     --env NEREUS_DELAY_P1_MTLS_REFERENCE='nd-local-mtls-v1://'"${id}/${version}" \
-    --entrypoint java "${image}" -Xmx512m -XX:MaxDirectMemorySize=256m \
+    --entrypoint java "${image}" "${java_args[@]}" \
     -cp "/test/console.jar:$(cat "${work}/test/classpath")" org.junit.platform.console.ConsoleLauncher execute \
-    --select-class com.nereusstream.delay.transport.TargetPulsarMtlsRealTest \
+    --select-class "${test_class}" \
     --reports-dir /reports --disable-ansi-colors --fail-if-no-tests
 
-docker logs "${project}" 2>&1 | awk '
+docker logs "${project}" 2>&1 | awk -v native="${native}" '
     /ServerCnx - connected/ && /authMethod=tls, authRole=delay-p1-target,/ { print; authenticated++ }
     /PulsarDecoder - TLS handshake failed/ && /PEER_DID_NOT_RETURN_A_CERTIFICATE/ { print; rejected++ }
-    END { if (authenticated < 2 || rejected < 1) exit 1 }
+    END { if (authenticated < 2 || (native == 0 && rejected < 1)) exit 1 }
 '

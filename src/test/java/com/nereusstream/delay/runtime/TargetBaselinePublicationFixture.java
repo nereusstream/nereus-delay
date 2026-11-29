@@ -147,6 +147,13 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 throws Exception;
     }
 
+    @FunctionalInterface
+    interface ChannelOpening {
+        TargetChannelIdentity create(
+                TargetChannelIdentity.Context context, ProfileSemanticEnvelope profile, long validUntilEpochMs)
+                throws Exception;
+    }
+
     private static final long WINDOW_MS = 240_000;
     private static final long CLOCK_DIVERGENCE_MS = 1_000;
     private static final long ENQUEUE_AGE_MS = 30_000;
@@ -199,7 +206,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     static TargetBaselinePublicationFixture open(
             Path root, CanonicalTargetPartition physical, ArtifactGenerationSet artifacts, Source source)
             throws Exception {
-        return open(root, physical, artifacts, source, null, null, null);
+        return open(root, physical, artifacts, source, null, null, null, null);
     }
 
     static TargetBaselinePublicationFixture openManagedPulsar(
@@ -215,7 +222,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 || managedCapability.outcomeCapability() != OutcomeCapability.PULSAR_BROKER_DEDUP) {
             throw new IllegalArgumentException("managed Pulsar fixture requires its bound Target/Journal capability");
         }
-        return open(root, physical, artifacts, source, managedCapability, null, null);
+        return open(root, physical, artifacts, source, managedCapability, null, null, null);
     }
 
     static TargetBaselinePublicationFixture openNative(
@@ -226,7 +233,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             DeliveryCapabilitySemantic managedCapability,
             TargetNativePublicationTestPolicy nativePolicy)
             throws Exception {
-        return open(root, physical, artifacts, source, managedCapability, nativePolicy, null);
+        return open(root, physical, artifacts, source, managedCapability, nativePolicy, null, null);
     }
 
     static TargetBaselinePublicationFixture openNative(
@@ -238,17 +245,18 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             TargetNativePublicationTestPolicy nativePolicy,
             OwnerOpening owner)
             throws Exception {
-        return open(root, physical, artifacts, source, managedCapability, nativePolicy, owner);
+        return open(root, physical, artifacts, source, managedCapability, nativePolicy, owner, null);
     }
 
-    private static TargetBaselinePublicationFixture open(
+    static TargetBaselinePublicationFixture open(
             Path root,
             CanonicalTargetPartition physical,
             ArtifactGenerationSet artifacts,
             Source source,
             DeliveryCapabilitySemantic managedCapability,
             TargetNativePublicationTestPolicy nativePolicy,
-            OwnerOpening owner)
+            OwnerOpening owner,
+            ChannelOpening channelOpening)
             throws Exception {
         final long deadline = Math.addExact(System.currentTimeMillis(), WINDOW_MS);
         final var fixture = new TargetProtocolStoreTestFixture(deadline, deadline);
@@ -258,7 +266,16 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         try {
             store = ShardStore.createTarget(config, fixture.scope.shard(), resources);
             return new TargetBaselinePublicationFixture(
-                    resources, store, fixture, physical, artifacts, source, managedCapability, nativePolicy, owner);
+                    resources,
+                    store,
+                    fixture,
+                    physical,
+                    artifacts,
+                    source,
+                    managedCapability,
+                    nativePolicy,
+                    owner,
+                    channelOpening);
         } catch (Exception | Error failure) {
             try {
                 if (store != null) {
@@ -285,7 +302,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             Source source,
             DeliveryCapabilitySemantic managedCapability,
             TargetNativePublicationTestPolicy nativePolicy,
-            OwnerOpening ownerOpening)
+            OwnerOpening ownerOpening,
+            ChannelOpening channelOpening)
             throws Exception {
         this.resources = resources;
         this.store = store;
@@ -348,18 +366,20 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         originalProfileUses.addAll(queue.profileUses());
         final var templateChannel = channel(fixture, destination, dispatch, controls, queue.allocation(), 1);
         final var oldLease = templateChannel.credentialLease();
-        channel = new TargetChannelIdentity(
-                templateChannel.context(),
-                new CredentialUseLease(
-                        destination.ref(),
-                        CredentialUseKind.DESTINATION_CHANNEL,
-                        templateChannel.context().credentialHolderScope(),
-                        oldLease.secretGeneration(),
-                        oldLease.credentialBindingDigest(),
-                        oldLease.resolvedCredentialFingerprintDigest(),
-                        clock(System.currentTimeMillis()),
-                        fixture.sourceRetryUntil,
-                        oldLease.protectionRevision()));
+        channel = channelOpening == null
+                ? new TargetChannelIdentity(
+                        templateChannel.context(),
+                        new CredentialUseLease(
+                                destination.ref(),
+                                CredentialUseKind.DESTINATION_CHANNEL,
+                                templateChannel.context().credentialHolderScope(),
+                                oldLease.secretGeneration(),
+                                oldLease.credentialBindingDigest(),
+                                oldLease.resolvedCredentialFingerprintDigest(),
+                                clock(System.currentTimeMillis()),
+                                fixture.sourceRetryUntil,
+                                oldLease.protectionRevision()))
+                : channelOpening.create(templateChannel.context(), destination, fixture.sourceRetryUntil);
         final var createRequest = TargetChannelControlRequest.create(channel, owner);
         final var createScope = controlScope(createRequest.operationRequest(), fixture.scope.shard());
         final var created = new TargetChannelControlMutationFactory(1, fixture.keys.getPrivate(), 1, 1 << 20)
@@ -398,6 +418,16 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 owner,
                 StableCode.OK,
                 nativePolicy == null ? 5 : 8);
+        requireNewWork(backend, channel, fixture);
+    }
+
+    void requireNativeOwnership(TargetPublishAdmissionStore.Applied applied, TrustedUtcIntervalEvidence at) {
+        admissions().requireNativeOwnership(budget(), applied, at, (a, b) -> guard());
+    }
+
+    void requireNativeCurrent(TargetPublishAdmissionStore.Applied applied) {
+        applied.requireSame(currentApplied());
+        applied.body().nativePublication().channel().requireExactFrozenIdentity(channel);
         requireNewWork(backend, channel, fixture);
     }
 
@@ -814,12 +844,30 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             PublishEvidence.decode(actualResult.evidence())
                     .requireOrdinaryTargetPublishedBinding(request.publication());
         }
+        return outcomeContext(request.applied(), actualResult);
+    }
+
+    WorkerPublishOutcomeMutationFactory.OutcomeContext nativeOutcomeContext(
+            TargetPublishAdmissionStore.Applied applied, DestinationPublishResult actualResult) {
+        requireNativeCurrent(applied);
+        assertEquals(DestinationPublishResult.Disposition.PUBLISHED, actualResult.disposition());
+        assertEquals(physical.resource(), actualResult.brokerResource());
+        assertEquals(physical.physicalPartition(), Integer.toUnsignedLong(actualResult.brokerPartition()));
+        assertArrayEquals(applied.body().publishAttemptId(), actualResult.externalDeliveryIdentity());
+        PublishEvidence.decode(actualResult.evidence())
+                .requireNativeTargetPublishedBinding(applied.body().nativePublication());
+        return outcomeContext(applied, actualResult);
+    }
+
+    private WorkerPublishOutcomeMutationFactory.OutcomeContext outcomeContext(
+            TargetPublishAdmissionStore.Applied applied, DestinationPublishResult actualResult) {
+        final boolean unknown = actualResult.disposition() == DestinationPublishResult.Disposition.UNKNOWN;
         if (authenticatedResult != null && authenticatedResult != actualResult) {
             throw new IllegalStateException("fixture Outcome replaced its independently authenticated response");
         }
         authenticatedResult = actualResult;
         if (authenticatedContext == null) {
-            final var body = request.applied().body();
+            final var body = applied.body();
             final var observed =
                     clock(Math.max(System.currentTimeMillis(), actualResult.brokerPersistenceTimeEpochMs()));
             final long firstAt = body.decisionTime().latestEpochMs();
@@ -871,7 +919,12 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         final var originalOutcomeSource = outcomeSource;
         final var originalAdmissionSource = admissionSource;
         final var originalAdmission = admission;
-        final var originalPublication = currentPublication();
+        final var originalBody = TargetPublishAdmissionBody.decode(originalAdmission.canonicalBody());
+        final var nativePublication = originalBody.nativePublication();
+        final var nativeEvidence = nativePublication == null
+                ? null
+                : nativeOutcomeEvidence(
+                        nativePublication, originalAdmissionSource, originalOutcomeSource, actualResult);
         final var originalObservation = authenticatedContext.observedAt();
         outcomeAuthorization = new TargetPublishOutcomeVerifier.Authorization(
                 fixture.keys.getPublic(),
@@ -884,15 +937,19 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 new TargetPublishOutcomeVerifier.RetryContext(originalAdmission, originalAdmission, retryPolicy),
                 unknown
                         ? null
-                        : new TargetPublishOutcomeVerifier.EvidenceContext(
-                                originalAdmission, (publication, evidence, admissionAt, outcomeAt) -> {
-                                    assertArrayEquals(
-                                            originalPublication.canonicalBytes(), publication.canonicalBytes());
-                                    assertArrayEquals(actualResult.evidence(), evidence.canonicalBytes());
-                                    assertEquals(originalAdmissionSource, admissionAt);
-                                    assertEquals(originalOutcomeSource, outcomeAt);
-                                    evidence.requireOrdinaryTargetPublishedBinding(publication);
-                                }));
+                        : nativeEvidence != null
+                                ? TargetPublishOutcomeVerifier.EvidenceContext.nativeContext(
+                                        originalAdmission, nativeEvidence, null)
+                                : new TargetPublishOutcomeVerifier.EvidenceContext(
+                                        originalAdmission, (publication, evidence, admissionAt, outcomeAt) -> {
+                                            assertArrayEquals(
+                                                    originalBody.publication().canonicalBytes(),
+                                                    publication.canonicalBytes());
+                                            assertArrayEquals(actualResult.evidence(), evidence.canonicalBytes());
+                                            assertEquals(originalAdmissionSource, admissionAt);
+                                            assertEquals(originalOutcomeSource, outcomeAt);
+                                            evidence.requireOrdinaryTargetPublishedBinding(publication);
+                                        }));
         final var outcomes = new TargetPublishOutcomeStore(backend, fixture.scope, fixture.lineage, 16, 1, 1);
         final var result = outcomes.commit(
                 outcomes.prepareFirst(budget(), signed, outcomeSource, (scope, writer, image, at) -> {
@@ -905,18 +962,53 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         if (unknown) {
             assertUnknown();
         } else {
-            assertPublished();
+            assertResolved(
+                    originalBody.nativePublication() == null
+                            ? GenerationAggregateState.PUBLISHED
+                            : GenerationAggregateState.HANDED_OFF);
         }
         return result;
     }
 
+    private TargetPublishOutcomeVerifier.NativeEvidenceAuthority nativeOutcomeEvidence(
+            com.nereusstream.delay.protocol.TargetNativePublicationBinding publication,
+            KafkaSourcePosition admissionAt,
+            KafkaSourcePosition outcomeAt,
+            DestinationPublishResult actualResult) {
+        // Capture the original signed authority before entering the Outcome's own bounded read plan.
+        final var activation = nativePolicy
+                .trust()
+                .requireTrusted(publication.policyScope(), publication.policySnapshot(), admissionAt);
+        final var permission = nativePolicy
+                .trust()
+                .publisher(
+                        activation.scope().digest(),
+                        activation.snapshot().issuerKeyGeneration(),
+                        activation.activeFrom())
+                .orElseThrow();
+        return (actual, evidence, admitted, settled) -> {
+            assertEquals(publication, actual);
+            assertEquals(activation.scope(), actual.policyScope());
+            assertEquals(activation.snapshot(), actual.policySnapshot());
+            assertTrue(actual.policySnapshot().verifySignature(permission.key()));
+            assertArrayEquals(actualResult.evidence(), evidence.canonicalBytes());
+            assertEquals(admissionAt, admitted);
+            assertEquals(outcomeAt, settled);
+            evidence.requireNativeTargetPublishedBinding(actual);
+        };
+    }
+
     void assertPublished() {
-        assertEquals(GenerationAggregateState.PUBLISHED, message().aggregateState());
+        assertResolved(GenerationAggregateState.PUBLISHED);
+    }
+
+    private void assertResolved(GenerationAggregateState state) {
+        assertEquals(state, message().aggregateState());
         assertEquals(CurrentSendWorkKind.NONE, message().runtime().currentWorkKind());
         assertEquals(List.of(), message().runtime().attemptObligations());
         final byte[] key = Bytes.concat(
                 new byte[] {TargetKeyCodec.QUOTA_ATTEMPT_BUDGET_TAG, TargetKeyCodec.KEY_FORMAT},
-                currentPublication().publishAttemptId());
+                TargetPublishAdmissionBody.decode(admission.canonicalBody()).publishAttemptId());
         final var budget = TargetQuotaAttemptBudget.decode(
                 TargetValueEnvelope.decode(store.get(ColumnFamily.META, key), TargetQuotaAttemptBudget.VALUE_TYPE)
                         .payload());
@@ -964,11 +1056,6 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         return TargetQuotaAttemptBudget.decode(
                 TargetValueEnvelope.decode(store.get(ColumnFamily.META, key), TargetQuotaAttemptBudget.VALUE_TYPE)
                         .payload());
-    }
-
-    private com.nereusstream.delay.protocol.TargetOrdinaryPublicationBinding currentPublication() {
-        return com.nereusstream.delay.protocol.TargetPublishAdmissionBody.decode(admission.canonicalBody())
-                .publication();
     }
 
     private TargetPublishAdmissionStore admissions() {

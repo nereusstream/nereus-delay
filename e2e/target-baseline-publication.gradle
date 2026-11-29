@@ -54,6 +54,7 @@ gradle.projectsEvaluated {
         !(it.name ==~ /(netty-.*|slf4j-.*|log4j-.*|logback-.*|jcl-over-slf4j-.*|jul-to-slf4j-.*)\.jar/)
     }
     def pulsarClasses = p.layout.buildDirectory.dir('classes/java/realPulsarTest')
+    def mtlsNative = p.findProperty('pulsarMtlsNative') == '1'
     def mtlsClasses = p.layout.buildDirectory.dir('classes/java/realPulsarTargetMtlsTest')
     def compileMtls = p.tasks.register('compileRealPulsarTargetMtlsTest', JavaCompile) {
         dependsOn p.tasks.named('testClasses'), p.tasks.named('compileRealPulsar')
@@ -66,7 +67,7 @@ gradle.projectsEvaluated {
         options.compilerArgs += ['-Xlint:all', '-Werror']
     }
     p.tasks.register('stageRealPulsarTargetMtlsTest') {
-        dependsOn compileMtls
+        dependsOn(mtlsNative ? 'compileRealPulsarTargetPublicationTest' : compileMtls)
         doLast {
             def output = p.findProperty('pulsarMtlsTestStage')
             if (pulsar == null || pulsarRuntime == null || output == null) {
@@ -75,8 +76,10 @@ gradle.projectsEvaluated {
             def stage = p.file(output)
             stage.mkdirs()
             // Preserve the JVM classpath order when the Linux test uses the host-compiled outputs.
-            def entries = p.files(mtlsClasses, p.sourceSets.test.output, p.sourceSets.main.output,
-                    p.sourceSets.realPulsar.output, pulsarFiles, pulsarTestDependencies, pulsarRuntimeFiles)
+            def entries = p.files(mtlsNative ? pulsarClasses : mtlsClasses, p.sourceSets.test.output,
+                    p.sourceSets.main.output, p.sourceSets.realPulsar.output, pulsarFiles,
+                    mtlsNative ? p.files(p.sourceSets.realKafka.output, kafka) : p.files(),
+                    pulsarTestDependencies, pulsarRuntimeFiles)
                     .files.findAll { it.exists() }
             def linuxClasspath = []
             entries.eachWithIndex { entry, index ->

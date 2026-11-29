@@ -115,6 +115,14 @@ class TargetManagedPulsarCompletionRealTest {
 
     private static DeliveryCapabilitySemantic managedCapability(
             TargetManagedPulsarJournal journal, ArtifactGenerationSet artifacts) throws Exception {
+        return managedCapability(journal.brokerResource(), journal.resource().partition(), artifacts);
+    }
+
+    static DeliveryCapabilitySemantic managedCapability(
+            com.nereusstream.delay.protocol.BrokerResourceIdentity journal,
+            int partition,
+            ArtifactGenerationSet artifacts)
+            throws Exception {
         final var original = TargetDispatchCompatibility.decode(
                         TargetBaselinePublicationFixture.vector("target-compatibility", "pulsar.journal.dispatch"))
                 .capability();
@@ -122,8 +130,8 @@ class TargetManagedPulsarCompletionRealTest {
                 original.adapterKind(),
                 original.outcomeCapability(),
                 original.timingCapabilityBits(),
-                journal.brokerResource(),
-                Math.addExact(journal.resource().partition(), 1),
+                journal,
+                Math.addExact(partition, 1),
                 original.minimumEvidenceRetentionMs(),
                 original.minimumDedupHorizonMs(),
                 original.maximumCertifiedProducerKeys(),
