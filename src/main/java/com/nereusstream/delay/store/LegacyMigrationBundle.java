@@ -2073,7 +2073,7 @@ public final class LegacyMigrationBundle {
         return new Sealed(material, sealedMapping, sealedCustody, sealedConservation);
     }
 
-    private record EncodedChunk(long first, int records, byte[] bytes) {}
+    record EncodedChunk(long first, int records, byte[] bytes) {}
 
     /** Complete bytes obtained solely through the manifest's fixed exact object inventory, never a provider list. */
     public record LoadedCompanion(Companion companion, List<byte[]> records) {
@@ -2106,9 +2106,12 @@ public final class LegacyMigrationBundle {
             throw new IllegalArgumentException("companion manifest exceeds bound");
         }
         final byte[] encoded = readExact(objects, manifest, limits.maxChunkBytes());
-        final var fields = QueryCodecSupport.read(encoded, "migration companion manifest");
-        if (fields.size() < 5
-                || (long) fields.size() > (long) limits.maxChunks() + 5
+        final var reader = new CanonicalProtobuf.Reader(encoded, true);
+        final var fields = new ArrayList<CanonicalProtobuf.Reader.Field>(5);
+        while (fields.size() < 5 && reader.hasRemaining()) {
+            fields.add(reader.next());
+        }
+        if (fields.size() != 5
                 || QueryCodecSupport.uint32(fields.get(0), 1) != 1
                 || QueryCodecSupport.uint32(fields.get(1), 2) != expected.ordinal() + 1
                 || !Arrays.equals(
@@ -2126,8 +2129,11 @@ public final class LegacyMigrationBundle {
         final List<Chunk> chunks = new ArrayList<>();
         final java.util.Set<String> identities = new java.util.HashSet<>();
         long maximumBytes = 0;
-        for (int index = 5; index < fields.size(); index++) {
-            final byte[] raw = QueryCodecSupport.bytes(fields.get(index), 6);
+        while (reader.hasRemaining()) {
+            if (chunks.size() == limits.maxChunks()) {
+                throw new IllegalArgumentException("companion manifest exceeds its chunk count bound");
+            }
+            final byte[] raw = QueryCodecSupport.bytes(reader.next(), 6);
             if (raw.length < 16 || raw.length > TargetMigrationObjectReference.MAX_CANONICAL_BYTES + 16) {
                 throw new IllegalArgumentException("fixed chunk entry exceeds resource reference bound");
             }
@@ -2228,7 +2234,7 @@ public final class LegacyMigrationBundle {
         return bytes;
     }
 
-    private static List<EncodedChunk> encodeChunks(Section section, List<byte[]> records, Limits limits) {
+    static List<EncodedChunk> encodeChunks(Section section, List<byte[]> records, Limits limits) {
         final List<EncodedChunk> result = new ArrayList<>();
         int index = 0;
         while (index < records.size()) {
@@ -2270,7 +2276,16 @@ public final class LegacyMigrationBundle {
             final var object = putExact(material, held, objects, section, index, false, chunk.bytes());
             chunks.add(new Chunk(chunk.first(), chunk.records(), object));
         }
-        final byte[] manifest = CanonicalProtobuf.message(out -> {
+        final byte[] manifest = encodeCompanionManifest(material, section, records, chunks);
+        if (manifest.length > limits.maxChunkBytes()) {
+            throw new IllegalStateException("fixed companion manifest exceeds byte bound");
+        }
+        return new Companion(
+                section, records, putExact(material, held, objects, section, chunks.size(), true, manifest), chunks);
+    }
+
+    static byte[] encodeCompanionManifest(Material material, Section section, int records, List<Chunk> chunks) {
+        return CanonicalProtobuf.message(out -> {
             CanonicalProtobuf.uint32(out, 1, 1);
             CanonicalProtobuf.uint32(out, 2, section.ordinal() + 1);
             CanonicalProtobuf.bytes(out, 3, material.view().manifest().manifestSha256());
@@ -2280,11 +2295,6 @@ public final class LegacyMigrationBundle {
                 CanonicalProtobuf.bytes(out, 6, chunk.canonicalBytes());
             }
         });
-        if (manifest.length > limits.maxChunkBytes()) {
-            throw new IllegalStateException("fixed companion manifest exceeds byte bound");
-        }
-        return new Companion(
-                section, records, putExact(material, held, objects, section, chunks.size(), true, manifest), chunks);
     }
 
     private static CheckpointResource putExact(

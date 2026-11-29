@@ -69,8 +69,11 @@ import com.nereusstream.delay.runtime.TimelineEntry;
 import com.nereusstream.delay.runtime.TimelineWorkKind;
 import com.nereusstream.delay.runtime.TimelineWorkRef;
 import com.nereusstream.delay.runtime.UncertainRetryAuthority;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.KeyPairGenerator;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -98,6 +101,72 @@ class LegacyCheckpointImageInspectorTest {
     @ParameterizedTest
     @EnumSource(PendingLane.class)
     void pendingOrdinaryMessageWithoutConversionProofBlocksMigrationMaterial(PendingLane control) throws Exception {
+        requireMissingProof(control, pendingImage(control, Bytes.utf8("still needs delivery")));
+    }
+
+    @Test
+    void readsEveryFixedMigrationCompanionChunkAndRejectsAnOversizedIndexBeforeChunkIo() throws Exception {
+        final var pending = pendingImage(PendingLane.OPEN, bytes(600, 27));
+        final var view = pending.view();
+        final var originals = view.entries().stream()
+                .map(entry -> Bytes.concat(Bytes.u8(1), entry.canonicalBytes()))
+                .toList();
+        final int singleChunkBytes = 13
+                + originals.stream()
+                        .mapToInt(value -> Integer.BYTES + value.length)
+                        .sum();
+        final int chunkBytes = singleChunkBytes - 1;
+        final var limits = new LegacyMigrationBundle.Limits(1_024, 1 << 20, chunkBytes, 128);
+        final var section = LegacyMigrationBundle.Section.CUSTODY;
+        final var objectRoot = Files.createDirectory(tempDir.resolve("immutable-companion"));
+        try (var held = pending.hold()) {
+            final var material = LegacyMigrationBundle.prepare(view, held, limits);
+            assertEquals("BLOCKED", material.summary(), "the round trip supplies no live migration authority");
+            final var encoded = LegacyMigrationBundle.encodeChunks(section, originals, limits);
+            assertEquals(2, encoded.size());
+            final var writer = new LocalCompanionObjects(objectRoot, view.manifest());
+            final var chunks = new ArrayList<LegacyMigrationBundle.Chunk>();
+            for (var chunk : encoded) {
+                final var resource = writer.put(section, chunks.size(), false, chunk.bytes());
+                chunks.add(new LegacyMigrationBundle.Chunk(chunk.first(), chunk.records(), resource));
+            }
+            final var indexBytes =
+                    LegacyMigrationBundle.encodeCompanionManifest(material, section, originals.size(), chunks);
+            assertTrue(indexBytes.length <= chunkBytes);
+            final var manifest = writer.put(section, chunks.size(), true, indexBytes);
+
+            final var reader = new LocalCompanionObjects(objectRoot, view.manifest());
+            final var loaded = LegacyMigrationBundle.readCompanion(manifest, section, material, held, limits, reader);
+            final var expectedReads = new ArrayList<CheckpointResource>();
+            expectedReads.add(manifest);
+            chunks.forEach(chunk -> expectedReads.add(chunk.object()));
+            assertEquals(expectedReads, reader.reads);
+            assertEquals(chunks, loaded.companion().chunks());
+            final var records = loaded.records();
+            assertEquals(originals.size(), records.size());
+            for (int ordinal = 0; ordinal < originals.size(); ordinal++) {
+                assertArrayEquals(originals.get(ordinal), records.get(ordinal));
+            }
+            final var next = chunks.get(1);
+            assertEquals(
+                    new LegacyMigrationBundle.RecordLocation(chunks.getFirst().object(), next.firstOrdinal() - 1),
+                    loaded.companion().locate(next.firstOrdinal() - 1));
+            assertEquals(
+                    new LegacyMigrationBundle.RecordLocation(next.object(), 0),
+                    loaded.companion().locate(next.firstOrdinal()));
+
+            final var limitedReader = new LocalCompanionObjects(objectRoot, view.manifest());
+            final var fewer = new LegacyMigrationBundle.Limits(
+                    limits.maxEntries(), limits.maxRetainedBytes(), limits.maxChunkBytes(), chunks.size() - 1);
+            final var denied = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> LegacyMigrationBundle.readCompanion(manifest, section, material, held, fewer, limitedReader));
+            assertEquals("companion manifest exceeds its chunk count bound", denied.getMessage());
+            assertEquals(List.of(manifest), limitedReader.reads);
+        }
+    }
+
+    private PendingImage pendingImage(PendingLane control, byte[] payload) throws Exception {
         final var shard = new ShardId(RouteIncarnation.random(), 0);
         final var config = ShardStoreConfig.defaults(tempDir.resolve("pending-store"));
         final var image = tempDir.resolve("pending-checkpoint");
@@ -118,7 +187,7 @@ class LegacyCheckpointImageInspectorTest {
                 DeliveryMode.MANAGED,
                 OrderingMode.BEST_EFFORT,
                 new byte[0],
-                Bytes.utf8("still needs delivery"),
+                payload,
                 null,
                 AdapterMetadata.kafka(new KafkaMetadata(null, List.of())),
                 null,
@@ -194,8 +263,14 @@ class LegacyCheckpointImageInspectorTest {
                 new LegacyCheckpointStateInventory.ReadLimits(1_024, 1 << 20, 60_000_000_000L));
         final var mapping = new LegacyMigrationBundle.LaneMapping(
                 tuple, bytes(32, 25), bytes(32, 26), new TargetKeyCodec.Domain(0, 1), bytes(16, 27), bytes(32, 28));
+        return new PendingImage(view, command, cut, Bytes.sha256(lastFrame), mapping);
+    }
+
+    private static void requireMissingProof(PendingLane control, PendingImage pending) {
+        final var view = pending.view();
+        final var command = pending.command();
         final var limits = new LegacyMigrationBundle.Limits(1_024, 1 << 20, 1 << 16, 128);
-        try (var held = new MissingMessageNoFuture(view, command, cut, Bytes.sha256(lastFrame), mapping)) {
+        try (var held = pending.hold()) {
             final var material = LegacyMigrationBundle.prepare(view, held, limits);
             final var entity = material.entities().getFirst();
             assertEquals(command.delayMessageId(), entity.messageId());
@@ -250,6 +325,75 @@ class LegacyCheckpointImageInspectorTest {
         OPEN,
         PAUSED,
         MISSING
+    }
+
+    private record PendingImage(
+            LegacyCheckpointStateInventory.CompleteView view,
+            PreparedCommand command,
+            KafkaSourcePosition cut,
+            byte[] lastFrameDigest,
+            LegacyMigrationBundle.LaneMapping mapping) {
+        MissingMessageNoFuture hold() {
+            return new MissingMessageNoFuture(view, command, cut, lastFrameDigest, mapping);
+        }
+    }
+
+    /** Fixed objects on disk; a reopened reader has no writer's maps or bytes. */
+    private static final class LocalCompanionObjects implements LegacyMigrationBundle.ImmutableObjects {
+        private static final ProfileRef PROFILE =
+                new ProfileRef(Bytes.utf8("companion-fixture"), 1, bytes(32, 35), ProfileKind.OBJECT_STORE);
+        private final Path root;
+        private final CheckpointManifest legacy;
+        private final List<CheckpointResource> reads = new ArrayList<>();
+
+        LocalCompanionObjects(Path root, CheckpointManifest legacy) {
+            this.root = root;
+            this.legacy = legacy;
+        }
+
+        @Override
+        public void requireReserved(long maximumEncodedBytes, int maximumObjects) {
+            assertTrue(maximumEncodedBytes > 0 && maximumObjects > 0);
+        }
+
+        @Override
+        public CheckpointResource put(
+                LegacyMigrationBundle.Section section, int chunk, boolean manifest, byte[] exact) {
+            final String name = section.name() + (manifest ? "-index-" : "-chunk-") + chunk;
+            final byte[] digest = Bytes.sha256(exact);
+            try {
+                Files.write(root.resolve(name), exact, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+            return new CheckpointResource(
+                    legacy.recoveryLineageId(),
+                    legacy.checkpointId(),
+                    PROFILE,
+                    Bytes.utf8("fixture"),
+                    Bytes.utf8(name),
+                    digest,
+                    exact.length,
+                    digest);
+        }
+
+        @Override
+        public byte[] readExact(CheckpointResource object, int maximumBytes) {
+            reads.add(object);
+            assertEquals(PROFILE, object.objectStoreProfile());
+            assertArrayEquals(legacy.checkpointId(), object.checkpointId());
+            assertArrayEquals(legacy.recoveryLineageId(), object.recoveryLineageId());
+            assertArrayEquals(object.manifestSha256(), object.immutableVersion());
+            final String name = new String(object.objectKey(), java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue(name.matches("[A-Z]+-(index|chunk)-[0-9]+"));
+            try {
+                final Path file = root.resolve(name);
+                assertTrue(Files.size(file) <= maximumBytes);
+                return Files.readAllBytes(file);
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        }
     }
 
     private static byte[] pauseLane(
