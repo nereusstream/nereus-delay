@@ -5,7 +5,10 @@ import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.byte
 import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.guard;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.adapter.DestinationPublishResult;
 import com.nereusstream.delay.adapter.TargetOrdinaryPublishRequest;
 import com.nereusstream.delay.ownership.TargetChannelControlMutationFactory;
@@ -53,6 +56,7 @@ import com.nereusstream.delay.protocol.ProfileKind;
 import com.nereusstream.delay.protocol.ProfileRef;
 import com.nereusstream.delay.protocol.ProfileSemanticEnvelope;
 import com.nereusstream.delay.protocol.ProtocolTuple;
+import com.nereusstream.delay.protocol.PublishAdmissionBody;
 import com.nereusstream.delay.protocol.PublishEvidence;
 import com.nereusstream.delay.protocol.PublishOutcomeBody;
 import com.nereusstream.delay.protocol.PulsarMetadata;
@@ -176,6 +180,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     private WorkerPublishOutcomeMutationFactory.OutcomeContext authenticatedContext;
     private TargetCheckpointDependencies.AdmissionImage admissionInput;
     private TargetPublishAdmissionVerifier.Authorization admissionAuthorization;
+    private TargetQuotaAttemptBudget admittedBudget;
     private TargetCheckpointDependencies.OutcomeImage outcomeInput;
     private TargetPublishOutcomeVerifier.Authorization outcomeAuthorization;
 
@@ -710,6 +715,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 ApplyStatus.APPLIED, result.applyStatus(), result.stableCode().toString());
         assertEquals(StableCode.OK, result.stableCode());
         assertSystemResult(store, admission, admissionSource);
+        admittedBudget = attemptBudget();
+        assertEquals(TargetQuotaAttemptBudget.Phase.ADMITTED, admittedBudget.phase());
         return currentApplied();
     }
 
@@ -739,11 +746,17 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     WorkerPublishOutcomeMutationFactory.OutcomeContext outcomeContext(
             TargetOrdinaryPublishRequest request, DestinationPublishResult actualResult) {
         requireCurrent(request);
-        assertEquals(DestinationPublishResult.Disposition.PUBLISHED, actualResult.disposition());
-        assertEquals(physical.resource(), actualResult.brokerResource());
-        assertEquals(physical.physicalPartition(), Integer.toUnsignedLong(actualResult.brokerPartition()));
-        assertArrayEquals(request.publication().publishAttemptId(), actualResult.externalDeliveryIdentity());
-        PublishEvidence.decode(actualResult.evidence()).requireOrdinaryTargetPublishedBinding(request.publication());
+        final boolean unknown = actualResult.disposition() == DestinationPublishResult.Disposition.UNKNOWN;
+        if (unknown) {
+            assertTrue(actualResult.evidence() == null || actualResult.evidence().length == 0);
+        } else {
+            assertEquals(DestinationPublishResult.Disposition.PUBLISHED, actualResult.disposition());
+            assertEquals(physical.resource(), actualResult.brokerResource());
+            assertEquals(physical.physicalPartition(), Integer.toUnsignedLong(actualResult.brokerPartition()));
+            assertArrayEquals(request.publication().publishAttemptId(), actualResult.externalDeliveryIdentity());
+            PublishEvidence.decode(actualResult.evidence())
+                    .requireOrdinaryTargetPublishedBinding(request.publication());
+        }
         if (authenticatedResult != null && authenticatedResult != actualResult) {
             throw new IllegalStateException("fixture Outcome replaced its independently authenticated response");
         }
@@ -754,18 +767,22 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                     clock(Math.max(System.currentTimeMillis(), actualResult.brokerPersistenceTimeEpochMs()));
             final long firstAt = body.decisionTime().latestEpochMs();
             final byte[] decision = CanonicalProtobuf.message(out -> {
-                CanonicalProtobuf.uint32(out, 1, 1);
+                CanonicalProtobuf.uint32(out, 1, unknown ? 5 : 1);
                 CanonicalProtobuf.bytes(out, 2, retryPolicy.ref().canonicalBytes());
                 CanonicalProtobuf.uint32(out, 3, body.attemptNo());
                 CanonicalProtobuf.int64(out, 4, firstAt);
                 CanonicalProtobuf.int64(
                         out, 5, Math.min(message().expireAtEpochMs(), firstAt + retryPolicy.maxRetryDurationMs()));
                 CanonicalProtobuf.uint32(out, 7, 1);
-                CanonicalProtobuf.uint32(out, 8, StableCode.OK.wireValue());
+                CanonicalProtobuf.uint32(out, 8, actualResult.stableCode().wireValue());
                 CanonicalProtobuf.uint32(out, 9, RetryJitter.MESSAGE_PUBLISH);
             });
+            final byte[] transfer = unknown
+                    ? new PublishAdmissionBody.ChargeVector(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                            .canonicalBytes()
+                    : body.outcomeTransfer();
             authenticatedContext = new WorkerPublishOutcomeMutationFactory.OutcomeContext(
-                    fixture.sourceRetryUntil, 0, body.outcomeTransfer(), observed, decision);
+                    fixture.sourceRetryUntil, unknown ? 4 : 0, transfer, observed, decision);
         }
         return authenticatedContext;
     }
@@ -775,7 +792,17 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             throw new IllegalStateException("Outcome requires its one actual authenticated SDK result/context");
         }
         final var body = PublishOutcomeBody.decode(signed.canonicalBody());
-        assertArrayEquals(actualResult.evidence(), body.evidence());
+        final boolean unknown = actualResult.disposition() == DestinationPublishResult.Disposition.UNKNOWN;
+        if (unknown) {
+            assertTrue(actualResult.evidence() == null || actualResult.evidence().length == 0);
+            assertEquals(0, body.evidence().length);
+            assertEquals(3, body.sideEffect());
+            assertEquals(4, body.disposition());
+            assertEquals(5, body.retryDecision().kind());
+            assertFalse(body.retryDecision().hasNextRetryAt());
+        } else {
+            assertArrayEquals(actualResult.evidence(), body.evidence());
+        }
         assertArrayEquals(authenticatedContext.transfer(), body.transfer());
         assertArrayEquals(
                 authenticatedContext.retryDecision(), body.retryDecision().canonicalBytes());
@@ -798,14 +825,17 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 ENQUEUE_AGE_MS,
                 (s, w, p, evidence) -> originalObservation.equals(evidence) && originalOutcomeSource.equals(p),
                 new TargetPublishOutcomeVerifier.RetryContext(originalAdmission, originalAdmission, retryPolicy),
-                new TargetPublishOutcomeVerifier.EvidenceContext(
-                        originalAdmission, (publication, evidence, admissionAt, outcomeAt) -> {
-                            assertArrayEquals(originalPublication.canonicalBytes(), publication.canonicalBytes());
-                            assertArrayEquals(actualResult.evidence(), evidence.canonicalBytes());
-                            assertEquals(originalAdmissionSource, admissionAt);
-                            assertEquals(originalOutcomeSource, outcomeAt);
-                            evidence.requireOrdinaryTargetPublishedBinding(publication);
-                        }));
+                unknown
+                        ? null
+                        : new TargetPublishOutcomeVerifier.EvidenceContext(
+                                originalAdmission, (publication, evidence, admissionAt, outcomeAt) -> {
+                                    assertArrayEquals(
+                                            originalPublication.canonicalBytes(), publication.canonicalBytes());
+                                    assertArrayEquals(actualResult.evidence(), evidence.canonicalBytes());
+                                    assertEquals(originalAdmissionSource, admissionAt);
+                                    assertEquals(originalOutcomeSource, outcomeAt);
+                                    evidence.requireOrdinaryTargetPublishedBinding(publication);
+                                }));
         final var outcomes = new TargetPublishOutcomeStore(backend, fixture.scope, fixture.lineage, 16, 1, 1);
         final var result = outcomes.commit(
                 outcomes.prepareFirst(budget(), signed, outcomeSource, (scope, writer, image, at) -> {
@@ -814,8 +844,12 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 }),
                 (a, b, c) -> guard());
         assertEquals(ApplyStatus.APPLIED, result.applyStatus());
-        assertEquals(StableCode.OK, result.stableCode());
-        assertPublished();
+        assertEquals(actualResult.stableCode(), result.stableCode());
+        if (unknown) {
+            assertUnknown();
+        } else {
+            assertPublished();
+        }
         return result;
     }
 
@@ -833,6 +867,46 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         assertEquals(0, budget.effectiveCharge().amount(CapacityDimension.INFLIGHT_MESSAGES));
         assertEquals(outcomeSource, store.appliedShardLogPosition());
         assertSystemResult(store, outcome, outcomeSource);
+    }
+
+    void assertUnknown() {
+        assertEquals(DestinationPublishResult.Disposition.UNKNOWN, authenticatedResult.disposition());
+        final var admitted =
+                com.nereusstream.delay.protocol.TargetPublishAdmissionBody.decode(admission.canonicalBody());
+        final var body = PublishOutcomeBody.decode(outcome.canonicalBody());
+        assertEquals(3, body.sideEffect());
+        assertEquals(4, body.disposition());
+        assertEquals(authenticatedResult.stableCode(), body.stableCode());
+        assertEquals(0, body.evidence().length);
+        assertTrue(body.retryDecision().hasFullShape());
+        assertEquals(5, body.retryDecision().kind());
+        assertFalse(body.retryDecision().hasNextRetryAt());
+        assertEquals(GenerationAggregateState.UNCERTAIN, message().aggregateState());
+        assertEquals(CurrentSendWorkKind.NONE, message().runtime().currentWorkKind());
+        assertEquals(
+                List.of(admitted.obligation().uncertain()), message().runtime().attemptObligations());
+        final var budget = attemptBudget();
+        assertEquals(TargetQuotaAttemptBudget.Phase.UNKNOWN, budget.phase());
+        assertEquals(admittedBudget.commitment(), budget.commitment());
+        assertEquals(admittedBudget.allocated(), budget.allocated());
+        assertEquals(admittedBudget.effectiveCharge(), budget.effectiveCharge());
+        assertEquals(1, budget.effectiveCharge().amount(CapacityDimension.INFLIGHT_MESSAGES));
+        assertEquals(
+                admittedBudget.executionBytes(), budget.effectiveCharge().amount(CapacityDimension.INFLIGHT_BYTES));
+        assertNull(budget.resolvedAt());
+        assertNull(budget.floorDigest());
+        assertEquals(outcomeSource, budget.mutation().source());
+        assertEquals(outcomeSource, store.appliedShardLogPosition());
+        assertSystemResult(store, outcome, outcomeSource, authenticatedResult.stableCode());
+    }
+
+    private TargetQuotaAttemptBudget attemptBudget() {
+        final byte[] key = Bytes.concat(
+                new byte[] {TargetKeyCodec.QUOTA_ATTEMPT_BUDGET_TAG, TargetKeyCodec.KEY_FORMAT},
+                currentPublication().publishAttemptId());
+        return TargetQuotaAttemptBudget.decode(
+                TargetValueEnvelope.decode(store.get(ColumnFamily.META, key), TargetQuotaAttemptBudget.VALUE_TYPE)
+                        .payload());
     }
 
     private com.nereusstream.delay.protocol.TargetOrdinaryPublicationBinding currentPublication() {
@@ -882,6 +956,11 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     }
 
     private static void assertSystemResult(ShardStore store, SystemMutation image, KafkaSourcePosition source) {
+        assertSystemResult(store, image, source, StableCode.OK);
+    }
+
+    private static void assertSystemResult(
+            ShardStore store, SystemMutation image, KafkaSourcePosition source, StableCode code) {
         final var first = result(
                 store,
                 Bytes.concat(
@@ -893,9 +972,11 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                         new byte[] {TargetKeyCodec.RESULT_POSITION_TAG, TargetKeyCodec.KEY_FORMAT},
                         source.canonicalBytes()));
         position.requireFirst(first);
+        assertEquals(TargetResultRecord.Kind.SYSTEM, first.kind());
+        assertEquals(TargetResultRecord.Kind.POSITION_SYSTEM, position.kind());
         final var actual = SystemMutationResult.decode(first.typedPayload());
         assertEquals(ApplyStatus.APPLIED, actual.applyStatus());
-        assertEquals(StableCode.OK, actual.stableCode());
+        assertEquals(code, actual.stableCode());
         assertArrayEquals(image.mutationHash(), actual.mutationHash());
         assertArrayEquals(source.canonicalBytes(), actual.appliedSourcePosition());
     }

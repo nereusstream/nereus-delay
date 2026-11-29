@@ -31,6 +31,7 @@ target_worker_source_only="${NEREUS_DELAY_PULSAR_TARGET_WORKER_SOURCE_ONLY:-0}"
 target_journal_only="${NEREUS_DELAY_PULSAR_TARGET_JOURNAL_ONLY:-0}"
 target_baseline_publication_only="${NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY:-0}"
 target_managed_completion_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_COMPLETION_ONLY:-0}"
+target_managed_unknown_only="${NEREUS_DELAY_PULSAR_TARGET_MANAGED_UNKNOWN_ONLY:-0}"
 oxia_checkout="${NEREUS_DELAY_OXIA_CHECKOUT:-${delay_dir}/../oxia}"
 compose_project="nereus-delay-pulsar-e2e-$(date +%s)-$$"
 oxia_project="nereus-delay-pulsar-oxia-e2e-${compose_project#nereus-delay-pulsar-e2e-}"
@@ -186,11 +187,16 @@ if [[ "${target_managed_completion_only}" != "0" && "${target_managed_completion
   echo "NEREUS_DELAY_PULSAR_TARGET_MANAGED_COMPLETION_ONLY must be 0 or 1" >&2
   exit 1
 fi
-if [[ "${target_baseline_publication_only}" == "1" && "${target_managed_completion_only}" == "1" ]]; then
-  echo "Target BASELINE publication and Managed completion modes are mutually exclusive" >&2
+if [[ "${target_managed_unknown_only}" != "0" && "${target_managed_unknown_only}" != "1" ]]; then
+  echo "NEREUS_DELAY_PULSAR_TARGET_MANAGED_UNKNOWN_ONLY must be 0 or 1" >&2
   exit 1
 fi
-if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completion_only}" == "1" ]]; then
+if (( target_baseline_publication_only + target_managed_completion_only + target_managed_unknown_only > 1 )); then
+  echo "Target publication modes are mutually exclusive" >&2
+  exit 1
+fi
+if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completion_only}" == "1" \
+    || "${target_managed_unknown_only}" == "1" ]]; then
   for other_mode in "${with_oxia}" "${multi_shard_only}" "${target_worker_source_only}" \
     "${target_journal_only}" "${destination_response_loss}" "${destination_response_loss_only}" \
     "${destination_response_loss_fresh_process}" "${source_ack_response_loss}" \
@@ -364,7 +370,8 @@ wait_for_oxia() {
 }
 
 cd "${delay_dir}"
-if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completion_only}" == "1" ]]; then
+if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completion_only}" == "1" \
+    || "${target_managed_unknown_only}" == "1" ]]; then
   require_baseline_pulsar_artifacts
 else
   require_clean_pulsar_checkout
@@ -388,7 +395,8 @@ export PULSAR_P1_IMAGE="${image}"
 export PULSAR_BROKER_PORT="${broker_port}"
 export PULSAR_WEB_PORT="${web_port}"
 
-if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completion_only}" == "1" ]]; then
+if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completion_only}" == "1" \
+    || "${target_managed_unknown_only}" == "1" ]]; then
   echo "P1 SDK checkout: $(git -C "${pulsar_dir}" rev-parse HEAD)"
   echo "P1 distribution is locked independently by SHA256; SDK HEAD is not server Git attestation."
 else
@@ -408,21 +416,28 @@ echo "Pulsar Worker Oxia authority: ${with_oxia}"
 "${compose[@]}" up -d
 wait_for_service
 
-if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completion_only}" == "1" ]]; then
+if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completion_only}" == "1" \
+    || "${target_managed_unknown_only}" == "1" ]]; then
   target_test_task=testRealPulsarTargetPublication
   target_test_class=com.nereusstream.delay.runtime.TargetBaselinePulsarPublicationRealTest
-  target_tail_test=()
   target_topic_prefix=p1-target-baseline
   if [[ "${target_managed_completion_only}" == "1" ]]; then
     target_test_task=testRealPulsarManagedCompletion
     target_test_class=com.nereusstream.delay.runtime.TargetManagedPulsarCompletionRealTest
-    target_tail_test=(--tests com.nereusstream.delay.transport.PulsarClientArtifactAttemptJournalTailTest)
     target_topic_prefix=p1-target-managed-completion
+  elif [[ "${target_managed_unknown_only}" == "1" ]]; then
+    target_test_task=testRealPulsarManagedUnknown
+    target_test_class=com.nereusstream.delay.runtime.TargetManagedPulsarUnknownRealTest
+    target_topic_prefix=p1-target-managed-unknown
+  fi
+  target_tests=(--tests "${target_test_class}")
+  if [[ "${target_managed_completion_only}" == "1" ]]; then
+    target_tests+=(--tests com.nereusstream.delay.transport.PulsarClientArtifactAttemptJournalTailTest)
   fi
   baseline_target_topic="${PULSAR_DELAY_TARGET_BASELINE_TOPIC:-${target_topic_prefix}-${compose_project##*-}}"
   GRADLE_USER_HOME="${gradle_user_home}" ./gradlew \
     --init-script "${script_dir}/target-baseline-publication.gradle" "${target_test_task}" \
-    --tests "${target_test_class}" "${target_tail_test[@]}" \
+    "${target_tests[@]}" \
     "-PkafkaClientJar=${NEREUS_DELAY_KAFKA_CLIENT_JAR}" \
     "-PkafkaBootstrap=${NEREUS_DELAY_KAFKA_BOOTSTRAP}" \
     "-PkafkaSourceTopic=${NEREUS_DELAY_KAFKA_SOURCE_TOPIC}" \
@@ -432,7 +447,9 @@ if [[ "${target_baseline_publication_only}" == "1" || "${target_managed_completi
     "-PpulsarServiceUrl=${service_url}" "-PpulsarAdminUrl=${admin_url}" \
     "-PpulsarTargetTopic=${baseline_target_topic}" \
     --no-daemon --console=plain --max-workers=1
-  if [[ "${target_managed_completion_only}" == "1" ]]; then
+  if [[ "${target_managed_unknown_only}" == "1" ]]; then
+    echo "Target Managed Pulsar UNKNOWN passed: actual Broker rejection retained conservatively through Source Outcome."
+  elif [[ "${target_managed_completion_only}" == "1" ]]; then
     echo "Target Managed Pulsar completion passed: guarded P1 ACK/Journal, exact Source Outcome handoff retry."
   else
     echo "Target BASELINE Pulsar publication passed: actual Kafka Source Admission, guarded P1 SEND and Source Outcome."

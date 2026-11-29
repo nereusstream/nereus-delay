@@ -40,6 +40,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import org.apache.pulsar.client.api.GuardedConsumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageIdAdv;
@@ -115,6 +116,12 @@ public final class TargetBaselinePulsarBroker implements AutoCloseable {
     /** Observes the real SDK builder call while forwarding every operation to the same original producer. */
     public PinnedPulsarDestinationAdapter adapter(TargetChannelIdentity channel, AtomicInteger sendCalls)
             throws Exception {
+        return adapter(channel, sendCalls, null);
+    }
+
+    /** Observes an original SDK failure without replacing its future, exception, or transport result. */
+    public PinnedPulsarDestinationAdapter adapter(
+            TargetChannelIdentity channel, AtomicInteger sendCalls, Consumer<Throwable> sdkFailure) throws Exception {
         requireOpen();
         if (producerName != null) {
             throw new IllegalStateException("component Target already opened its one original producer");
@@ -131,7 +138,7 @@ public final class TargetBaselinePulsarBroker implements AutoCloseable {
             return new PinnedPulsarDestinationAdapter(
                     resource(),
                     new PulsarClientArtifactDestinationTransport(
-                            sendCalls == null ? producer : countSends(producer, sendCalls),
+                            sendCalls == null ? producer : countSends(producer, sendCalls, sdkFailure),
                             cluster,
                             incarnation,
                             physicalTopic,
@@ -154,14 +161,36 @@ public final class TargetBaselinePulsarBroker implements AutoCloseable {
         assertTrue(JsonParser.parseString(actual.body()).getAsBoolean());
     }
 
+    /** Only this disposable business topic receives the fault policy; Source and Journal retain their limits. */
+    public void limitMessageSize(int maximumBytes) throws Exception {
+        requireOpen();
+        if (maximumBytes <= 0) {
+            throw new IllegalArgumentException("topic message limit must be positive");
+        }
+        final var configured = request(adminPath + "/maxMessageSize", "POST", Integer.toString(maximumBytes));
+        requireStatus(configured, "set this business topic's message limit");
+        for (int attempt = 0; attempt < 60; attempt++) {
+            final var actual = request(adminPath + "/maxMessageSize?applied=true", "GET", "");
+            requireStatus(actual, "read this business topic's applied message limit");
+            final var value = JsonParser.parseString(actual.body());
+            if (!value.isJsonNull() && value.getAsInt() == maximumBytes) {
+                System.out.println("Actual P1 business-topic maxMessageSize=" + maximumBytes + ": " + physicalTopic);
+                return;
+            }
+            TimeUnit.MILLISECONDS.sleep(100);
+        }
+        throw new IllegalStateException("original business-topic message limit did not become effective");
+    }
+
     @SuppressWarnings("unchecked")
-    private static Producer<byte[]> countSends(Producer<byte[]> original, AtomicInteger count) {
+    private static Producer<byte[]> countSends(
+            Producer<byte[]> original, AtomicInteger count, Consumer<Throwable> sdkFailure) {
         return (Producer<byte[]>) Proxy.newProxyInstance(
                 Producer.class.getClassLoader(), new Class<?>[] {Producer.class}, (proxy, method, arguments) -> {
                     try {
                         final Object result = method.invoke(original, arguments);
                         if (method.getName().equals("newMessage") && result instanceof TypedMessageBuilder<?> builder) {
-                            return countBuilder((TypedMessageBuilder<byte[]>) builder, count);
+                            return countBuilder((TypedMessageBuilder<byte[]>) builder, count, sdkFailure);
                         }
                         return result;
                     } catch (InvocationTargetException failure) {
@@ -171,7 +200,8 @@ public final class TargetBaselinePulsarBroker implements AutoCloseable {
     }
 
     @SuppressWarnings("unchecked")
-    private static TypedMessageBuilder<byte[]> countBuilder(TypedMessageBuilder<byte[]> original, AtomicInteger count) {
+    private static TypedMessageBuilder<byte[]> countBuilder(
+            TypedMessageBuilder<byte[]> original, AtomicInteger count, Consumer<Throwable> sdkFailure) {
         return (TypedMessageBuilder<byte[]>) Proxy.newProxyInstance(
                 TypedMessageBuilder.class.getClassLoader(),
                 new Class<?>[] {TypedMessageBuilder.class},
@@ -181,6 +211,15 @@ public final class TargetBaselinePulsarBroker implements AutoCloseable {
                     }
                     try {
                         final Object result = method.invoke(original, arguments);
+                        if (sdkFailure != null
+                                && method.getName().equals("sendAsync")
+                                && result instanceof CompletableFuture<?> future) {
+                            future.whenComplete((ignored, failure) -> {
+                                if (failure != null) {
+                                    sdkFailure.accept(failure);
+                                }
+                            });
+                        }
                         return result == original ? proxy : result;
                     } catch (InvocationTargetException failure) {
                         throw failure.getCause();

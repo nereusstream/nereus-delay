@@ -65,7 +65,8 @@ gradle.projectsEvaluated {
         options.compilerArgs += ['-Xlint:all', '-Werror']
     }
     ['testRealPulsarTargetPublication': 'TargetBaselinePulsarPublicationRealTest',
-     'testRealPulsarManagedCompletion': 'TargetManagedPulsarCompletionRealTest'].each { taskName, testClass ->
+     'testRealPulsarManagedCompletion': 'TargetManagedPulsarCompletionRealTest',
+     'testRealPulsarManagedUnknown': 'TargetManagedPulsarUnknownRealTest'].each { taskName, testClass ->
         p.tasks.register(taskName, Test) {
             dependsOn compilePulsar
             useJUnitPlatform()

@@ -53,6 +53,22 @@ class TargetManagedPulsarCompletionRealTest {
     @Test
     @Tag("real-service")
     void retryCompletionReusesSignedOutcomeWithoutAnotherManagedSend() throws Exception {
+        withManagedState(directory, TargetManagedPulsarCompletionRealTest::exercise);
+    }
+
+    @FunctionalInterface
+    interface ManagedScenario {
+        void run(
+                TargetBaselinePublicationFixture state,
+                TargetBaselineKafkaBroker source,
+                TargetBaselinePulsarBroker target,
+                TargetManagedPulsarJournal journal,
+                ArtifactGenerationSet artifacts,
+                AtomicInteger outcomeAppends)
+                throws Exception;
+    }
+
+    static void withManagedState(Path directory, ManagedScenario scenario) throws Exception {
         TargetBaselinePublicationRealKafkaTest.requireSdk();
         TargetBaselinePulsarPublicationRealTest.requirePulsarSdk();
         final var identity = new TargetProtocolStoreTestFixture();
@@ -92,7 +108,7 @@ class TargetManagedPulsarCompletionRealTest {
                         }
                     },
                     capability)) {
-                exercise(state, source, target, journalResource, artifacts, outcomeAppends);
+                scenario.run(state, source, target, journalResource, artifacts, outcomeAppends);
             }
         }
     }
