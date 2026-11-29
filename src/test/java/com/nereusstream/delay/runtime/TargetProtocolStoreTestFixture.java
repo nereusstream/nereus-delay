@@ -50,8 +50,16 @@ final class TargetProtocolStoreTestFixture {
     final Signed operation;
     final Signed rootOperation;
     final TargetQuotaGrantControlVerifier.Authority rootAuthority;
+    final long registrationRetryUntil;
+    final long sourceRetryUntil;
 
     TargetProtocolStoreTestFixture() throws Exception {
+        this(400, 500);
+    }
+
+    TargetProtocolStoreTestFixture(long registrationRetryUntil, long sourceRetryUntil) throws Exception {
+        this.registrationRetryUntil = registrationRetryUntil;
+        this.sourceRetryUntil = sourceRetryUntil;
         template = TargetQuotaGrantActivation.decode(raw("target.initial.activation"));
         request = template.request();
         origin = (KafkaSourcePosition) template.mutation().source();
@@ -76,19 +84,23 @@ final class TargetProtocolStoreTestFixture {
         snapshotKeys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         actor = new ControlAuthorizationContext(
                 bytes(32, 0xa1), ControlRoleSet.of(ControlRole.PLATFORM_OPERATOR), bytes(32, 0xa2));
-        operation = signed(request, bytes(32, 0x72), actor, keys);
-        rootOperation = signed(rootRequest, bytes(32, 0x70), actor, keys);
+        operation = signed(request, bytes(32, 0x72), actor, keys, registrationRetryUntil, sourceRetryUntil);
+        rootOperation = signed(rootRequest, bytes(32, 0x70), actor, keys, registrationRetryUntil, sourceRetryUntil);
         registrations.register(operation.control());
         registrations.register(rootOperation.control());
         rootAuthority = authority(registrations, keys, actor, earlier, rootRequest, (a, b, c, d) -> {});
     }
 
     TargetControlSnapshotInput snapshot() {
+        return snapshot(earlier);
+    }
+
+    TargetControlSnapshotInput snapshot(KafkaSourcePosition actualRootSource) {
         return TargetControlSnapshotInput.signed(
                 scope,
                 lineage,
                 rootRequest.next().digest(),
-                earlier,
+                actualRootSource,
                 Bytes.sha256(rootOperation.mutation().canonicalEnvelope()),
                 List.of(ProtocolTuple.currentSystemMutation()),
                 List.of(),
@@ -111,6 +123,52 @@ final class TargetProtocolStoreTestFixture {
                         (a, b, c) -> {},
                         snapshot(),
                         (input, control, mutation, at) -> snapshotKeys.getPublic()),
+                (a, b, c) -> guard());
+    }
+
+    TargetStoreBootstrap.Initialized bootstrap(
+            ShardStore store, TargetStoreBackend.WriteLimits limits, KafkaSourcePosition actualRootSource) {
+        final var initial = snapshot(actualRootSource);
+        final var actualAuthority =
+                authority(registrations, keys, actor, actualRootSource, rootRequest, (body, view, at, allocation) -> {
+                    if (!rootRequest.equals(body.request()) || !actualRootSource.equals(at) || allocation != null) {
+                        throw new IllegalStateException("Root fixture changed its exact first Source/grant");
+                    }
+                });
+        return TargetStoreBootstrap.commit(
+                TargetStoreBootstrap.prepareWithControlSnapshot(
+                        store,
+                        scope,
+                        lineage,
+                        limits,
+                        budget(),
+                        rootOperation.control(),
+                        rootOperation.mutation(),
+                        actualRootSource,
+                        actualAuthority,
+                        (metadata, root, complete) -> {
+                            if (!scope.shard().equals(metadata.shardId())
+                                    || !root.scope().equals(scope)
+                                    || complete.quota().counters().mutation().sequence() != 1
+                                    || !actualRootSource.equals(complete.quota()
+                                            .counters()
+                                            .mutation()
+                                            .source())) {
+                                throw new IllegalStateException("Root fixture lost its exact new Store/source batch");
+                            }
+                        },
+                        initial,
+                        (input, control, mutation, at) -> {
+                            if (!initial.equals(input)
+                                    || !actualRootSource.equals(at)
+                                    || !Arrays.equals(
+                                            rootOperation.mutation().canonicalEnvelope(), mutation.canonicalEnvelope())
+                                    || !Arrays.equals(
+                                            rootOperation.control().canonicalBytes(), control.canonicalBytes())) {
+                                throw new IllegalStateException("Root fixture snapshot changed its signed input");
+                            }
+                            return snapshotKeys.getPublic();
+                        }),
                 (a, b, c) -> guard());
     }
 
@@ -139,11 +197,22 @@ final class TargetProtocolStoreTestFixture {
 
     static Signed signed(
             TargetQuotaGrantControlRequest request, byte[] operation, ControlAuthorizationContext actor, KeyPair keys) {
+        return signed(request, operation, actor, keys, 400, 500);
+    }
+
+    static Signed signed(
+            TargetQuotaGrantControlRequest request,
+            byte[] operation,
+            ControlAuthorizationContext actor,
+            KeyPair keys,
+            long registrationRetryUntil,
+            long sourceRetryUntil) {
         final var ref = new ControlRef(
                 operation,
                 PreparedControlOperation.requestHash(request.operationKind(), request.operationRequest()),
                 0);
-        final var body = new TargetQuotaGrantControlBody(request.next().scope().shard(), 500, ref, request);
+        final var body =
+                new TargetQuotaGrantControlBody(request.next().scope().shard(), sourceRetryUntil, ref, request);
         final var mutation = SystemMutation.signed(
                 body.shard(),
                 SystemMutationType.APPLY_SHARD_CONTROL,
@@ -169,7 +238,7 @@ final class TargetProtocolStoreTestFixture {
                         request.operationRequest(),
                         List.of(target),
                         1,
-                        400,
+                        registrationRetryUntil,
                         1,
                         keys.getPrivate()),
                 mutation);

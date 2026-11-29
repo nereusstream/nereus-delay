@@ -35,6 +35,7 @@ k2_failover="${NEREUS_DELAY_KAFKA_K2_FAILOVER:-0}"
 k2_failover_only="${NEREUS_DELAY_KAFKA_K2_FAILOVER_ONLY:-0}"
 k2_response_loss="${NEREUS_DELAY_KAFKA_K2_RESPONSE_LOSS:-0}"
 k2_response_loss_only="${NEREUS_DELAY_KAFKA_K2_RESPONSE_LOSS_ONLY:-0}"
+target_baseline_publication_only="${NEREUS_DELAY_KAFKA_TARGET_BASELINE_PUBLICATION_ONLY:-0}"
 worker_destination_response_loss="${NEREUS_DELAY_KAFKA_WORKER_DESTINATION_RESPONSE_LOSS:-0}"
 worker_destination_response_loss_only="${NEREUS_DELAY_KAFKA_WORKER_DESTINATION_RESPONSE_LOSS_ONLY:-0}"
 source_ack_response_loss="${NEREUS_DELAY_KAFKA_SOURCE_ACK_RESPONSE_LOSS:-0}"
@@ -112,6 +113,10 @@ if [[ "${k2_response_loss}" != "0" && "${k2_response_loss}" != "1" ]]; then
 fi
 if [[ "${k2_response_loss_only}" != "0" && "${k2_response_loss_only}" != "1" ]]; then
   echo "NEREUS_DELAY_KAFKA_K2_RESPONSE_LOSS_ONLY must be 0 or 1" >&2
+  exit 1
+fi
+if [[ "${target_baseline_publication_only}" != "0" && "${target_baseline_publication_only}" != "1" ]]; then
+  echo "NEREUS_DELAY_KAFKA_TARGET_BASELINE_PUBLICATION_ONLY must be 0 or 1" >&2
   exit 1
 fi
 if [[ "${worker_destination_response_loss}" != "0" && "${worker_destination_response_loss}" != "1" ]]; then
@@ -1050,6 +1055,17 @@ fi
 wait_for_broker kafka-1
 wait_for_broker kafka-2
 wait_for_broker kafka-3
+
+if [[ "${target_baseline_publication_only}" == "1" ]]; then
+  GRADLE_USER_HOME="${gradle_user_home}" ./gradlew \
+    --init-script "${script_dir}/target-baseline-publication.gradle" testRealKafkaTargetPublication \
+    "-PkafkaClientJar=${client_jar}" "-PkafkaBootstrap=${bootstrap_all}" \
+    "-PkafkaSourceTopic=${source_topic}-target-baseline-source" \
+    "-PkafkaTargetTopic=${source_topic}-target-baseline-target" \
+    --no-daemon --console=plain --max-workers=1
+  echo "Target BASELINE publication E2E passed: actual Source Admission, guarded SEND and Source Outcome."
+  exit 0
+fi
 
 if [[ "${source_ack_process_crash_only}" == "1" ]]; then
   if [[ "${with_oxia}" == "1" ]]; then

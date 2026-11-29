@@ -1,0 +1,1095 @@
+package com.nereusstream.delay.runtime;
+
+import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.budget;
+import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.bytes;
+import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.guard;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import com.nereusstream.delay.adapter.DestinationPublishResult;
+import com.nereusstream.delay.adapter.TargetOrdinaryPublishRequest;
+import com.nereusstream.delay.ownership.TargetChannelControlMutationFactory;
+import com.nereusstream.delay.ownership.TargetPublishAdmissionMutationFactory;
+import com.nereusstream.delay.ownership.WorkerPublishOutcomeMutationFactory;
+import com.nereusstream.delay.protocol.AdapterKind;
+import com.nereusstream.delay.protocol.AdapterMetadata;
+import com.nereusstream.delay.protocol.ArtifactGenerationSet;
+import com.nereusstream.delay.protocol.AuthorIdentity;
+import com.nereusstream.delay.protocol.Bytes;
+import com.nereusstream.delay.protocol.CanonicalProtobuf;
+import com.nereusstream.delay.protocol.CanonicalScheduleIntent;
+import com.nereusstream.delay.protocol.CanonicalTargetPartition;
+import com.nereusstream.delay.protocol.CapacityDimension;
+import com.nereusstream.delay.protocol.CapacityVector;
+import com.nereusstream.delay.protocol.ChannelKind;
+import com.nereusstream.delay.protocol.ControlAuthor;
+import com.nereusstream.delay.protocol.ControlAuthorizationContext;
+import com.nereusstream.delay.protocol.ControlOperationAuthorization;
+import com.nereusstream.delay.protocol.ControlRef;
+import com.nereusstream.delay.protocol.ControlRole;
+import com.nereusstream.delay.protocol.ControlRoleSet;
+import com.nereusstream.delay.protocol.ControlTargetKind;
+import com.nereusstream.delay.protocol.ControlTargetRef;
+import com.nereusstream.delay.protocol.CredentialBinding;
+import com.nereusstream.delay.protocol.CredentialBindingHead;
+import com.nereusstream.delay.protocol.CredentialBindingProtection;
+import com.nereusstream.delay.protocol.CredentialUseKind;
+import com.nereusstream.delay.protocol.CredentialUseLease;
+import com.nereusstream.delay.protocol.DestinationProfileSemantic;
+import com.nereusstream.delay.protocol.DlqExportMode;
+import com.nereusstream.delay.protocol.KafkaMetadata;
+import com.nereusstream.delay.protocol.KafkaSourcePosition;
+import com.nereusstream.delay.protocol.NativeDeliveryPolicy;
+import com.nereusstream.delay.protocol.OrderingMode;
+import com.nereusstream.delay.protocol.OwnerIdentity;
+import com.nereusstream.delay.protocol.PreparedCommand;
+import com.nereusstream.delay.protocol.PreparedControlOperation;
+import com.nereusstream.delay.protocol.ProfileBindingControlState;
+import com.nereusstream.delay.protocol.ProfileKind;
+import com.nereusstream.delay.protocol.ProfileRef;
+import com.nereusstream.delay.protocol.ProfileSemanticEnvelope;
+import com.nereusstream.delay.protocol.ProtocolTuple;
+import com.nereusstream.delay.protocol.PublishEvidence;
+import com.nereusstream.delay.protocol.PublishOutcomeBody;
+import com.nereusstream.delay.protocol.RetryJitter;
+import com.nereusstream.delay.protocol.RetryPolicyRef;
+import com.nereusstream.delay.protocol.RetryPolicySemantic;
+import com.nereusstream.delay.protocol.ShardSubject;
+import com.nereusstream.delay.protocol.StableCode;
+import com.nereusstream.delay.protocol.SystemMutation;
+import com.nereusstream.delay.protocol.SystemMutationType;
+import com.nereusstream.delay.protocol.TargetChannelControlRequest;
+import com.nereusstream.delay.protocol.TargetChannelIdentity;
+import com.nereusstream.delay.protocol.TargetChannelSlot;
+import com.nereusstream.delay.protocol.TargetControlScope;
+import com.nereusstream.delay.protocol.TargetDispatchCompatibility;
+import com.nereusstream.delay.protocol.TargetMembershipControlBody;
+import com.nereusstream.delay.protocol.TargetMembershipControlRequest;
+import com.nereusstream.delay.protocol.TargetMembershipGrant;
+import com.nereusstream.delay.protocol.TargetMembershipPolicy;
+import com.nereusstream.delay.protocol.TargetPartitionHashInput;
+import com.nereusstream.delay.protocol.TargetPartitionPolicy;
+import com.nereusstream.delay.protocol.TargetQueueState;
+import com.nereusstream.delay.protocol.TargetQuotaAttemptBudget;
+import com.nereusstream.delay.protocol.TargetQuotaGrant;
+import com.nereusstream.delay.protocol.TargetQuotaGrantActivation;
+import com.nereusstream.delay.protocol.TargetQuotaGrantControlRequest;
+import com.nereusstream.delay.protocol.TargetQuotaUsage;
+import com.nereusstream.delay.protocol.TargetScheduleBinding;
+import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
+import com.nereusstream.delay.protocol.UncertainPolicy;
+import com.nereusstream.delay.store.ColumnFamily;
+import com.nereusstream.delay.store.ShardStore;
+import com.nereusstream.delay.store.ShardStoreConfig;
+import com.nereusstream.delay.store.SharedRocksDbResources;
+import com.nereusstream.delay.store.TargetKeyCodec;
+import com.nereusstream.delay.store.TargetStoreBackend;
+import com.nereusstream.delay.store.TargetValueEnvelope;
+import com.nereusstream.delay.store.WorkerRuntimeTestSupport;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.Properties;
+import java.util.Set;
+import java.util.UUID;
+
+/** Shared signed BASELINE Store fixture; all deployment authorities remain explicit test inputs. */
+final class TargetBaselinePublicationFixture implements AutoCloseable {
+    interface Source {
+        KafkaSourcePosition append(SystemMutation mutation) throws Exception;
+
+        KafkaSourcePosition append(PreparedCommand command) throws Exception;
+    }
+
+    private static final long WINDOW_MS = 240_000;
+    private static final long CLOCK_DIVERGENCE_MS = 1_000;
+    private static final long ENQUEUE_AGE_MS = 30_000;
+    private final SharedRocksDbResources resources;
+    private final ShardStore store;
+    private final TargetStoreBackend backend;
+    private final TargetProtocolStoreTestFixture fixture;
+    private final Source source;
+    private final ArtifactGenerationSet artifacts;
+    private final CanonicalTargetPartition physical;
+    private final TargetDispatchCompatibility dispatch;
+    private final TargetControlScope controls;
+    private final ProfileSemanticEnvelope destination;
+    private final ProfileSemanticEnvelope capability;
+    private final OwnerIdentity owner;
+    private final TargetChannelIdentity channel;
+    private final Queue queue;
+    private final KafkaSourcePosition rootSource;
+    private final RetryPolicySemantic retryPolicy = new RetryPolicySemantic(
+            Bytes.utf8("baseline-publication-retry"),
+            1,
+            10,
+            100,
+            3,
+            60_000,
+            UncertainPolicy.HOLD_FOR_EVIDENCE,
+            0,
+            DlqExportMode.NOT_CONFIGURED,
+            0,
+            0,
+            0,
+            0,
+            false,
+            bytes(32, 0xa3));
+    private SystemMutation admission;
+    private KafkaSourcePosition admissionSource;
+    private SystemMutation outcome;
+    private KafkaSourcePosition outcomeSource;
+    private DestinationPublishResult authenticatedResult;
+    private WorkerPublishOutcomeMutationFactory.OutcomeContext authenticatedContext;
+
+    static TargetBaselinePublicationFixture open(
+            Path root, CanonicalTargetPartition physical, ArtifactGenerationSet artifacts, Source source)
+            throws Exception {
+        final long deadline = Math.addExact(System.currentTimeMillis(), WINDOW_MS);
+        final var fixture = new TargetProtocolStoreTestFixture(deadline, deadline);
+        final var config = ShardStoreConfig.defaults(root);
+        final var resources = WorkerRuntimeTestSupport.openWithSyntheticObservation(config);
+        ShardStore store = null;
+        try {
+            store = ShardStore.createTarget(config, fixture.scope.shard(), resources);
+            return new TargetBaselinePublicationFixture(resources, store, fixture, physical, artifacts, source);
+        } catch (Exception | Error failure) {
+            try {
+                if (store != null) {
+                    store.close();
+                }
+            } catch (Exception cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            try {
+                resources.close();
+            } catch (Exception cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
+
+    private TargetBaselinePublicationFixture(
+            SharedRocksDbResources resources,
+            ShardStore store,
+            TargetProtocolStoreTestFixture fixture,
+            CanonicalTargetPartition physical,
+            ArtifactGenerationSet artifacts,
+            Source source)
+            throws Exception {
+        this.resources = resources;
+        this.store = store;
+        this.fixture = fixture;
+        this.physical = physical;
+        this.artifacts = artifacts;
+        this.source = source;
+        final var template =
+                TargetDispatchCompatibility.decode(vector("target-compatibility", "kafka.baseline.dispatch"));
+        dispatch = new TargetDispatchCompatibility(
+                physical.id(),
+                template.authorizationScope(),
+                template.adapterEncodingVersion(),
+                template.capability(),
+                template.targetPrerequisitePolicyDigest(),
+                template.minimumTargetTopicTtlMs(),
+                template.minimumTargetTopicRetentionMs());
+        controls = new TargetControlScope(physical.id(), fixture.scope.shard(), List.of(), List.of());
+        capability = new ProfileSemanticEnvelope(
+                ProfileKind.DELIVERY_CAPABILITY, Bytes.utf8("cap"), 1, dispatch.capability());
+        destination = new ProfileSemanticEnvelope(
+                ProfileKind.DESTINATION,
+                Bytes.utf8("member"),
+                1,
+                new DestinationProfileSemantic(
+                        AdapterKind.KAFKA,
+                        physical.resource(),
+                        (int) physical.physicalPartition() + 1,
+                        TargetPartitionPolicy.EXPLICIT_ONLY,
+                        TargetPartitionHashInput.DELAY_MESSAGE_ID,
+                        List.of((int) physical.physicalPartition()),
+                        capability.ref(),
+                        3,
+                        0,
+                        dispatch.authorizationScope(),
+                        20_000,
+                        10_000,
+                        10_000,
+                        1,
+                        Bytes.utf8("member"),
+                        dispatch.minimumTargetTopicTtlMs(),
+                        dispatch.minimumTargetTopicRetentionMs(),
+                        dispatch.adapterEncodingVersion(),
+                        dispatch.targetPrerequisitePolicyDigest()));
+        final var actor = new ControlAuthorizationContext(
+                fixture.actor.actorIdHash(),
+                ControlRoleSet.of(ControlRole.TENANT_POLICY_ADMINISTRATOR, ControlRole.PLATFORM_OPERATOR),
+                fixture.actor.tenantResourceScopeHash());
+        owner = new OwnerIdentity(bytes(16, 0xd1), bytes(16, 0xd2), 1, bytes(32, 0xd3));
+        rootSource = source.append(fixture.rootOperation.mutation());
+        backend = fixture.bootstrap(store, new TargetStoreBackend.WriteLimits(128, 4 << 20), rootSource)
+                .backend();
+        queue = createQueue(
+                fixture,
+                backend,
+                store,
+                actor,
+                physical,
+                dispatch,
+                controls,
+                destination,
+                capability,
+                source,
+                rootSource,
+                System.currentTimeMillis(),
+                WINDOW_MS,
+                1000,
+                WINDOW_MS,
+                retryPolicy.ref());
+        final var templateChannel = channel(fixture, destination, dispatch, controls, queue.allocation(), 1);
+        final var oldLease = templateChannel.credentialLease();
+        channel = new TargetChannelIdentity(
+                templateChannel.context(),
+                new CredentialUseLease(
+                        destination.ref(),
+                        CredentialUseKind.DESTINATION_CHANNEL,
+                        templateChannel.context().credentialHolderScope(),
+                        oldLease.secretGeneration(),
+                        oldLease.credentialBindingDigest(),
+                        oldLease.resolvedCredentialFingerprintDigest(),
+                        clock(System.currentTimeMillis()),
+                        fixture.sourceRetryUntil,
+                        oldLease.protectionRevision()));
+        final var created = prepare(
+                new TargetChannelControlMutationFactory(1, fixture.keys.getPrivate(), 1, 1 << 20),
+                fixture,
+                actor,
+                TargetChannelControlRequest.create(channel, owner),
+                0x91);
+        final var at = source.append(created.mutation());
+        apply(
+                new TargetChannelControlStore(backend, fixture.scope, fixture.lineage, 16, 1),
+                store,
+                created,
+                at,
+                channelAuthority(fixture, actor, owner, physical, dispatch, controls, destination, rootSource, channel),
+                owner,
+                StableCode.OK,
+                5);
+        requireNewWork(backend, channel, fixture);
+    }
+
+    ShardStore store() {
+        return store;
+    }
+
+    TargetStoreBackend backend() {
+        return backend;
+    }
+
+    TargetProtocolStoreTestFixture fixture() {
+        return fixture;
+    }
+
+    TargetChannelIdentity channel() {
+        return channel;
+    }
+
+    OwnerIdentity owner() {
+        return owner;
+    }
+
+    ArtifactGenerationSet artifacts() {
+        return artifacts;
+    }
+
+    TargetMessageRecord message() {
+        return message(store, queue.command());
+    }
+
+    long deliverAtEpochMs() {
+        return message().deliverAtEpochMs();
+    }
+
+    SystemMutation admission() {
+        return admission;
+    }
+
+    KafkaSourcePosition admissionSource() {
+        return admissionSource;
+    }
+
+    SystemMutation outcome() {
+        return outcome;
+    }
+
+    KafkaSourcePosition outcomeSource() {
+        return outcomeSource;
+    }
+
+    @Override
+    public void close() {
+        try {
+            store.close();
+        } finally {
+            resources.close();
+        }
+    }
+
+    TargetPublishAdmissionStore.Applied admit(long now) throws Exception {
+        if (admission != null) {
+            throw new IllegalStateException("fixture admits its one original message only once");
+        }
+        final var queueState = backend.guardedRead(
+                budget(),
+                reader -> TargetQueueState.decode(TargetValueEnvelope.decode(
+                                reader.get(ColumnFamily.META, TargetKeyCodec.state(physical.id())),
+                                TargetQueueState.VALUE_TYPE)
+                        .payload()),
+                (a, b) -> guard());
+        final var head = queueState.domains().getFirst().ordinaryHead();
+        assertNotNull(head);
+        final var cost = new TargetHeadCostProbe(backend, fixture.scope, 1).probe(budget(), head, (a, b) -> guard());
+        final var priorSource = store.appliedShardLogPosition();
+        final var claims = new TargetClaimStore(backend, fixture.scope, fixture.lineage, 1, (kind, delta) -> {
+            assertEquals(TargetQuotaDelta.LocalClaimKind.CLAIM, kind);
+            assertEquals(priorSource, delta.mutation().source());
+            if (!delta.mutation().isLocalClaim()) {
+                throw new IllegalStateException("Claim must retain the original Source frontier");
+            }
+        });
+        final var claim =
+                claims.prepareClaim(budget(), head, owner, now, now + 30_000, cost.executionBytes(), bytes(32, 0x95));
+        claims.commit(claim, (a, b, c) -> guard());
+        assertEquals(CurrentSendWorkKind.CLAIMED, message().runtime().currentWorkKind());
+        final long[] reserve = new long[CapacityDimension.COUNT];
+        reserve[CapacityDimension.RESULT_BYTES.wireValue() - 1] = 64 << 10;
+        final var admissions = admissions();
+        final var time = clock(now);
+        final var body = admissions.prepareBody(
+                budget(),
+                claim.claim(),
+                channel,
+                capability.ref(),
+                artifacts.setDigest(),
+                fixture.sourceRetryUntil,
+                new CapacityVector(reserve),
+                CapacityVector.empty(),
+                time,
+                null,
+                (a, b) -> guard());
+        admission = new TargetPublishAdmissionMutationFactory(1, fixture.keys.getPrivate(), 1 << 20).sign(body);
+        admissionSource = source.append(admission);
+        final var result = admissions.commit(
+                admissions.prepareFirst(budget(), admission, admissionSource, (scope, writer, image, at) -> {
+                    requireWriter(scope, writer, image, admission, at, admissionSource);
+                    return new TargetPublishAdmissionVerifier.Authorization(
+                            fixture.keys.getPublic(),
+                            ProtocolTuple.targetMaterializedPublishAdmission(),
+                            1,
+                            CLOCK_DIVERGENCE_MS,
+                            ENQUEUE_AGE_MS,
+                            (s, w, p, evidence) -> time.equals(evidence) && admissionSource.equals(p),
+                            (actual, p) -> {
+                                assertArrayEquals(body.canonicalBytes(), actual.canonicalBytes());
+                                assertEquals(admissionSource, p);
+                                actual.channel().requireExactFrozenIdentity(channel);
+                                assertArrayEquals(
+                                        artifacts.setDigest(),
+                                        actual.publication().artifactGenerationSetDigest());
+                                assertEquals(physical, actual.publication().physical());
+                            });
+                }),
+                (a, b, c) -> guard());
+        assertEquals(
+                ApplyStatus.APPLIED, result.applyStatus(), result.stableCode().toString());
+        assertEquals(StableCode.OK, result.stableCode());
+        assertSystemResult(store, admission, admissionSource);
+        return currentApplied();
+    }
+
+    TargetPublishAdmissionStore.Applied currentApplied() {
+        if (admission == null) {
+            throw new IllegalStateException("fixture has no actual Admission");
+        }
+        return admissions().readApplied(budget(), admission, (a, b) -> guard());
+    }
+
+    void requireCurrent(TargetOrdinaryPublishRequest request) {
+        if (request.artifacts() != artifacts) {
+            throw new IllegalStateException("fixture lost its original Artifact object");
+        }
+        request.applied().requireSame(currentApplied());
+        backend.guardedRead(
+                budget(),
+                reader -> {
+                    final var slot = TargetChannelControlVerifier.readSlot(reader, channel, fixture.lineage);
+                    assertNotNull(slot);
+                    slot.requireNewWork(request.publication().channel());
+                    return slot;
+                },
+                (a, b) -> guard());
+    }
+
+    WorkerPublishOutcomeMutationFactory.OutcomeContext outcomeContext(
+            TargetOrdinaryPublishRequest request, DestinationPublishResult actualResult) {
+        requireCurrent(request);
+        assertEquals(DestinationPublishResult.Disposition.PUBLISHED, actualResult.disposition());
+        assertEquals(physical.resource(), actualResult.brokerResource());
+        assertEquals(physical.physicalPartition(), Integer.toUnsignedLong(actualResult.brokerPartition()));
+        assertArrayEquals(request.publication().publishAttemptId(), actualResult.externalDeliveryIdentity());
+        PublishEvidence.decode(actualResult.evidence()).requireOrdinaryTargetPublishedBinding(request.publication());
+        if (authenticatedResult != null && authenticatedResult != actualResult) {
+            throw new IllegalStateException("fixture Outcome replaced its independently authenticated response");
+        }
+        authenticatedResult = actualResult;
+        if (authenticatedContext == null) {
+            final var body = request.applied().body();
+            final var observed =
+                    clock(Math.max(System.currentTimeMillis(), actualResult.brokerPersistenceTimeEpochMs()));
+            final long firstAt = body.decisionTime().latestEpochMs();
+            final byte[] decision = CanonicalProtobuf.message(out -> {
+                CanonicalProtobuf.uint32(out, 1, 1);
+                CanonicalProtobuf.bytes(out, 2, retryPolicy.ref().canonicalBytes());
+                CanonicalProtobuf.uint32(out, 3, body.attemptNo());
+                CanonicalProtobuf.int64(out, 4, firstAt);
+                CanonicalProtobuf.int64(
+                        out, 5, Math.min(message().expireAtEpochMs(), firstAt + retryPolicy.maxRetryDurationMs()));
+                CanonicalProtobuf.uint32(out, 7, 1);
+                CanonicalProtobuf.uint32(out, 8, StableCode.OK.wireValue());
+                CanonicalProtobuf.uint32(out, 9, RetryJitter.MESSAGE_PUBLISH);
+            });
+            authenticatedContext = new WorkerPublishOutcomeMutationFactory.OutcomeContext(
+                    fixture.sourceRetryUntil, 0, body.outcomeTransfer(), observed, decision);
+        }
+        return authenticatedContext;
+    }
+
+    SystemMutationResult applyOutcome(SystemMutation signed, DestinationPublishResult actualResult) throws Exception {
+        if (actualResult != authenticatedResult || authenticatedContext == null || outcome != null) {
+            throw new IllegalStateException("Outcome requires its one actual authenticated SDK result/context");
+        }
+        final var body = PublishOutcomeBody.decode(signed.canonicalBody());
+        assertArrayEquals(actualResult.evidence(), body.evidence());
+        assertArrayEquals(authenticatedContext.transfer(), body.transfer());
+        assertArrayEquals(
+                authenticatedContext.retryDecision(), body.retryDecision().canonicalBytes());
+        assertEquals(authenticatedContext.observedAt(), body.observedAt());
+        assertArrayEquals(currentApplied().body().publishAttemptId(), body.publishAttemptId());
+        outcome = signed;
+        outcomeSource = source.append(signed);
+        final var outcomes = new TargetPublishOutcomeStore(backend, fixture.scope, fixture.lineage, 16, 1, 1);
+        final var result = outcomes.commit(
+                outcomes.prepareFirst(budget(), signed, outcomeSource, (scope, writer, image, at) -> {
+                    requireWriter(scope, writer, image, signed, at, outcomeSource);
+                    return new TargetPublishOutcomeVerifier.Authorization(
+                            fixture.keys.getPublic(),
+                            ProtocolTuple.currentSystemMutation(),
+                            owner,
+                            1,
+                            CLOCK_DIVERGENCE_MS,
+                            ENQUEUE_AGE_MS,
+                            (s, w, p, evidence) ->
+                                    authenticatedContext.observedAt().equals(evidence) && outcomeSource.equals(p),
+                            new TargetPublishOutcomeVerifier.RetryContext(admission, admission, retryPolicy),
+                            new TargetPublishOutcomeVerifier.EvidenceContext(
+                                    admission, (publication, evidence, admissionAt, outcomeAt) -> {
+                                        assertArrayEquals(
+                                                currentPublication().canonicalBytes(), publication.canonicalBytes());
+                                        assertArrayEquals(actualResult.evidence(), evidence.canonicalBytes());
+                                        assertEquals(admissionSource, admissionAt);
+                                        assertEquals(outcomeSource, outcomeAt);
+                                        evidence.requireOrdinaryTargetPublishedBinding(publication);
+                                    }));
+                }),
+                (a, b, c) -> guard());
+        assertEquals(ApplyStatus.APPLIED, result.applyStatus());
+        assertEquals(StableCode.OK, result.stableCode());
+        assertPublished();
+        return result;
+    }
+
+    void assertPublished() {
+        assertEquals(GenerationAggregateState.PUBLISHED, message().aggregateState());
+        assertEquals(CurrentSendWorkKind.NONE, message().runtime().currentWorkKind());
+        assertEquals(List.of(), message().runtime().attemptObligations());
+        final byte[] key = Bytes.concat(
+                new byte[] {TargetKeyCodec.QUOTA_ATTEMPT_BUDGET_TAG, TargetKeyCodec.KEY_FORMAT},
+                currentPublication().publishAttemptId());
+        final var budget = TargetQuotaAttemptBudget.decode(
+                TargetValueEnvelope.decode(store.get(ColumnFamily.META, key), TargetQuotaAttemptBudget.VALUE_TYPE)
+                        .payload());
+        assertEquals(TargetQuotaAttemptBudget.Phase.RESOLVED_AWAITING_FLOOR, budget.phase());
+        assertEquals(0, budget.effectiveCharge().amount(CapacityDimension.INFLIGHT_MESSAGES));
+        assertEquals(outcomeSource, store.appliedShardLogPosition());
+        assertSystemResult(store, outcome, outcomeSource);
+    }
+
+    private com.nereusstream.delay.protocol.TargetOrdinaryPublicationBinding currentPublication() {
+        return com.nereusstream.delay.protocol.TargetPublishAdmissionBody.decode(admission.canonicalBody())
+                .publication();
+    }
+
+    private TargetPublishAdmissionStore admissions() {
+        return new TargetPublishAdmissionStore(backend, fixture.scope, fixture.lineage, 16, 1, 1);
+    }
+
+    private void requireWriter(
+            com.nereusstream.delay.protocol.TargetQuotaScope scope,
+            AuthorIdentity writer,
+            SystemMutation actual,
+            SystemMutation expected,
+            com.nereusstream.delay.protocol.SourcePosition at,
+            KafkaSourcePosition expectedAt) {
+        assertEquals(fixture.scope, scope);
+        assertEquals(owner, writer.asOwnerIdentity());
+        assertArrayEquals(expected.canonicalEnvelope(), actual.canonicalEnvelope());
+        assertEquals(expectedAt, at);
+        if (!rootSource.sameSourceIdentity(at) || !actual.verifySignature(fixture.keys.getPublic())) {
+            throw new IllegalStateException("fixture writer changed its original Source/key authority");
+        }
+    }
+
+    private static TrustedUtcIntervalEvidence clock(long now) {
+        return new TrustedUtcIntervalEvidence(
+                now,
+                now + 1,
+                TrustedUtcIntervalEvidence.Source.CERTIFIED_HOST_CLOCK,
+                Bytes.utf8("baseline-publication-fixture-clock"),
+                1,
+                1,
+                1,
+                bytes(32, 0x44),
+                0,
+                null);
+    }
+
+    private static TargetMessageRecord message(ShardStore store, PreparedCommand command) {
+        return TargetMessageRecord.decode(TargetValueEnvelope.decode(
+                        store.get(ColumnFamily.ID, TargetKeyCodec.message(command.delayMessageId())),
+                        TargetMessageRecord.VALUE_TYPE)
+                .payload());
+    }
+
+    private static void assertSystemResult(ShardStore store, SystemMutation image, KafkaSourcePosition source) {
+        final var first = result(
+                store,
+                Bytes.concat(
+                        new byte[] {TargetKeyCodec.RESULT_SYSTEM_TAG, TargetKeyCodec.KEY_FORMAT},
+                        image.systemMutationId()));
+        final var position = result(
+                store,
+                Bytes.concat(
+                        new byte[] {TargetKeyCodec.RESULT_POSITION_TAG, TargetKeyCodec.KEY_FORMAT},
+                        source.canonicalBytes()));
+        position.requireFirst(first);
+        final var actual = SystemMutationResult.decode(first.typedPayload());
+        assertEquals(ApplyStatus.APPLIED, actual.applyStatus());
+        assertEquals(StableCode.OK, actual.stableCode());
+        assertArrayEquals(image.mutationHash(), actual.mutationHash());
+        assertArrayEquals(source.canonicalBytes(), actual.appliedSourcePosition());
+    }
+
+    static byte[] createQueue(
+            TargetProtocolStoreTestFixture fixture,
+            TargetStoreBackend backend,
+            ShardStore store,
+            ControlAuthorizationContext actor,
+            CanonicalTargetPartition physical,
+            TargetDispatchCompatibility dispatch,
+            TargetControlScope controls,
+            ProfileSemanticEnvelope destination,
+            ProfileSemanticEnvelope capability)
+            throws Exception {
+        final Source local = new Source() {
+            private long next;
+
+            @Override
+            public KafkaSourcePosition append(SystemMutation mutation) {
+                return source(fixture, next++);
+            }
+
+            @Override
+            public KafkaSourcePosition append(PreparedCommand command) {
+                return source(fixture, next++);
+            }
+        };
+        return createQueue(
+                        fixture,
+                        backend,
+                        store,
+                        actor,
+                        physical,
+                        dispatch,
+                        controls,
+                        destination,
+                        capability,
+                        local,
+                        fixture.earlier,
+                        source(fixture, 2).brokerPersistenceTimeEpochMs(),
+                        1000,
+                        100,
+                        2000,
+                        null)
+                .allocation();
+    }
+
+    record Queue(byte[] allocation, PreparedCommand command, KafkaSourcePosition source) {}
+
+    static Queue createQueue(
+            TargetProtocolStoreTestFixture fixture,
+            TargetStoreBackend backend,
+            ShardStore store,
+            ControlAuthorizationContext actor,
+            CanonicalTargetPartition physical,
+            TargetDispatchCompatibility dispatch,
+            TargetControlScope controls,
+            ProfileSemanticEnvelope destination,
+            ProfileSemanticEnvelope capability,
+            Source source,
+            KafkaSourcePosition rootAt,
+            long time,
+            long commandWindow,
+            long deliverDelay,
+            long lifetime,
+            RetryPolicyRef retry)
+            throws Exception {
+        final var amounts = fixture.rootRequest.next().limit().resources().amounts();
+        Arrays.fill(amounts, 50, 55, 0);
+        final var target = new TargetQuotaGrantControlRequest(
+                new TargetQuotaGrant(
+                        fixture.scope.forTarget(physical.id()),
+                        bytes(32, 0x81),
+                        1,
+                        fixture.rootRequest.next().accounting(),
+                        new TargetQuotaUsage(new CapacityVector(amounts), 1, 64, 64, 64),
+                        fixture.rootRequest.next().tenantPolicyVersion(),
+                        fixture.rootRequest.next().tenantPolicyHash()),
+                null,
+                null);
+        final var signedTarget = TargetProtocolStoreTestFixture.signed(
+                target, bytes(32, 0x82), actor, fixture.keys, fixture.registrationRetryUntil, fixture.sourceRetryUntil);
+        fixture.registrations.register(signedTarget.control());
+        final var targetAt = source.append(signedTarget.mutation());
+        final var grants = new TargetQuotaGrantStore(backend, fixture.scope, fixture.lineage, 16, 1);
+        final var grantAuthority = TargetProtocolStoreTestFixture.authority(
+                fixture.registrations, fixture.keys, actor, targetAt, target, (body, view, at, allocation) -> {
+                    assertEquals(target, body.request());
+                    assertEquals(targetAt, at);
+                    assertNotNull(allocation);
+                    assertEquals(physical.id(), allocation.identity().target());
+                });
+        assertEquals(
+                StableCode.OK,
+                grants.commit(
+                                grants.prepareFirst(
+                                        budget(),
+                                        signedTarget.control(),
+                                        signedTarget.mutation(),
+                                        targetAt,
+                                        grantAuthority),
+                                (a, b, c) -> guard())
+                        .stableCode());
+        final var policy = new TargetMembershipPolicy(
+                fixture.scope.tenantScope(),
+                destination.ref(),
+                dispatch.digest(),
+                dispatch,
+                controls,
+                actor.tenantResourceScopeHash());
+        final byte[] operation = bytes(32, 0x83);
+        final byte[] registration = TargetMembershipGrant.prepareRegistration(
+                fixture.scope.tenantScope(),
+                destination.ref(),
+                dispatch,
+                dispatch,
+                controls,
+                policy.digest(),
+                operation);
+        final var request = TargetMembershipControlRequest.issue(policy, registration);
+        final var signed = signMembership(fixture, request, operation, actor);
+        fixture.registrations.register(signed.control());
+        final var memberAt = source.append(signed.mutation());
+        final var memberships = new TargetMembershipControlStore(backend, fixture.scope, fixture.lineage, 16, 1);
+        final var authority = new TargetMembershipControlVerifier.Authority(
+                fixture.registrations,
+                (ref, at, kind) -> {
+                    assertArrayEquals(policy.digest(), ref);
+                    assertEquals(memberAt, at);
+                    assertEquals(request.operationKind(), kind);
+                    return policy;
+                },
+                (version, at) -> version == 1 && memberAt.equals(at) ? fixture.keys.getPublic() : null,
+                profiles(destination, capability),
+                actor,
+                prepared -> request.operationRequest().equals(prepared.request()));
+        assertEquals(
+                StableCode.OK,
+                memberships
+                        .commit(
+                                memberships.prepareFirst(
+                                        budget(), signed.control(), signed.mutation(), memberAt, physical, authority),
+                                (a, b, c) -> guard())
+                        .stableCode());
+        final var membership = TargetMembershipGrant.fromRegistration(
+                registration, signed.mutation().mutationHash(), memberAt);
+        final byte[] activationKey = Bytes.concat(
+                new byte[] {TargetKeyCodec.QUOTA_GRANT_ACTIVATION_TAG, TargetKeyCodec.KEY_FORMAT},
+                target.next().scope().keySuffix());
+        final var activation = TargetQuotaGrantActivation.decode(TargetValueEnvelope.decode(
+                        store.get(ColumnFamily.META, activationKey), TargetQuotaGrantActivation.VALUE_TYPE)
+                .payload());
+        final byte[] allocation = activation.allocation().identity().accountingIncarnation();
+        final var profiles = ProfileBindingControlState.empty()
+                .activate(destination.ref(), rootAt)
+                .activate(capability.ref(), memberAt);
+        final var sample = TargetScheduleBinding.decode(vector("target-binding-channel", "binding.best"))
+                .intent();
+        final var intent = CanonicalScheduleIntent.create(
+                destination.ref(),
+                retry == null ? sample.retryPolicy() : retry,
+                time + deliverDelay,
+                time + lifetime,
+                sample.deliveryMode(),
+                OrderingMode.BEST_EFFORT,
+                sample.orderingKey(),
+                bytes(4, 0x31),
+                null,
+                AdapterMetadata.kafka(new KafkaMetadata(null, List.of())),
+                null,
+                null,
+                NativeDeliveryPolicy.FORBID);
+        final var command = PreparedCommand.schedule(
+                fixture.scope.shard(),
+                new UUID((time << 16) | 0x7001L, 0x8000000000000001L),
+                new UUID((time << 16) | 0x7002L, 0x8000000000000002L),
+                intent,
+                time + commandWindow);
+        final var scheduleAt = source.append(command);
+        final var commands = new TargetCommandStore(backend, fixture.scope, fixture.lineage, 16, 1);
+        final var commandPolicy = new TargetCommandStore.Policy(
+                fixture.scope,
+                commandWindow,
+                commandWindow,
+                10,
+                Set.of(ProtocolTuple.managedCommand()),
+                new TargetCommandStore.DeliveryWindow(Math.max(100_000, lifetime), 1, Math.max(100_000, lifetime)));
+        assertEquals(
+                StableCode.SCHEDULED,
+                commands.commit(
+                                commands.prepareFirst(
+                                        budget(),
+                                        command,
+                                        scheduleAt,
+                                        commandPolicy,
+                                        (reader, binding, position) -> false,
+                                        (reader, binding) -> Optional.empty(),
+                                        (incoming, at) -> new TargetCommandStore.ScheduleAdmission(
+                                                StableCode.OK,
+                                                new TargetScheduleRegistration.Authority(
+                                                        new TargetScheduleBinding(
+                                                                incoming.delayMessageId(),
+                                                                incoming.type(),
+                                                                incoming.canonicalBody(),
+                                                                at,
+                                                                physical.id(),
+                                                                new TargetKeyCodec.Domain(0, 1),
+                                                                allocation,
+                                                                membership
+                                                                        .required()
+                                                                        .digest(),
+                                                                membership
+                                                                        .offered()
+                                                                        .digest(),
+                                                                membership
+                                                                        .controls()
+                                                                        .digest(),
+                                                                membership.digest(),
+                                                                null,
+                                                                null),
+                                                        physical,
+                                                        destination,
+                                                        capability,
+                                                        profiles,
+                                                        0),
+                                                TargetOrderState.OrderingContract.ADMISSION_WATERMARK),
+                                        (binding, at) -> {
+                                            throw new AssertionError("inline Schedule cannot resolve payload proof");
+                                        }),
+                                (a, b, c) -> guard())
+                        .stableCode());
+        assertEquals(scheduleAt, store.appliedShardLogPosition());
+        assertEquals(4, store.shardMutationSequence());
+        return new Queue(allocation, command, scheduleAt);
+    }
+
+    static TargetProtocolStoreTestFixture.Signed signMembership(
+            TargetProtocolStoreTestFixture fixture,
+            TargetMembershipControlRequest request,
+            byte[] operation,
+            ControlAuthorizationContext actor) {
+        final var body = new TargetMembershipControlBody(
+                fixture.scope.shard(),
+                fixture.sourceRetryUntil,
+                new ControlRef(
+                        operation,
+                        PreparedControlOperation.requestHash(request.operationKind(), request.operationRequest()),
+                        0),
+                request);
+        final var mutation = SystemMutation.signed(
+                body.shard(),
+                SystemMutationType.APPLY_SHARD_CONTROL,
+                body.retryUntil(),
+                body.logicalIdentity(),
+                body.canonicalBytes(),
+                AuthorIdentity.control(actor.actorIdHash(), actor.roleSet().digest(), actor.tenantResourceScopeHash())
+                        .canonicalBytes(),
+                1,
+                fixture.keys.getPrivate());
+        final var control = PreparedControlOperation.prepare(
+                operation,
+                request.operationKind(),
+                new ControlAuthor(actor.actorIdHash(), actor.roleSet().digest(), actor.tenantResourceScopeHash()),
+                request.operationRequest(),
+                List.of(new ControlTargetRef(
+                        0,
+                        ControlTargetKind.SHARD,
+                        new ShardSubject(body.shard()),
+                        mutation.systemMutationId(),
+                        mutation.mutationHash())),
+                1,
+                fixture.registrationRetryUntil,
+                1,
+                fixture.keys.getPrivate());
+        return new TargetProtocolStoreTestFixture.Signed(control, mutation);
+    }
+
+    static TargetChannelIdentity channel(
+            TargetProtocolStoreTestFixture fixture,
+            ProfileSemanticEnvelope destination,
+            TargetDispatchCompatibility dispatch,
+            TargetControlScope controls,
+            byte[] allocation,
+            long generation)
+            throws Exception {
+        final var template = TargetChannelIdentity.decode(vector("target-binding-channel", "channel.kafka.baseline"));
+        final var context = new TargetChannelIdentity.Context(
+                fixture.scope.shard(),
+                dispatch.target(),
+                new TargetKeyCodec.Domain(0, 1),
+                allocation,
+                dispatch.digest(),
+                controls.digest(),
+                ChannelKind.BASELINE_PRODUCER,
+                0,
+                generation,
+                null,
+                template.context().resourceGuardAttestationDigest());
+        final var lease = template.credentialLease();
+        return new TargetChannelIdentity(
+                context,
+                new CredentialUseLease(
+                        destination.ref(),
+                        CredentialUseKind.DESTINATION_CHANNEL,
+                        context.credentialHolderScope(),
+                        lease.secretGeneration(),
+                        lease.credentialBindingDigest(),
+                        lease.resolvedCredentialFingerprintDigest(),
+                        lease.issuedAt(),
+                        lease.validUntilEpochMs(),
+                        lease.protectionRevision()));
+    }
+
+    static TargetChannelControlMutationFactory.Prepared prepare(
+            TargetChannelControlMutationFactory factory,
+            TargetProtocolStoreTestFixture fixture,
+            ControlAuthorizationContext actor,
+            TargetChannelControlRequest request,
+            int operation) {
+        final var prepared = factory.prepare(
+                bytes(32, operation),
+                request,
+                actor,
+                scopeProof(fixture),
+                fixture.registrationRetryUntil,
+                fixture.sourceRetryUntil);
+        fixture.registrations.register(prepared.control());
+        return prepared;
+    }
+
+    static ControlOperationAuthorization.TargetScopeProof scopeProof(TargetProtocolStoreTestFixture fixture) {
+        return prepared -> prepared.request().branch() instanceof TargetChannelControlRequest request
+                && request.channel().context().sourceShard().equals(fixture.scope.shard())
+                && Arrays.equals(prepared.author().tenantResourceScopeHash(), fixture.actor.tenantResourceScopeHash())
+                && prepared.targets().size() == 1
+                && new ShardSubject(fixture.scope.shard())
+                        .equals(prepared.targets().getFirst().shard());
+    }
+
+    static TargetChannelControlVerifier.Authority channelAuthority(
+            TargetProtocolStoreTestFixture fixture,
+            ControlAuthorizationContext actor,
+            OwnerIdentity owner,
+            CanonicalTargetPartition physical,
+            TargetDispatchCompatibility dispatch,
+            TargetControlScope controls,
+            ProfileSemanticEnvelope destination,
+            TargetChannelIdentity... authorized) {
+        return channelAuthority(
+                fixture, actor, owner, physical, dispatch, controls, destination, fixture.origin, authorized);
+    }
+
+    static TargetChannelControlVerifier.Authority channelAuthority(
+            TargetProtocolStoreTestFixture fixture,
+            ControlAuthorizationContext actor,
+            OwnerIdentity owner,
+            CanonicalTargetPartition physical,
+            TargetDispatchCompatibility dispatch,
+            TargetControlScope controls,
+            ProfileSemanticEnvelope destination,
+            KafkaSourcePosition originalSource,
+            TargetChannelIdentity... authorized) {
+        return new TargetChannelControlVerifier.Authority(
+                fixture.registrations,
+                (version, at) ->
+                        version == 1 && originalSource.sameSourceIdentity(at) ? fixture.keys.getPublic() : null,
+                actor,
+                scopeProof(fixture),
+                (request, at) -> {
+                    assertEquals(owner, request.owner());
+                    assertEquals(fixture.scope.shard(), at.shardId());
+                    if (Arrays.stream(authorized).noneMatch(request.channel()::equals)) {
+                        throw new IllegalStateException("channel differs from captured fixture material");
+                    }
+                    request.channel().requireProjection(physical, dispatch, controls, destination);
+                    assertArrayEquals(
+                            request.channel().context().credentialHolderScope(),
+                            request.channel().credentialLease().holderScopeDigest());
+                },
+                1,
+                owner);
+    }
+
+    static void apply(
+            TargetChannelControlStore channels,
+            ShardStore store,
+            TargetChannelControlMutationFactory.Prepared operation,
+            KafkaSourcePosition at,
+            TargetChannelControlVerifier.Authority authority,
+            OwnerIdentity owner,
+            StableCode code,
+            long sequence) {
+        final var result = channels.commit(
+                channels.prepareFirst(budget(), operation.control(), operation.mutation(), at, authority, owner),
+                (a, b, c) -> guard());
+        assertEquals(code, result.stableCode());
+        assertEquals(code == StableCode.OK ? ApplyStatus.APPLIED : ApplyStatus.REJECTED, result.applyStatus());
+        assertEquals(sequence, store.shardMutationSequence());
+        assertEquals(at, store.appliedShardLogPosition());
+        assertResult(store, operation, at, code);
+    }
+
+    static void assertResult(
+            ShardStore store,
+            TargetChannelControlMutationFactory.Prepared operation,
+            KafkaSourcePosition at,
+            StableCode code) {
+        final var first = result(
+                store,
+                Bytes.concat(
+                        new byte[] {TargetKeyCodec.RESULT_SYSTEM_TAG, TargetKeyCodec.KEY_FORMAT},
+                        operation.mutation().systemMutationId()));
+        final var position = result(
+                store,
+                Bytes.concat(
+                        new byte[] {TargetKeyCodec.RESULT_POSITION_TAG, TargetKeyCodec.KEY_FORMAT},
+                        at.canonicalBytes()));
+        assertEquals(TargetResultRecord.Kind.SYSTEM, first.kind());
+        assertEquals(TargetResultRecord.Kind.POSITION_SYSTEM, position.kind());
+        position.requireFirst(first);
+        final var outcome = SystemMutationResult.decode(first.typedPayload());
+        assertEquals(code, outcome.stableCode());
+        assertEquals(code == StableCode.OK ? ApplyStatus.APPLIED : ApplyStatus.REJECTED, outcome.applyStatus());
+        assertArrayEquals(operation.mutation().systemMutationId(), outcome.mutationId());
+        assertArrayEquals(operation.mutation().mutationHash(), outcome.mutationHash());
+        assertArrayEquals(at.canonicalBytes(), outcome.appliedSourcePosition());
+        assertEquals(at, first.mutation().source());
+        assertEquals(at, position.mutation().source());
+    }
+
+    static TargetResultRecord result(ShardStore store, byte[] key) {
+        return TargetResultRecord.decode(
+                TargetValueEnvelope.decode(store.get(ColumnFamily.DEDUPE, key), TargetResultRecord.VALUE_TYPE)
+                        .payload());
+    }
+
+    static TargetChannelSlot readSlot(
+            TargetStoreBackend backend, TargetChannelIdentity channel, TargetProtocolStoreTestFixture fixture) {
+        return backend.guardedRead(
+                budget(),
+                reader -> TargetChannelControlVerifier.readSlot(reader, channel, fixture.lineage),
+                (a, b) -> guard());
+    }
+
+    static void requireNewWork(
+            TargetStoreBackend backend, TargetChannelIdentity channel, TargetProtocolStoreTestFixture fixture) {
+        backend.guardedRead(
+                budget(),
+                reader -> {
+                    final var slot = TargetChannelControlVerifier.readSlot(reader, channel, fixture.lineage);
+                    assertNotNull(slot);
+                    slot.requireNewWork(channel);
+                    return slot;
+                },
+                (a, b) -> guard());
+    }
+
+    static int channelSlotCount(ShardStore store) {
+        return store.scan(
+                        ColumnFamily.META,
+                        new byte[] {TargetKeyCodec.CHANNEL_SLOT_TAG},
+                        new byte[] {(byte) (TargetKeyCodec.CHANNEL_SLOT_TAG + 1)},
+                        2)
+                .size();
+    }
+
+    static KafkaSourcePosition source(TargetProtocolStoreTestFixture fixture, long offset) {
+        return TargetProtocolStoreTestFixture.source(
+                fixture.origin, fixture.origin.offset() + offset, fixture.origin.brokerLogAppendTimeEpochMs() + offset);
+    }
+
+    static ProfileCatalog profiles(ProfileSemanticEnvelope destination, ProfileSemanticEnvelope capability) {
+        return new ProfileCatalog() {
+            @Override
+            public ProfileSemanticEnvelope resolve(ProfileRef ref) {
+                return ref.equals(destination.ref()) ? destination : ref.equals(capability.ref()) ? capability : null;
+            }
+
+            @Override
+            public CredentialBinding resolveBinding(ProfileRef ref, long generation) {
+                throw new AssertionError("membership cannot resolve private credentials");
+            }
+
+            @Override
+            public CredentialBindingHead resolveHead(ProfileRef ref) {
+                throw new AssertionError("membership cannot resolve private credentials");
+            }
+
+            @Override
+            public CredentialBindingProtection resolveProtection(ProfileRef ref, long generation) {
+                throw new AssertionError("membership cannot resolve private credentials");
+            }
+        };
+    }
+
+    static byte[] vector(String name, String key) throws Exception {
+        final var values = new Properties();
+        try (var stream =
+                TargetChannelControlStoreTest.class.getResourceAsStream("/ndip3/" + name + "-vectors.properties")) {
+            values.load(stream);
+        }
+        return HexFormat.of().parseHex(values.getProperty(key));
+    }
+}

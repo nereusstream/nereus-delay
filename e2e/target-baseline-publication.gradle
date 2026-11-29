@@ -1,0 +1,38 @@
+// Opt-in integration tests reuse the ordinary test fixtures and the locked real Kafka binding.
+gradle.projectsEvaluated {
+    def p = gradle.rootProject
+    if (p.name != 'nereus-delay') return
+    def kafka = p.findProperty('kafkaClientJar')
+    def classes = p.layout.buildDirectory.dir('classes/java/realKafkaTest')
+    def runtime = p.files(p.sourceSets.test.runtimeClasspath, p.sourceSets.realKafka.output,
+            kafka == null ? p.files() : p.files(kafka))
+    def compilation = p.files(p.sourceSets.test.compileClasspath, p.sourceSets.test.output,
+            p.sourceSets.realKafka.output, kafka == null ? p.files() : p.files(kafka))
+    def compile = p.tasks.register('compileRealKafkaTargetPublicationTest', JavaCompile) {
+        dependsOn p.tasks.named('testClasses'), p.tasks.named('compileRealKafka')
+        source = p.fileTree('src/real-kafka-test/java') { include '**/*.java' }
+        classpath = compilation
+        destinationDirectory = classes
+        options.release = 21
+        options.encoding = 'UTF-8'
+        options.compilerArgs += ['-Xlint:all', '-Werror']
+    }
+    p.tasks.register('testRealKafkaTargetPublication', Test) {
+        dependsOn compile
+        useJUnitPlatform()
+        testClassesDirs = p.files(classes)
+        classpath = p.files(classes, runtime)
+        maxParallelForks = 1
+        outputs.upToDateWhen { false }
+        doFirst {
+            ['kafkaBootstrap', 'kafkaSourceTopic', 'kafkaTargetTopic', 'kafkaClientJar'].each { key ->
+                def value = p.findProperty(key)
+                if (value == null || value.toString().isBlank()) {
+                    throw new GradleException("testRealKafkaTargetPublication requires -P${key}=...")
+                }
+                systemProperty "nereus.delay.${key}", value.toString()
+            }
+        }
+        testLogging { events 'passed', 'failed', 'skipped'; showStandardStreams = true }
+    }
+}

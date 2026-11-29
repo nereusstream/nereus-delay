@@ -1,0 +1,183 @@
+package com.nereusstream.delay.runtime;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import com.nereusstream.delay.adapter.BoundedDestinationPublishAdapter;
+import com.nereusstream.delay.adapter.DestinationPhysicalAdmission;
+import com.nereusstream.delay.adapter.DestinationPublishResult;
+import com.nereusstream.delay.ownership.TargetOrdinaryPublishExecutor;
+import com.nereusstream.delay.ownership.TargetPublishOutcomeMutationFactory;
+import com.nereusstream.delay.ownership.TargetSdkArtifactIdentity;
+import com.nereusstream.delay.protocol.ArtifactGenerationSet;
+import com.nereusstream.delay.protocol.Bytes;
+import com.nereusstream.delay.protocol.KafkaSourcePosition;
+import com.nereusstream.delay.protocol.PayloadForPublish;
+import com.nereusstream.delay.protocol.PreparedCommand;
+import com.nereusstream.delay.protocol.PulsarSourceLock;
+import com.nereusstream.delay.protocol.ResolvedPayload;
+import com.nereusstream.delay.protocol.StableCode;
+import com.nereusstream.delay.protocol.SystemMutation;
+import com.nereusstream.delay.scheduler.WorkClass;
+import com.nereusstream.delay.scheduler.WorkClassExecutionRegistry;
+import com.nereusstream.delay.scheduler.WorkClassPolicy;
+import com.nereusstream.delay.scheduler.WorkClassRuntimeConfig;
+import com.nereusstream.delay.transport.TargetBaselineKafkaBroker;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.EnumMap;
+import java.util.HexFormat;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.kafka.clients.producer.GuardedProducer;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** Actual Source and Target I/O; registration, Owner, clock, capacity, credential and schema grants are test inputs. */
+class TargetBaselinePublicationRealKafkaTest {
+    @TempDir
+    Path directory;
+
+    @Test
+    @Tag("real-service")
+    void sourceAppliedBaselineAdmissionPublishesOnceAndAppliesItsOriginalOutcome() throws Exception {
+        final var identity = new TargetProtocolStoreTestFixture();
+        final byte[] sdk = Bytes.sha256(Files.readAllBytes(Path.of(required("kafkaClientJar"))));
+        TargetSdkArtifactIdentity.requireExact(GuardedProducer.class, sdk);
+        System.out.println("Target BASELINE guarded SDK: " + HexFormat.of().formatHex(sdk) + " from "
+                + GuardedProducer.class.getProtectionDomain().getCodeSource().getLocation());
+        final var artifacts = ArtifactGenerationSet.current(
+                1, PulsarSourceLock.digest(), Bytes.sha256(Bytes.utf8("target-baseline-component-schema-fixture")));
+        try (var broker = new TargetBaselineKafkaBroker(
+                        required("kafkaBootstrap"),
+                        required("kafkaSourceTopic"),
+                        required("kafkaTargetTopic"),
+                        identity.scope.shard());
+                var state = TargetBaselinePublicationFixture.open(
+                        directory, broker.target(), artifacts, new TargetBaselinePublicationFixture.Source() {
+                            @Override
+                            public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
+                                return broker.append(mutation);
+                            }
+
+                            @Override
+                            public KafkaSourcePosition append(PreparedCommand command) throws Exception {
+                                return broker.append(command);
+                            }
+                        })) {
+            final long wait = state.deliverAtEpochMs() - System.currentTimeMillis();
+            if (wait > 0) {
+                if (wait > 5000) {
+                    throw new IllegalStateException("fixture due time exceeds this bounded scenario");
+                }
+                TimeUnit.MILLISECONDS.sleep(wait);
+            }
+            final var applied = state.admit(System.currentTimeMillis());
+            assertEquals(4, applied.body().bodyVersion());
+            assertArrayEquals(
+                    state.admissionSource().canonicalBytes(), applied.source().canonicalBytes());
+            final var io = new ThreadPoolExecutor(
+                    1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4), new ThreadPoolExecutor.AbortPolicy());
+            final var physical = new DestinationPhysicalAdmission(1, 1 << 20);
+            physical.registerTargetCluster(broker.target().resource().kafka().authenticatedClusterId(), 1, 1 << 20);
+            physical.registerTargetChannel(new DestinationPhysicalAdmission.TargetChannelSpec(
+                    state.channel(), broker.target(), 1, 1 << 20, 1, 1 << 20));
+            physical.openTargetReady(state.channel());
+            final var first = new CompletableFuture<SystemMutationResult>();
+            final var result = new AtomicReference<DestinationPublishResult>();
+            try (var bounded = new BoundedDestinationPublishAdapter(
+                    broker.adapter(state.channel()), physical, workClasses(), io)) {
+                final var sender = new TargetOrdinaryPublishExecutor(
+                        bounded,
+                        artifacts,
+                        state::currentApplied,
+                        request -> {
+                            state.requireCurrent(request);
+                            return null;
+                        },
+                        (request, observed) -> {
+                            try {
+                                broker.requirePublished(request, observed);
+                                result.set(observed);
+                                return state.outcomeContext(request, observed);
+                            } catch (Exception failure) {
+                                first.completeExceptionally(failure);
+                                throw new IllegalStateException("actual Target record verification failed", failure);
+                            }
+                        },
+                        new TargetPublishOutcomeMutationFactory(
+                                1, state.fixture().keys.getPrivate()),
+                        mutation -> {
+                            try {
+                                first.complete(state.applyOutcome(mutation, result.get()));
+                            } catch (Exception failure) {
+                                first.completeExceptionally(failure);
+                                throw new IllegalStateException("actual Source Outcome application failed", failure);
+                            }
+                        },
+                        io);
+                final var payload = state.message().inlinePayload();
+                final var submitted = sender.submit(PayloadForPublish.inline(payload), ResolvedPayload.of(payload));
+                final var appliedOutcome = first.get(60, TimeUnit.SECONDS);
+                // The handoff completes its original callback after recording the exact Source first.
+                io.submit(() -> {}).get(10, TimeUnit.SECONDS);
+                assertEquals(ApplyStatus.APPLIED, appliedOutcome.applyStatus());
+                assertEquals(StableCode.OK, appliedOutcome.stableCode());
+                assertTrue(submitted.handedOff());
+                assertNotNull(submitted.mutation().orElseThrow());
+                assertEquals(
+                        DestinationPublishResult.Disposition.PUBLISHED,
+                        submitted.result().orElseThrow().disposition());
+                assertTrue(submitted.failure().isEmpty());
+                state.assertPublished();
+                assertEquals(0, physical.workerSnapshot().activeRequests());
+                assertEquals(0, physical.workerSnapshot().activeBytes());
+                System.out.println("Target BASELINE real Source outcome APPLIED: Admission="
+                        + state.admissionSource().offset() + " Outcome="
+                        + state.outcomeSource().offset()
+                        + "; exact Message/attempt terminal and retained budget verified.");
+            } finally {
+                io.shutdown();
+                if (!io.awaitTermination(30, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("the original bounded completion executor has not exited");
+                }
+            }
+        }
+    }
+
+    private static String required(String key) {
+        final String value = System.getProperty("nereus.delay." + key);
+        if (value == null || value.isBlank()) {
+            throw new IllegalStateException("missing real-service property " + key);
+        }
+        return value;
+    }
+
+    private static WorkClassExecutionRegistry workClasses() {
+        final var policies = new EnumMap<WorkClass, WorkClassPolicy>(WorkClass.class);
+        for (var work : WorkClass.values()) {
+            final boolean protectedClass = work != WorkClass.QUERY && work != WorkClass.CHECKPOINT;
+            policies.put(
+                    work,
+                    new WorkClassPolicy(
+                            1,
+                            2,
+                            2L << 20,
+                            1,
+                            2L << 20,
+                            30_000_000_000L,
+                            protectedClass ? 1 : 0,
+                            protectedClass ? 1 : 0,
+                            work == WorkClass.LEASE_FENCE));
+        }
+        return new WorkClassExecutionRegistry(
+                new WorkClassRuntimeConfig(
+                        policies, TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(60), 16, 4L << 20),
+                System::nanoTime);
+    }
+}

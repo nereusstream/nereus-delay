@@ -1,0 +1,294 @@
+package com.nereusstream.delay.transport;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import com.nereusstream.delay.adapter.DestinationPublishResult;
+import com.nereusstream.delay.adapter.KafkaTargetResource;
+import com.nereusstream.delay.adapter.PinnedKafkaDestinationAdapter;
+import com.nereusstream.delay.adapter.TargetOrdinaryPublishRequest;
+import com.nereusstream.delay.ownership.ShardLogMutationAppender;
+import com.nereusstream.delay.protocol.BrokerResourceIdentity;
+import com.nereusstream.delay.protocol.Bytes;
+import com.nereusstream.delay.protocol.CanonicalProtobuf;
+import com.nereusstream.delay.protocol.CanonicalTargetPartition;
+import com.nereusstream.delay.protocol.CommandCodec;
+import com.nereusstream.delay.protocol.KafkaBrokerResourceIdentity;
+import com.nereusstream.delay.protocol.KafkaSourcePosition;
+import com.nereusstream.delay.protocol.PreparedCommand;
+import com.nereusstream.delay.protocol.PublishEvidence;
+import com.nereusstream.delay.protocol.PublishEvidenceKind;
+import com.nereusstream.delay.protocol.ShardId;
+import com.nereusstream.delay.protocol.SystemMutation;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.AdminClientConfig;
+import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerResourceGuard;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.clients.producer.ProducerResourceGuard;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.header.Header;
+import org.apache.kafka.common.record.TimestampType;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
+
+/** Disposable Broker I/O only; Store/Owner/credential permissions remain explicit integration-test inputs. */
+public final class TargetBaselineKafkaBroker implements AutoCloseable {
+    private final String bootstrap;
+    private final String sourceTopic;
+    private final String targetTopic;
+    private final ShardId shard;
+    private final Admin admin;
+    private final String cluster;
+    private final UUID sourceId;
+    private final UUID targetId;
+    private final KafkaProducer<byte[], byte[]> sourceProducer;
+    private final KafkaClientArtifactShardLogMutationAppender mutations;
+    private long sourceRecords;
+
+    public TargetBaselineKafkaBroker(String bootstrap, String sourceTopic, String targetTopic, ShardId shard)
+            throws Exception {
+        this.bootstrap = bootstrap;
+        this.sourceTopic = sourceTopic;
+        this.targetTopic = targetTopic;
+        this.shard = shard;
+        admin = Admin.create(Map.of(
+                AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
+                bootstrap,
+                AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG,
+                10_000));
+        KafkaProducer<byte[], byte[]> opened = null;
+        try {
+            final var configs = Map.of(
+                    "cleanup.policy", "delete", "message.timestamp.type", "LogAppendTime", "min.insync.replicas", "2");
+            admin.createTopics(List.of(
+                            new NewTopic(sourceTopic, Math.addExact(shard.partition(), 1), (short) 3).configs(configs),
+                            new NewTopic(targetTopic, 1, (short) 3).configs(configs)))
+                    .all()
+                    .get(20, TimeUnit.SECONDS);
+            cluster = admin.describeCluster().clusterId().get(10, TimeUnit.SECONDS);
+            final var topics = admin.describeTopics(List.of(sourceTopic, targetTopic))
+                    .allTopicNames()
+                    .get(10, TimeUnit.SECONDS);
+            sourceId = uuid(topics.get(sourceTopic).topicId());
+            targetId = uuid(topics.get(targetTopic).topicId());
+            opened = producer("target-baseline-source");
+            mutations = new KafkaClientArtifactShardLogMutationAppender(
+                    opened, shard, cluster, sourceTopic, sourceId, Duration.ofSeconds(10));
+            sourceProducer = opened;
+        } catch (Exception | Error failure) {
+            if (opened != null) {
+                try {
+                    KafkaClientArtifactProducerCleanup.close(opened, Duration.ofSeconds(10));
+                } catch (RuntimeException | Error cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            admin.close(Duration.ofSeconds(10));
+            throw failure;
+        }
+    }
+
+    public CanonicalTargetPartition target() {
+        return new CanonicalTargetPartition(
+                BrokerResourceIdentity.kafka(new KafkaBrokerResourceIdentity(cluster, targetId)), 0);
+    }
+
+    public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
+        final var appended = mutations.append(mutation);
+        assertEquals(ShardLogMutationAppender.AppendDisposition.PERSISTED, appended.disposition());
+        final var position = (KafkaSourcePosition) appended.sourcePosition();
+        final var read = read(sourceTopic, sourceId, shard.partition(), position.offset());
+        assertArrayEquals(mutation.encodeFrame(), read.value());
+        final var independent = sourcePosition(read);
+        assertTrue(position.sameSourceIdentity(independent));
+        assertEquals(position.offset(), independent.offset());
+        assertEquals(position.brokerPersistenceTimeEpochMs(), independent.brokerPersistenceTimeEpochMs());
+        if (position.leaderEpoch() != null) {
+            assertEquals(position.leaderEpoch(), independent.leaderEpoch());
+        }
+        sourceRecords++;
+        return independent;
+    }
+
+    public KafkaSourcePosition append(PreparedCommand command) throws Exception {
+        assertEquals(shard, command.shardId());
+        final byte[] frame = CommandCodec.encodeFrame(command);
+        final var guard = new ProducerResourceGuard(cluster, sourceTopic, kafkaUuid(sourceId), shard.partition());
+        final var sent = sourceProducer
+                .sendGuarded(new ProducerRecord<byte[], byte[]>(sourceTopic, shard.partition(), null, frame), guard)
+                .get(10, TimeUnit.SECONDS);
+        assertNotNull(sent.responseEvidence());
+        assertEquals(cluster, sent.responseEvidence().authenticatedClusterId());
+        assertEquals(kafkaUuid(sourceId), sent.responseEvidence().expectedTopicId());
+        assertEquals(sourceTopic, sent.responseEvidence().canonicalTopic());
+        assertEquals(shard.partition(), sent.responseEvidence().partition());
+        assertEquals(0, sent.responseEvidence().errorCode());
+        assertEquals(sourceTopic, sent.recordMetadata().topic());
+        assertEquals(shard.partition(), sent.recordMetadata().partition());
+        assertEquals(
+                sent.responseEvidence().baseOffset() + sent.responseEvidence().selectedBatchRecordIndex(),
+                sent.recordMetadata().offset());
+        assertArrayEquals(Bytes.sha256(frame), sent.responseEvidence().selectedRecordValueSha256());
+        final var read = read(
+                sourceTopic, sourceId, shard.partition(), sent.recordMetadata().offset());
+        assertArrayEquals(frame, read.value());
+        assertEquals(sent.responseEvidence().logAppendTimeMs(), read.timestamp());
+        sourceRecords++;
+        return sourcePosition(read);
+    }
+
+    public PinnedKafkaDestinationAdapter adapter(com.nereusstream.delay.protocol.TargetChannelIdentity channel) {
+        final var producer = producer("target-baseline-destination");
+        try {
+            final var resource = new KafkaTargetResource(cluster, targetId, 0);
+            return new PinnedKafkaDestinationAdapter(
+                    resource,
+                    new KafkaClientArtifactTargetDestinationTransport(
+                            producer, resource, targetTopic, channel.context(), Duration.ofSeconds(10), null));
+        } catch (RuntimeException | Error failure) {
+            try {
+                KafkaClientArtifactProducerCleanup.close(producer, Duration.ofSeconds(10));
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
+
+    /** New guarded consumer reads the ACK's exact offset; no producer callback payload is used as read evidence. */
+    public void requirePublished(TargetOrdinaryPublishRequest request, DestinationPublishResult result)
+            throws Exception {
+        assertEquals(DestinationPublishResult.Disposition.PUBLISHED, result.disposition());
+        final var evidence = PublishEvidence.decode(result.evidence());
+        assertEquals(PublishEvidenceKind.KAFKA_PRODUCE_ACK, evidence.evidenceKind());
+        evidence.requireOrdinaryTargetPublishedBinding(request.publication());
+        final long offset = number(evidence, 3);
+        final var read = read(targetTopic, targetId, 0, offset);
+        final var expected = KafkaClientArtifactTargetRecordEncoder.configure(targetTopic, request);
+        assertArrayEquals(expected.key(), read.key());
+        assertArrayEquals(expected.value(), read.value());
+        final var headers = new ArrayList<Header>();
+        expected.headers().forEach(headers::add);
+        final var actual = read.headers().toArray();
+        assertEquals(headers.size(), actual.length);
+        for (int i = 0; i < actual.length; i++) {
+            assertEquals(headers.get(i).key(), actual[i].key());
+            assertArrayEquals(headers.get(i).value(), actual[i].value());
+        }
+        assertArrayEquals(
+                request.publication().publishAttemptId(),
+                read.headers().lastHeader("nereus.delay.attempt_id").value());
+        assertEquals(number(evidence, 5), read.timestamp());
+        System.out.println("Target BASELINE real KAFKA_PRODUCE_ACK independently read: targetId=" + targetId
+                + " partition=0 offset=" + offset + " sourceRecords=" + sourceRecords);
+    }
+
+    private KafkaSourcePosition sourcePosition(ConsumerRecord<byte[], byte[]> read) {
+        return new KafkaSourcePosition(
+                shard, cluster, sourceId, read.offset(), read.leaderEpoch().orElse(null), read.timestamp());
+    }
+
+    private ConsumerRecord<byte[], byte[]> read(String topic, UUID id, int partition, long offset) throws Exception {
+        final var guard = new ConsumerResourceGuard(cluster, topic, kafkaUuid(id), partition);
+        final var config = new HashMap<String, Object>();
+        config.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        config.put(ConsumerConfig.GROUP_ID_CONFIG, "target-baseline-independent-" + UUID.randomUUID());
+        config.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        config.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
+        config.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none");
+        config.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, false);
+        config.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 1);
+        config.put(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG, 1 << 20);
+        config.put(ConsumerConfig.FETCH_MAX_BYTES_CONFIG, 1 << 20);
+        config.put(ConsumerConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, 10_000);
+        config.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
+        config.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
+        final var consumer = KafkaClientArtifactSourceConsumerFactory.create(
+                config, cluster, topic, id, partition, Duration.ofSeconds(10));
+        try {
+            final var selected = new TopicPartition(topic, partition);
+            consumer.assign(List.of(selected));
+            consumer.seek(selected, offset);
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            while (System.nanoTime() < deadline) {
+                final var records = consumer.pollGuarded(Duration.ofMillis(250));
+                final var proof = KafkaClientArtifactFetchEvidence.requireBatch(records, guard);
+                if (proof == null) {
+                    continue;
+                }
+                for (var record : records.records(selected)) {
+                    KafkaClientArtifactFetchEvidence.requireRecord(record, proof, guard);
+                    assertEquals(offset, record.offset());
+                    assertEquals(TimestampType.LOG_APPEND_TIME, record.timestampType());
+                    if (proof.lastStableOffset() <= offset) {
+                        throw new IllegalStateException("read_committed does not cover the expected record");
+                    }
+                    return record;
+                }
+            }
+        } finally {
+            consumer.closeGuardedResources(Duration.ofSeconds(10));
+            assertTrue(consumer.guardedResourcesTerminated(), "independent reader native exit");
+        }
+        throw new IllegalStateException(
+                "independent guarded read did not find " + topic + '/' + partition + '@' + offset);
+    }
+
+    private KafkaProducer<byte[], byte[]> producer(String label) {
+        final var config = new HashMap<String, Object>();
+        config.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        config.put(ProducerConfig.CLIENT_ID_CONFIG, label);
+        config.put(ProducerConfig.ACKS_CONFIG, "all");
+        config.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+        config.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, 1);
+        config.put(ProducerConfig.LINGER_MS_CONFIG, 0);
+        config.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 10_000L);
+        config.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 10_000);
+        config.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 30_000);
+        config.put(ProducerConfig.BUFFER_MEMORY_CONFIG, 2L << 20);
+        config.put(ProducerConfig.MAX_REQUEST_SIZE_CONFIG, 1 << 20);
+        return new KafkaProducer<>(config, new ByteArraySerializer(), new ByteArraySerializer());
+    }
+
+    private static long number(PublishEvidence evidence, int number) {
+        final var reader = new CanonicalProtobuf.Reader(evidence.branch());
+        while (reader.hasRemaining()) {
+            final var field = reader.next();
+            if (field.number() == number) {
+                return field.unsignedValue();
+            }
+        }
+        throw new IllegalStateException("missing ACK field " + number);
+    }
+
+    private static UUID uuid(Uuid id) {
+        return new UUID(id.getMostSignificantBits(), id.getLeastSignificantBits());
+    }
+
+    private static Uuid kafkaUuid(UUID id) {
+        return new Uuid(id.getMostSignificantBits(), id.getLeastSignificantBits());
+    }
+
+    @Override
+    public void close() {
+        try {
+            mutations.close();
+        } finally {
+            admin.close(Duration.ofSeconds(10));
+        }
+    }
+}
