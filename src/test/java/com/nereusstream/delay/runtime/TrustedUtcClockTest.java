@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 class TrustedUtcClockTest {
@@ -68,6 +69,29 @@ class TrustedUtcClockTest {
 
         final TrustedUtcClock clock = new TrustedUtcClock(new TrustedUtcClock.Config(10, 1_000, 5, 0));
         assertFalse(clock.observe(evidence(1_000, 1_001, 0)).qualified());
+    }
+
+    @Test
+    void localCredentialAuthorizationRequiresTheSameQualifiedSample() {
+        final var clock = TrustedUtcClock.forProcessMonotonicTime(new TrustedUtcClock.Config(10, 10_000, 0, 0));
+        final var time = clock.localTime();
+        final long maxAgeNs = TimeUnit.SECONDS.toNanos(5);
+        assertFalse(time.beginCredentialAuthorization(1_000, 6_000, maxAgeNs).allowsHandoff());
+
+        final var sample = evidence(1_000, 1_000, System.nanoTime());
+        assertTrue(clock.observe(sample).qualified());
+        final var original = time.beginCredentialAuthorization(1_000, 6_000, maxAgeNs);
+        assertTrue(original.allowsHandoff());
+
+        assertTrue(clock.observe(sample).qualified());
+        assertFalse(original.allowsHandoff());
+        final var renewed = time.beginCredentialAuthorization(1_000, 6_000, maxAgeNs);
+        assertTrue(renewed.allowsHandoff());
+
+        assertFalse(clock.observe(evidence(1_000, 1_011, sample.monotonicAnchorNs()))
+                .qualified());
+        assertFalse(renewed.allowsHandoff());
+        assertFalse(time.beginCredentialAuthorization(1_000, 6_000, maxAgeNs).allowsHandoff());
     }
 
     private static TrustedUtcIntervalEvidence evidence(

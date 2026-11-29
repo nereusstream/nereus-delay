@@ -16,16 +16,32 @@ public final class TrustedUtcClock {
     private static final long NANOS_PER_MILLISECOND = 1_000_000L;
 
     private final Config config;
-    private TrustedUtcIntervalEvidence sample;
-    private boolean sampleHealthy;
+    private final LocalTime localTime;
+    private volatile Sample sample;
     private boolean hasHealthySince;
     private long healthySinceMonotonicNs;
-    private boolean qualified;
     private long sampleRevision;
 
     public TrustedUtcClock(final Config config) {
-        this.config = Objects.requireNonNull(config, "config");
+        this(config, false);
     }
+
+    private TrustedUtcClock(final Config config, boolean processMonotonicTime) {
+        this.config = Objects.requireNonNull(config, "config");
+        localTime = processMonotonicTime ? new LocalTime(this) : null;
+    }
+
+    /** The sample authority must anchor approved observations in this process's System.nanoTime domain. */
+    public static TrustedUtcClock forProcessMonotonicTime(Config config) {
+        return new TrustedUtcClock(config, true);
+    }
+
+    /** Read-only access to the original clock, with no authority to observe or replace its samples. */
+    public LocalTime localTime() {
+        return Objects.requireNonNull(localTime, "clock is not bound to the process monotonic time domain");
+    }
+
+    private record Sample(TrustedUtcIntervalEvidence evidence, boolean healthy, boolean qualified) {}
 
     /**
      * Installs one approved sample and returns its projected interval. A
@@ -35,16 +51,20 @@ public final class TrustedUtcClock {
      */
     public synchronized TrustedUtcInterval observe(final TrustedUtcIntervalEvidence evidence) {
         Objects.requireNonNull(evidence, "evidence");
-        sampleRevision = Math.incrementExact(sampleRevision);
-        boolean healthy = intervalWithinBound(evidence);
-        if (healthy && sample != null && sampleHealthy) {
-            healthy = sampleIsFreshAt(evidence.monotonicAnchorNs())
-                    && monotonicAndWallProgressIsConsistent(sample, evidence);
+        try {
+            sampleRevision = Math.incrementExact(sampleRevision);
+        } catch (ArithmeticException exhausted) {
+            sample = null;
+            throw exhausted;
         }
-        sample = evidence;
-        sampleHealthy = healthy;
+        final var prior = sample;
+        boolean healthy = intervalWithinBound(evidence);
+        if (healthy && prior != null && prior.healthy()) {
+            healthy = sampleIsFreshAt(prior.evidence(), evidence.monotonicAnchorNs())
+                    && monotonicAndWallProgressIsConsistent(prior.evidence(), evidence);
+        }
+        boolean qualified = false;
         if (!healthy) {
-            qualified = false;
             hasHealthySince = false;
         } else {
             if (!hasHealthySince) {
@@ -55,27 +75,109 @@ public final class TrustedUtcClock {
                     || elapsedMilliseconds(evidence.monotonicAnchorNs(), healthySinceMonotonicNs)
                             >= config.stabilizationWindowMs();
         }
+        sample = new Sample(evidence, healthy, qualified);
         return current(evidence.monotonicAnchorNs());
     }
 
     /** Returns the conservative interval projected at a monotonic reading. */
     public synchronized TrustedUtcInterval current(final long monotonicNowNs) {
-        if (sample == null) {
+        return project(sample, monotonicNowNs);
+    }
+
+    private TrustedUtcInterval project(final Sample observed, final long monotonicNowNs) {
+        if (observed == null) {
             return nullInterval();
         }
-        final long elapsedNs = elapsedNanoseconds(monotonicNowNs, sample.monotonicAnchorNs());
+        final var evidence = observed.evidence();
+        final long elapsedNs = elapsedNanoseconds(monotonicNowNs, evidence.monotonicAnchorNs());
+        final long elapsedMs = Math.max(0, elapsedNs) / NANOS_PER_MILLISECOND;
+        final long earliest = earliestAt(evidence, elapsedMs);
+        final long latest = latestAt(evidence, elapsedMs);
+        return new TrustedUtcInterval(
+                earliest,
+                latest,
+                elapsedNs >= 0 && projectionQualified(observed, elapsedMs, earliest, latest),
+                evidence);
+    }
+
+    private boolean withinCredentialLease(Sample observed, long now, long issuedAtLatestMs, long validUntilMs) {
+        final var evidence = observed.evidence();
+        final long elapsedNs = elapsedNanoseconds(now, evidence.monotonicAnchorNs());
         if (elapsedNs < 0) {
-            return projected(sample, false, 0);
+            return false;
         }
         final long elapsedMs = elapsedNs / NANOS_PER_MILLISECOND;
-        final long earliest = subtractFloor(
-                addSaturating(sample.earliestEpochMs(), elapsedMs), config.maxWallMonotonicDivergenceMs());
-        final long latest =
-                addSaturating(addSaturating(sample.latestEpochMs(), elapsedMs), config.maxWallMonotonicDivergenceMs());
-        final boolean fresh = elapsedMs <= config.maxSampleAgeMs();
-        final boolean widthWithinBound = latest - earliest <= config.maxUncertaintyMs();
-        return new TrustedUtcInterval(
-                earliest, latest, qualified && sampleHealthy && fresh && widthWithinBound, sample);
+        final long earliest = earliestAt(evidence, elapsedMs);
+        final long latest = latestAt(evidence, elapsedMs);
+        return projectionQualified(observed, elapsedMs, earliest, latest)
+                && earliest >= issuedAtLatestMs
+                && latest < validUntilMs;
+    }
+
+    private boolean projectionQualified(Sample observed, long elapsedMs, long earliest, long latest) {
+        return observed.qualified()
+                && elapsedMs <= config.maxSampleAgeMs()
+                && latest - earliest <= config.maxUncertaintyMs();
+    }
+
+    public static final class LocalTime {
+        private final TrustedUtcClock clock;
+
+        private LocalTime(TrustedUtcClock clock) {
+            this.clock = clock;
+        }
+
+        public CredentialWindow beginCredentialAuthorization(long issuedAtLatestMs, long validUntilMs, long maxAgeNs) {
+            if (issuedAtLatestMs < 0 || validUntilMs <= issuedAtLatestMs || maxAgeNs <= 0) {
+                throw new IllegalArgumentException("invalid credential authorization bounds");
+            }
+            final var observed = clock.sample;
+            final long start = System.nanoTime();
+            return new CredentialWindow(
+                    clock,
+                    observed != null && clock.withinCredentialLease(observed, start, issuedAtLatestMs, validUntilMs)
+                            ? observed
+                            : null,
+                    start,
+                    issuedAtLatestMs,
+                    validUntilMs,
+                    maxAgeNs);
+        }
+    }
+
+    /** A single attempt's local validation window. Any sample replacement closes the outstanding authorization. */
+    public static final class CredentialWindow {
+        private final TrustedUtcClock clock;
+        private final Sample observed;
+        private final long start, issuedAtLatestMs, validUntilMs, maxAgeNs;
+
+        private CredentialWindow(
+                TrustedUtcClock clock,
+                Sample observed,
+                long start,
+                long issuedAtLatestMs,
+                long validUntilMs,
+                long maxAgeNs) {
+            this.clock = clock;
+            this.observed = observed;
+            this.start = start;
+            this.issuedAtLatestMs = issuedAtLatestMs;
+            this.validUntilMs = validUntilMs;
+            this.maxAgeNs = maxAgeNs;
+        }
+
+        /** Bounded and lock-free. Safe to call immediately before native library ownership. */
+        public boolean allowsHandoff() {
+            if (observed == null || clock.sample != observed) {
+                return false;
+            }
+            final long now = System.nanoTime();
+            final long age = elapsedNanoseconds(now, start);
+            return age >= 0
+                    && age < maxAgeNs
+                    && clock.withinCredentialLease(observed, now, issuedAtLatestMs, validUntilMs)
+                    && clock.sample == observed;
+        }
     }
 
     public synchronized boolean isQualified(final long monotonicNowNs) {
@@ -146,8 +248,8 @@ public final class TrustedUtcClock {
         }
     }
 
-    private boolean sampleIsFreshAt(final long monotonicNowNs) {
-        final long elapsedNs = elapsedNanoseconds(monotonicNowNs, sample.monotonicAnchorNs());
+    private boolean sampleIsFreshAt(TrustedUtcIntervalEvidence prior, final long monotonicNowNs) {
+        final long elapsedNs = elapsedNanoseconds(monotonicNowNs, prior.monotonicAnchorNs());
         return elapsedNs >= 0 && elapsedNs / NANOS_PER_MILLISECOND <= config.maxSampleAgeMs();
     }
 
@@ -179,13 +281,13 @@ public final class TrustedUtcClock {
                 && divergence >= -config.maxWallMonotonicDivergenceMs();
     }
 
-    private TrustedUtcInterval projected(
-            final TrustedUtcIntervalEvidence evidence, final boolean isQualified, final long elapsedMs) {
-        final long earliest = subtractFloor(
+    private long earliestAt(TrustedUtcIntervalEvidence evidence, long elapsedMs) {
+        return subtractFloor(
                 addSaturating(evidence.earliestEpochMs(), elapsedMs), config.maxWallMonotonicDivergenceMs());
-        final long latest = addSaturating(
-                addSaturating(evidence.latestEpochMs(), elapsedMs), config.maxWallMonotonicDivergenceMs());
-        return new TrustedUtcInterval(earliest, latest, isQualified, evidence);
+    }
+
+    private long latestAt(TrustedUtcIntervalEvidence evidence, long elapsedMs) {
+        return addSaturating(addSaturating(evidence.latestEpochMs(), elapsedMs), config.maxWallMonotonicDivergenceMs());
     }
 
     private TrustedUtcInterval nullInterval() {

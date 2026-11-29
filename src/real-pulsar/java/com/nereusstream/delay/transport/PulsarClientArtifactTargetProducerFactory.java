@@ -10,11 +10,11 @@ import com.nereusstream.delay.ownership.TargetDestinationChannelRuntime;
 import com.nereusstream.delay.ownership.TargetDestinationSdkBudget;
 import com.nereusstream.delay.protocol.BrokerResourceIdentity;
 import com.nereusstream.delay.protocol.Bytes;
-import com.nereusstream.delay.protocol.CanonicalTargetPartition;
 import com.nereusstream.delay.protocol.CapacityDimension;
 import com.nereusstream.delay.protocol.CapacityVector;
 import com.nereusstream.delay.protocol.ChannelKind;
 import com.nereusstream.delay.protocol.TargetChannelIdentity;
+import com.nereusstream.delay.runtime.TrustedUtcClock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -30,7 +30,11 @@ public final class PulsarClientArtifactTargetProducerFactory {
     private PulsarClientArtifactTargetProducerFactory() {}
 
     public record Configuration(
-            Duration timeout, long maximumPublicationBytes, CapacityVector cost, boolean nativeEnabled) {
+            Duration timeout,
+            long maximumPublicationBytes,
+            CapacityVector cost,
+            boolean nativeEnabled,
+            long maximumCredentialAuthorizationToProducerCallAgeMs) {
         public Configuration {
             Objects.requireNonNull(timeout);
             Objects.requireNonNull(cost);
@@ -38,6 +42,8 @@ public final class PulsarClientArtifactTargetProducerFactory {
                     || timeout.toMillis() > 60_000
                     || maximumPublicationBytes < 1
                     || maximumPublicationBytes == Long.MAX_VALUE
+                    || maximumCredentialAuthorizationToProducerCallAgeMs <= 0
+                    || maximumCredentialAuthorizationToProducerCallAgeMs > Long.MAX_VALUE / 1_000_000L
                     || cost.amount(CapacityDimension.ADAPTER_PRODUCERS) < 1
                     || cost.amount(CapacityDimension.BUFFERED_MESSAGES) < 1
                     || cost.amount(CapacityDimension.BUFFERED_BYTES) < maximumPublicationBytes) {
@@ -59,7 +65,8 @@ public final class PulsarClientArtifactTargetProducerFactory {
                 Duration.ofMillis(f.number("producer.timeoutMs")),
                 f.number("producer.maximumPublicationBytes"),
                 f.capacity("producer.cost."),
-                nativeEnabled);
+                nativeEnabled,
+                f.number("producer.maximumCredentialAuthorizationToProducerCallAgeMs"));
         f.requireComplete();
         return result;
     }
@@ -74,6 +81,7 @@ public final class PulsarClientArtifactTargetProducerFactory {
             com.nereusstream.delay.runtime.ProfileCatalog profiles,
             com.nereusstream.delay.runtime.CredentialAttestationTrustSet trust,
             java.util.function.Supplier<com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence> time,
+            TrustedUtcClock.LocalTime handoffTime,
             java.util.function.Supplier<com.nereusstream.delay.store.BoundedReadBudget> reads,
             TargetDestinationSdkBudget budget)
             throws java.io.IOException {
@@ -87,6 +95,7 @@ public final class PulsarClientArtifactTargetProducerFactory {
                 profiles,
                 trust,
                 time,
+                handoffTime,
                 reads,
                 budget);
     }
@@ -101,21 +110,16 @@ public final class PulsarClientArtifactTargetProducerFactory {
             com.nereusstream.delay.runtime.ProfileCatalog profiles,
             com.nereusstream.delay.runtime.CredentialAttestationTrustSet trust,
             java.util.function.Supplier<com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence> time,
+            TrustedUtcClock.LocalTime handoffTime,
             java.util.function.Supplier<com.nereusstream.delay.store.BoundedReadBudget> reads,
             TargetDestinationSdkBudget budget) {
         Objects.requireNonNull(config);
         try {
+            Objects.requireNonNull(handoffTime, "configured P1 requires the original process-monotonic UTC clock");
             group.requireWorkerGraph(startup.graph().classes(), startup.graph().resources());
             final var activation =
                     startup.preparePublicationChannel(channelDigest, resolver, profiles, trust, reads, time);
-            final var factory = opening(
-                    group,
-                    activation.channel(),
-                    activation.physical(),
-                    config.timeout(),
-                    config.maximumPublicationBytes(),
-                    activation,
-                    config.nativeEnabled());
+            final var factory = opening(group, config, activation, handoffTime);
             return startup.openPublicationChannel(
                     dispatch,
                     activation.channel(),
@@ -133,22 +137,21 @@ public final class PulsarClientArtifactTargetProducerFactory {
 
     public static TargetDestinationChannelRuntime.Open opening(
             PulsarClientArtifactOwnedBackendGroup group,
-            TargetChannelIdentity channel,
-            CanonicalTargetPartition physical,
-            Duration timeout,
-            long maximumPublicationBytes,
+            Configuration config,
             TargetDestinationActivation activation,
-            boolean nativeEnabled) {
+            TrustedUtcClock.LocalTime handoffTime) {
         Objects.requireNonNull(group, "actual shared P1 owner");
         Objects.requireNonNull(activation, "actual Source/Profile activation");
+        Objects.requireNonNull(handoffTime, "configured P1 requires the original process-monotonic UTC clock");
+        final var channel = activation.channel();
+        final var physical = activation.physical();
         final var receipt = activation.verifiedMaterial();
         group.requireLoadedMaterial(receipt);
+        final var timeout = config.timeout();
+        final var maximumPublicationBytes = config.maximumPublicationBytes();
+        final var nativeEnabled = config.nativeEnabled();
         if (physical.resource().kind() != BrokerResourceIdentity.Kind.PULSAR
                 || !physical.id().equals(channel.context().target())
-                || maximumPublicationBytes <= 0
-                || maximumPublicationBytes == Long.MAX_VALUE
-                || timeout.toMillis() <= 0
-                || timeout.toMillis() > 60_000
                 || channel.context().kind() != ChannelKind.BASELINE_PRODUCER
                         && channel.context().kind() != ChannelKind.PULSAR_DEDUP_PRODUCER
                 || nativeEnabled && channel.context().kind() != ChannelKind.PULSAR_DEDUP_PRODUCER) {
@@ -167,6 +170,11 @@ public final class PulsarClientArtifactTargetProducerFactory {
                 new TopicResourceGuardAttestation(expectedGuard, resource.physicalTopic(), partition);
         final byte[] producerIdentity = channel.context().producerIdentity();
         final String name = new String(producerIdentity, StandardCharsets.UTF_8);
+        final var handoff = new PulsarClientArtifactDestinationTransport.CredentialHandoff(
+                handoffTime,
+                channel.credentialLease(),
+                java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
+                        config.maximumCredentialAuthorizationToProducerCallAgeMs()));
         return new TargetDestinationChannelRuntime.Open() {
             @Override
             public PulsarClientArtifactOwnedBackendGroup ownedBackendGroup() {
@@ -264,7 +272,8 @@ public final class PulsarClientArtifactTargetProducerFactory {
                                 null,
                                 nativeEnabled,
                                 timeout,
-                                reserved);
+                                reserved,
+                                handoff);
                         return new PinnedPulsarDestinationAdapter(
                                 new PulsarTargetResource(
                                         resource.authenticatedClusterId(),

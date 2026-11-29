@@ -41,6 +41,7 @@ import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
 import com.nereusstream.delay.runtime.CredentialAttestationTrustSet;
 import com.nereusstream.delay.runtime.ProfileCatalog;
+import com.nereusstream.delay.runtime.TrustedUtcClock;
 import com.nereusstream.delay.scheduler.BoundedAsyncMetricExporter;
 import com.nereusstream.delay.semantic.TrustedClock;
 import com.nereusstream.delay.store.BoundedReadBudget;
@@ -346,7 +347,8 @@ public final class TargetWorkerConfiguredService {
             TargetWorkerOrdinaryDrr.Requests requests,
             TargetOwnerDrainCoordinator.Request exitRequest,
             Consumer<Throwable> failures,
-            Map<ShardId, SourceInputs> sources) {
+            Map<ShardId, SourceInputs> sources,
+            TrustedUtcClock.LocalTime pulsarHandoffTime) {
         public Dependencies {
             Objects.requireNonNull(registries);
             Objects.requireNonNull(trustedClock);
@@ -365,6 +367,47 @@ public final class TargetWorkerConfiguredService {
             Objects.requireNonNull(exitRequest);
             Objects.requireNonNull(failures);
             sources = Map.copyOf(sources);
+        }
+
+        public Dependencies(
+                TargetWorkerOxiaRuntime.Registries registries,
+                Authentication authentication,
+                TrustedClock trustedClock,
+                LongSupplier nanos,
+                BoundedAsyncMetricExporter.Exporter exporter,
+                Runnable startupGuard,
+                LocalBrokerMtlsResolver mtls,
+                SourceTransportCredentialAuthorization.Trust sourceTrust,
+                Supplier<TrustedUtcIntervalEvidence> time,
+                ProfileCatalog profiles,
+                CredentialAttestationTrustSet targetTrust,
+                Supplier<BoundedReadBudget> reads,
+                LongSupplier ownerClock,
+                LongSupplier schedulerClock,
+                TargetWorkerOrdinaryDrr.Requests requests,
+                TargetOwnerDrainCoordinator.Request exitRequest,
+                Consumer<Throwable> failures,
+                Map<ShardId, SourceInputs> sources) {
+            this(
+                    registries,
+                    authentication,
+                    trustedClock,
+                    nanos,
+                    exporter,
+                    startupGuard,
+                    mtls,
+                    sourceTrust,
+                    time,
+                    profiles,
+                    targetTrust,
+                    reads,
+                    ownerClock,
+                    schedulerClock,
+                    requests,
+                    exitRequest,
+                    failures,
+                    sources,
+                    null);
         }
     }
 
@@ -704,7 +747,12 @@ public final class TargetWorkerConfiguredService {
                 }
             }
             for (var channel : source.channels()) {
-                if (channel.typedConfiguration() instanceof TargetWorkerServiceConfiguration.KafkaReceipt) {
+                if (channel.typedConfiguration() instanceof TargetWorkerServiceConfiguration.PulsarBaseline
+                        || channel.typedConfiguration() instanceof TargetWorkerServiceConfiguration.PulsarManaged) {
+                    Objects.requireNonNull(
+                            dependencies.pulsarHandoffTime(),
+                            "configured P1 Target requires the original process-monotonic UTC clock");
+                } else if (channel.typedConfiguration() instanceof TargetWorkerServiceConfiguration.KafkaReceipt) {
                     final var key = Bytes.hex(channel.digest());
                     receiptKeys.add(key);
                     final var receipt =
@@ -1399,13 +1447,7 @@ public final class TargetWorkerConfiguredService {
                 }
                 final var activation = source.channelActivation;
                 final var opening = PulsarClientArtifactTargetProducerFactory.opening(
-                        source.channelBackend,
-                        activation.channel(),
-                        activation.physical(),
-                        config.timeout(),
-                        config.maximumPublicationBytes(),
-                        activation,
-                        config.nativeEnabled());
+                        source.channelBackend, config, activation, dependencies.pulsarHandoffTime());
                 source.channel = source.startup.openPublicationChannel(
                         source.dispatch,
                         activation.channel(),

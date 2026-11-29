@@ -143,6 +143,14 @@ Evidence=422、lease=907、context fields 1..15=333、完整 identity=1279 bytes
 证据有效性及 gate-to-library ownership 间隔检查。租约失效且尚未交给库的请求，按
 可证明的未提交分支结束；不得把同一个 Admission 换到健康 slot 重试。
 
+已配置的 P1 Target 通道在 producer 子配置中显式填写
+`producer.maximumCredentialAuthorizationToProducerCallAgeMs`，并接入部署方原有
+`TrustedUtcClock.forProcessMonotonicTime(...).localTime()`。时钟所有者持续提交已认证且
+锚定本进程 `System.nanoTime()` 的样本。首次调用从外侧授权检查前计时，取得原 P1
+发送锁后以同一合格样本重验冻结 lease，并要求单调授权年龄严格小于配置上限。样本被替换
+会使这一调用的授权窗口失效。若 Journal 已记 `OWNERSHIP_STARTED` 且只取得本地拒绝，
+仍按 `UNKNOWN` 保留原 attempt 的 Journal 和结算责任。
+
 对已提交/UNKNOWN 的恢复，可以建立经新 Owner/fencing 认证的恢复通道，但旧 attempt
 仍引用原 frozen identity。新恢复授权与旧 attempt/Journal/producer/sequence 的精确
 关联单独核验；恢复通道不反向覆盖旧证据，也不把其新 lease 当作旧首次发送许可。

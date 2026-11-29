@@ -13,12 +13,17 @@ import com.nereusstream.delay.protocol.RouteIncarnation;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.StableCode;
+import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
+import com.nereusstream.delay.runtime.TrustedUtcClock;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 import org.apache.pulsar.client.api.Producer;
 
 /** No-Broker H0 smoke proving both real Pulsar transports stop before Producer ownership. */
@@ -30,7 +35,7 @@ public final class PulsarClientArtifactH0Smoke {
 
     private PulsarClientArtifactH0Smoke() {}
 
-    public static void main(final String[] arguments) {
+    public static void main(final String[] arguments) throws Exception {
         if (arguments.length != 0) {
             throw new IllegalArgumentException("usage: no arguments; this smoke does not contact a Broker");
         }
@@ -109,9 +114,78 @@ public final class PulsarClientArtifactH0Smoke {
         nativeProducer.requireUntouched("AUTO_FAST real transport");
 
         verifyPreparedOwnershipGate(shard, messageId);
+        verifyContendedCredentialHandoff(false);
+        verifyContendedCredentialHandoff(true);
 
         System.out.println("Pulsar H0 smoke passed: managed.newMessage=0, managed.sendAsync=0, "
                 + "native.newMessage=0, native.sendAsync=0");
+    }
+
+    private static void verifyContendedCredentialHandoff(boolean expireLease) throws Exception {
+        final long initialUtcMs = 7_000;
+        final long waitMs = 500;
+        final long maxAgeNs = TimeUnit.MILLISECONDS.toNanos(expireLease ? 5_000 : waitMs);
+        final long validUntilMs = initialUtcMs + (expireLease ? waitMs : 5_000);
+        final var clock = TrustedUtcClock.forProcessMonotonicTime(new TrustedUtcClock.Config(0, 5_000, 0, 0));
+        final var producer = new CountingProducer(TOPIC);
+        final var builder = producer.proxy().newMessage();
+        final long anchor = System.nanoTime();
+        require(
+                clock.observe(new TrustedUtcIntervalEvidence(
+                                initialUtcMs,
+                                initialUtcMs,
+                                TrustedUtcIntervalEvidence.Source.CERTIFIED_HOST_CLOCK,
+                                new byte[] {1},
+                                1,
+                                1,
+                                anchor,
+                                digest("h0-clock-proof"),
+                                0,
+                                new byte[0]))
+                        .qualified(),
+                "fixture clock not qualified");
+        final var localTime = clock.localTime();
+        final var monitor = new Object();
+        final var ownerChecks = new AtomicInteger();
+        final var onTime = localTime.beginCredentialAuthorization(initialUtcMs, validUntilMs, maxAgeNs);
+        require(
+                PulsarClientArtifactOwnedBackendGroup.targetSendUnderGate(
+                                        monitor, ownerChecks::incrementAndGet, onTime, builder::sendAsync)
+                                .isPresent()
+                        && producer.sendAsyncCalls.get() == 1,
+                "valid credential did not hand off exactly one SEND");
+
+        final var prechecked = new CompletableFuture<Long>();
+        final var waiting = new FutureTask<>(() -> {
+            final var window = localTime.beginCredentialAuthorization(initialUtcMs, validUntilMs, maxAgeNs);
+            require(window.allowsHandoff(), "credential did not authorize preflight");
+            prechecked.complete(System.nanoTime());
+            return PulsarClientArtifactOwnedBackendGroup.targetSendUnderGate(
+                    monitor, ownerChecks::incrementAndGet, window, builder::sendAsync);
+        });
+        final var sender = Thread.ofPlatform().daemon().unstarted(waiting);
+        synchronized (monitor) {
+            sender.start();
+            final long preflightAt = prechecked.get(5, TimeUnit.SECONDS);
+            final long giveUpAt = preflightAt + TimeUnit.SECONDS.toNanos(2);
+            while (sender.getState() != Thread.State.BLOCKED && System.nanoTime() - giveUpAt < 0) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            }
+            require(sender.getState() == Thread.State.BLOCKED, "SEND did not wait on the handoff monitor");
+            final long releaseAt = (expireLease ? anchor : preflightAt) + TimeUnit.MILLISECONDS.toNanos(waitMs);
+            for (long remainingNs = releaseAt - System.nanoTime();
+                    remainingNs > 0;
+                    remainingNs = releaseAt - System.nanoTime()) {
+                TimeUnit.NANOSECONDS.sleep(remainingNs);
+            }
+        }
+        require(
+                waiting.get(5, TimeUnit.SECONDS).isEmpty()
+                        && ownerChecks.get() == 2
+                        && producer.sendAsyncCalls.get() == 1,
+                "expired credential or authorization age entered SEND");
+        System.out.println("P1 Target handoff under contention: "
+                + (expireLease ? "credential lease" : "authorization age") + " crossed, SEND delta=0; valid SEND=1");
     }
 
     private static void verifyPreparedOwnershipGate(final ShardId shard, final DelayMessageId messageId) {
@@ -262,6 +336,7 @@ public final class PulsarClientArtifactH0Smoke {
                     yield messageBuilder(method.getReturnType());
                 }
                 case "close" -> null;
+                case "closeAsync" -> CompletableFuture.completedFuture(null);
                 case "toString" -> "counting-producer";
                 case "hashCode" -> System.identityHashCode(target);
                 case "equals" -> target == arguments[0];

@@ -10,6 +10,7 @@ import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CapacityDimension;
 import com.nereusstream.delay.protocol.CapacityVector;
 import com.nereusstream.delay.protocol.CredentialBinding;
+import com.nereusstream.delay.runtime.TrustedUtcClock;
 import com.nereusstream.delay.scheduler.WorkClassExecutionRegistry;
 import com.nereusstream.delay.store.SharedRocksDbResources;
 import java.net.URI;
@@ -18,6 +19,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -1156,10 +1158,27 @@ public final class PulsarClientArtifactOwnedBackendGroup implements TargetOwnedB
 
     <T> T nativeSend(Supplier<T> send) {
         synchronized (gate) {
-            if (!ready || host == null || frozen) {
-                throw new IllegalStateException("P1 Host has frozen native SEND/ACK");
-            }
+            requireNativeSendAllowed();
             return send.get();
+        }
+    }
+
+    <T> Optional<T> nativeTargetSend(TrustedUtcClock.CredentialWindow window, Supplier<T> send) {
+        return targetSendUnderGate(gate, this::requireNativeSendAllowed, window, send);
+    }
+
+    // The owner check reads only this group's gate-protected state. The window uses no caller-supplied clock.
+    static <T> Optional<T> targetSendUnderGate(
+            Object monitor, Runnable requireOriginalOwner, TrustedUtcClock.CredentialWindow window, Supplier<T> send) {
+        synchronized (monitor) {
+            requireOriginalOwner.run();
+            return window.allowsHandoff() ? Optional.of(send.get()) : Optional.empty();
+        }
+    }
+
+    private void requireNativeSendAllowed() {
+        if (!ready || host == null || frozen) {
+            throw new IllegalStateException("P1 Host has frozen native SEND/ACK");
         }
     }
 

@@ -11,6 +11,7 @@ import com.nereusstream.delay.ownership.TargetDestinationSdkBudget;
 import com.nereusstream.delay.protocol.ArtifactGenerationSet;
 import com.nereusstream.delay.protocol.BrokerResourceIdentity;
 import com.nereusstream.delay.protocol.Bytes;
+import com.nereusstream.delay.protocol.CredentialUseLease;
 import com.nereusstream.delay.protocol.EvidenceVerificationStatus;
 import com.nereusstream.delay.protocol.PublishEvidence;
 import com.nereusstream.delay.protocol.PublishEvidenceKind;
@@ -18,6 +19,7 @@ import com.nereusstream.delay.protocol.PulsarBrokerResourceIdentity;
 import com.nereusstream.delay.protocol.PulsarPreparedRecord;
 import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.StableCode;
+import com.nereusstream.delay.runtime.TrustedUtcClock;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -27,6 +29,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Supplier;
 import org.apache.pulsar.client.api.GuardedMessageId;
 import org.apache.pulsar.client.api.GuardedSendErrorEvidence;
 import org.apache.pulsar.client.api.GuardedSendSuccessEvidence;
@@ -53,6 +56,15 @@ public final class PulsarClientArtifactDestinationTransport
     private final TopicResourceGuard expectedGuard;
     private final PublishEvidenceProvider publishEvidenceProvider;
     private final boolean nativePreparedDeliveryEnabled;
+    private final CredentialHandoff credentialHandoff;
+
+    /** Bound by the configured factory to the channel and its actually loaded credential. */
+    record CredentialHandoff(TrustedUtcClock.LocalTime time, CredentialUseLease lease, long maxAgeNs) {
+        TrustedUtcClock.CredentialWindow begin() {
+            return time.beginCredentialAuthorization(
+                    lease.issuedAt().latestEpochMs(), lease.validUntilEpochMs(), maxAgeNs);
+        }
+    }
 
     public PulsarClientArtifactDestinationTransport(
             final Producer<byte[]> producer,
@@ -141,8 +153,42 @@ public final class PulsarClientArtifactDestinationTransport
             final boolean nativePreparedDeliveryEnabled,
             final Duration closeTimeout,
             final TargetDestinationSdkBudget.Client budget) {
+        this(
+                client,
+                producer,
+                authenticatedClusterId,
+                resourceIncarnation,
+                physicalTopic,
+                physicalTopicCreationTimestamp,
+                partition,
+                producerNameHash,
+                publishEvidenceProvider,
+                nativePreparedDeliveryEnabled,
+                closeTimeout,
+                budget,
+                null);
+    }
+
+    PulsarClientArtifactDestinationTransport(
+            final PulsarClient client,
+            final Producer<byte[]> producer,
+            final String authenticatedClusterId,
+            final byte[] resourceIncarnation,
+            final String physicalTopic,
+            final long physicalTopicCreationTimestamp,
+            final int partition,
+            final byte[] producerNameHash,
+            final PublishEvidenceProvider publishEvidenceProvider,
+            final boolean nativePreparedDeliveryEnabled,
+            final Duration closeTimeout,
+            final TargetDestinationSdkBudget.Client budget,
+            final CredentialHandoff credentialHandoff) {
         this.producer = Objects.requireNonNull(producer, "producer");
         this.backend = client == null ? null : PulsarClientArtifactOwnedBackendGroup.find(client);
+        this.credentialHandoff = credentialHandoff;
+        if (credentialHandoff != null && backend == null) {
+            throw new IllegalStateException("configured P1 handoff requires its original backend owner");
+        }
         this.producerClose = new PulsarClientArtifactProducerClose(client, producer, closeTimeout, budget);
         this.authenticatedClusterId = Objects.requireNonNull(authenticatedClusterId, "authenticatedClusterId");
         Bytes.requireLength(resourceIncarnation, 32, "resourceIncarnation");
@@ -185,6 +231,9 @@ public final class PulsarClientArtifactDestinationTransport
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(sourcePosition, "sourcePosition");
         Bytes.requireLength(preparedPublishHash, 32, "preparedPublishHash");
+        if (credentialHandoff != null) {
+            return unavailable();
+        }
         // The source can be Kafka when the Delay route crosses adapters. The
         // target proof below remains strictly Pulsar-native; only the common
         // Delay Shard identity is checked at this seam.
@@ -238,6 +287,9 @@ public final class PulsarClientArtifactDestinationTransport
             final PreparedPublishPreflight ownershipGate) {
         Objects.requireNonNull(record, "record");
         Objects.requireNonNull(artifacts, "artifacts");
+        if (credentialHandoff != null && ownershipGate == null) {
+            return unavailable();
+        }
         if (!Arrays.equals(record.artifactGenerationSetDigest(), artifacts.setDigest())
                 || !record.template().targetResource().equals(expectedTarget())
                 || record.template().physicalPartition() != partition
@@ -259,6 +311,7 @@ public final class PulsarClientArtifactDestinationTransport
         boolean libraryInvoked = false;
         try {
             final var builder = PulsarClientArtifactRecordEncoder.configure(producer, record);
+            final var window = credentialHandoff == null ? null : credentialHandoff.begin();
             if (ownershipGate != null) {
                 final DestinationPublishResult denied;
                 try {
@@ -272,7 +325,14 @@ public final class PulsarClientArtifactDestinationTransport
                 }
             }
             libraryInvoked = true;
-            return PulsarClientArtifactOwnedBackendGroup.nativeSend(producer, builder::sendAsync)
+            final var submitted = ownershipGate == null
+                    ? Optional.of(PulsarClientArtifactOwnedBackendGroup.nativeSend(producer, builder::sendAsync))
+                    : submitTarget(window, builder::sendAsync);
+            if (submitted.isEmpty()) {
+                return unavailable();
+            }
+            return submitted
+                    .get()
                     .handle((messageId, failure) -> failure == null
                             ? success(record, artifacts, messageId)
                             : failure(record, artifacts, failure));
@@ -299,15 +359,37 @@ public final class PulsarClientArtifactDestinationTransport
                     DestinationPublishResult.unknown(StableCode.PREPARED_SUBMISSION_MISMATCH, null));
         }
         final var builder = PulsarClientArtifactRecordEncoder.configureTargetOrdinary(producer, request);
+        final var window = credentialHandoff == null ? null : credentialHandoff.begin();
         final var denied = gate.check(request);
         if (denied != null) {
             return CompletableFuture.completedFuture(denied);
         }
         // Synchronous failure after this boundary is intentionally propagated: completion/ownership is unobserved.
-        return PulsarClientArtifactOwnedBackendGroup.nativeSend(producer, builder::sendAsync)
+        final var submitted = submitTarget(window, builder::sendAsync);
+        if (submitted.isEmpty()) {
+            return unavailable();
+        }
+        return submitted
+                .get()
                 .handle((id, failure) -> failure == null
                         ? success(request, id)
                         : DestinationPublishResult.unknown(StableCode.DESTINATION_OUTCOME_UNKNOWN, null));
+    }
+
+    private Optional<CompletableFuture<MessageId>> submitTarget(
+            TrustedUtcClock.CredentialWindow window, Supplier<CompletableFuture<MessageId>> send) {
+        if (window != null) {
+            return backend.nativeTargetSend(window, send);
+        }
+        if (backend != null || PulsarClientArtifactOwnedBackendGroup.findNative(producer) != null) {
+            return Optional.empty();
+        }
+        return Optional.of(send.get());
+    }
+
+    private static CompletionStage<DestinationPublishResult> unavailable() {
+        return CompletableFuture.completedFuture(
+                DestinationPublishResult.unknown(StableCode.CAPABILITY_UNAVAILABLE, null));
     }
 
     private DestinationPublishResult success(final TargetOrdinaryPublishRequest request, final MessageId id) {

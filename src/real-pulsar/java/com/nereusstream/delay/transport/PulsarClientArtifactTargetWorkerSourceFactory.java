@@ -483,6 +483,7 @@ public final class PulsarClientArtifactTargetWorkerSourceFactory {
                 LocalBrokerMtlsResolver resolver,
                 com.nereusstream.delay.runtime.ProfileCatalog profiles,
                 com.nereusstream.delay.runtime.CredentialAttestationTrustSet trust,
+                com.nereusstream.delay.runtime.TrustedUtcClock.LocalTime handoffTime,
                 java.util.function.Supplier<com.nereusstream.delay.store.BoundedReadBudget> reads)
                 throws java.io.IOException {
             return PulsarClientArtifactTargetProducerFactory.openConfigured(
@@ -495,6 +496,7 @@ public final class PulsarClientArtifactTargetWorkerSourceFactory {
                     profiles,
                     trust,
                     time,
+                    handoffTime,
                     reads,
                     sdkBudget);
         }
