@@ -5145,8 +5145,7 @@ public final class TargetSourceApplyRuntime extends SourceApplyTarget {
         }
         if (mutation.type() != SystemMutationType.PUBLISH_OUTCOME
                 || author.kind() != AuthorIdentity.Kind.OWNER
-                || author.asOwnerIdentity().ownerEpoch() != lease.ownerEpoch()
-                || !Bytes.constantTimeEquals(author.asOwnerIdentity().leaseFencingDigest(), lease.leaseToken())) {
+                || !lease.matchesTargetPublishOwner(author.asOwnerIdentity())) {
             throw new IllegalStateException("Target Outcome writer differs from current Source/Owner");
         }
     }
@@ -5157,8 +5156,7 @@ public final class TargetSourceApplyRuntime extends SourceApplyTarget {
         if (mutation.type() != SystemMutationType.TARGET_PUBLISH_ADMISSION
                 || !mutation.shardId().equals(scope.shard())
                 || author.kind() != AuthorIdentity.Kind.OWNER
-                || author.asOwnerIdentity().ownerEpoch() != lease.ownerEpoch()
-                || !Bytes.constantTimeEquals(author.asOwnerIdentity().leaseFencingDigest(), lease.leaseToken())) {
+                || !lease.matchesTargetPublishOwner(author.asOwnerIdentity())) {
             throw new IllegalStateException("Target Admission writer differs from current Source/Owner");
         }
         targetAdmissions.requireCurrentSubmission(

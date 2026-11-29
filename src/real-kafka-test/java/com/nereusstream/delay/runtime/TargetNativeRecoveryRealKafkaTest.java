@@ -37,6 +37,7 @@ import com.nereusstream.delay.protocol.RetryJitter;
 import com.nereusstream.delay.protocol.RetryPolicySemantic;
 import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
+import com.nereusstream.delay.protocol.SystemMutationType;
 import com.nereusstream.delay.protocol.TargetDispatchCompatibility;
 import com.nereusstream.delay.protocol.TargetQueueState;
 import com.nereusstream.delay.protocol.TargetQuotaAttemptBudget;
@@ -135,8 +136,11 @@ class TargetNativeRecoveryRealKafkaTest {
             final var source = new TargetBaselinePublicationFixture.Source() {
                 @Override
                 public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
-                    if (activated.get() != null) {
-                        requireCurrent(leases, activated.get());
+                    final var lease = activated.get();
+                    if (mutation.type() == SystemMutationType.TARGET_PUBLISH_ADMISSION) {
+                        requirePublishWriter(leases, lease, mutation);
+                    } else if (lease != null) {
+                        requireCurrent(leases, lease);
                     }
                     return broker.append(mutation);
                 }
@@ -169,6 +173,9 @@ class TargetNativeRecoveryRealKafkaTest {
                     })) {
                 final var lease = activated.get();
                 requireCurrent(leases, lease);
+                final var hashed = new OwnerIdentity(
+                        bytes(16, 0xbb), bytes(16, 0xbc), lease.ownerEpoch(), Bytes.sha256(lease.leaseToken()));
+                assertFalse(lease.matchesTargetPublishOwner(hashed), "writer must reject a rehashed lease token");
                 final var admitted = state.admit(System.currentTimeMillis());
                 assertEquals(5, admitted.body().bodyVersion());
                 assertEquals(identity(lease, 0xbc), admitted.body().owner());
@@ -233,7 +240,7 @@ class TargetNativeRecoveryRealKafkaTest {
         assertEquals(0, hold.evidence().length);
         assertArrayEquals(context.transfer(), hold.transfer());
         requireCurrent(leases, lease);
-        final var at = broker.appendRecovery(image, () -> requireCurrent(leases, lease));
+        final var at = broker.appendRecovery(image, () -> requirePublishWriter(leases, lease, image));
         assertEquals(prior.source().offset() + 1, at.offset());
         assertEquals(
                 at.offset() + 1,
@@ -289,7 +296,8 @@ class TargetNativeRecoveryRealKafkaTest {
         requireCurrent(leases, lease);
         System.out.printf(
                 "Native recovery K1 offset %d→%d, Oxia epoch %d→%d, original policy revision %d: "
-                        + "UNCERTAIN/UNKNOWN, inflight=1, executionBytes=%d retained; repeated same position wrote 0%n",
+                        + "exact lease authors accepted, rehashed token rejected; UNCERTAIN/UNKNOWN, "
+                        + "inflight=1, executionBytes=%d retained; repeated same position wrote 0%n",
                 prior.source().offset(),
                 at.offset(),
                 prior.lease().ownerEpoch(),
@@ -368,8 +376,18 @@ class TargetNativeRecoveryRealKafkaTest {
     }
 
     private static OwnerIdentity identity(OwnerLease lease, int worker) {
-        return new OwnerIdentity(
-                bytes(16, 0xbb), bytes(16, worker), lease.ownerEpoch(), Bytes.sha256(lease.leaseToken()));
+        return new OwnerIdentity(bytes(16, 0xbb), bytes(16, worker), lease.ownerEpoch(), lease.leaseToken());
+    }
+
+    private static void requirePublishWriter(OxiaOwnerLeaseStore leases, OwnerLease lease, SystemMutation image) {
+        requireCurrent(leases, lease);
+        assertEquals(ShardLifecycleState.ACTIVE_FOR_COMMANDS, lease.state());
+        assertEquals(lease.shardId(), image.shardId());
+        final var author = AuthorIdentity.decode(image.authorIdentity());
+        assertEquals(AuthorIdentity.Kind.OWNER, author.kind());
+        assertTrue(
+                lease.matchesTargetPublishOwner(author.asOwnerIdentity()),
+                "signed Source author must carry the current lease epoch and exact fencing bytes");
     }
 
     private static void requireCurrent(OxiaOwnerLeaseStore leases, OwnerLease expected) {

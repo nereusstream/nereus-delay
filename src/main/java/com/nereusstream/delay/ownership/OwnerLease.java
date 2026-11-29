@@ -1,6 +1,7 @@
 package com.nereusstream.delay.ownership;
 
 import com.nereusstream.delay.protocol.Bytes;
+import com.nereusstream.delay.protocol.OwnerIdentity;
 import com.nereusstream.delay.protocol.ShardId;
 import java.util.Objects;
 
@@ -59,6 +60,11 @@ public record OwnerLease(
                 && ownerEpoch == other.ownerEpoch()
                 && Bytes.constantTimeEquals(leaseToken, other.leaseToken())
                 && Objects.equals(context, other.context());
+    }
+
+    /** Checks the epoch and exact fencing bytes used by Target Admission and Outcome authors. */
+    public boolean matchesTargetPublishOwner(final OwnerIdentity owner) {
+        return owner.ownerEpoch() == ownerEpoch && Bytes.constantTimeEquals(owner.leaseFencingDigest(), leaseToken);
     }
 
     public boolean validAt(final long nowEpochMs) {
