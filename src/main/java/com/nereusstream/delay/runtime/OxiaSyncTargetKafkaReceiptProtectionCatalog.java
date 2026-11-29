@@ -643,8 +643,8 @@ public final class OxiaSyncTargetKafkaReceiptProtectionCatalog {
             });
         }
 
-        static Intent decode(byte[] b) {
-            final var f = QueryCodecSupport.read(b, "receipt publication intent");
+        static Intent decode(byte[] b, int maximumPreparedReferences) {
+            final var f = readRepeatedFields(b, 14 + maximumPreparedReferences, "receipt publication intent");
             if (f.size() < 14) {
                 throw new IllegalArgumentException("incomplete publication intent");
             }
@@ -677,7 +677,7 @@ public final class OxiaSyncTargetKafkaReceiptProtectionCatalog {
         }
     }
 
-    private record RecoveryIntent(
+    record RecoveryIntent(
             byte[] id,
             TargetRecoveryProofRef reference,
             TargetQuotaIncarnation frozenOwner,
@@ -766,8 +766,8 @@ public final class OxiaSyncTargetKafkaReceiptProtectionCatalog {
                     id, reference, frozenOwner, phase == ADOPTED ? ADOPTED : POSSIBLY_SOURCE, copy, adoptedSource);
         }
 
-        static RecoveryIntent decode(byte[] encoded) {
-            final var f = QueryCodecSupport.read(encoded, "recovery proof intent");
+        static RecoveryIntent decode(byte[] encoded, int maximumPreparedReferences) {
+            final var f = readRepeatedFields(encoded, 6 + maximumPreparedReferences, "recovery proof intent");
             if (f.size() < 6) {
                 throw new IllegalArgumentException("incomplete recovery intent");
             }
@@ -1299,6 +1299,8 @@ public final class OxiaSyncTargetKafkaReceiptProtectionCatalog {
                     QueryCodecSupport.uint32(f.get(4), 5),
                     QueryCodecSupport.uint32(f.get(5), 6),
                     QueryCodecSupport.fixed(f.get(6), 7, 32));
+            final int maximumPreparedReferences =
+                    Math.min(l.maximumPreparedReferences, expected.maximumPreparedReferences);
             final var topics = new TreeMap<String, Management>();
             final var intents = new TreeMap<String, Intent>();
             int n = 7;
@@ -1309,7 +1311,7 @@ public final class OxiaSyncTargetKafkaReceiptProtectionCatalog {
                 }
             }
             while (n < f.size() && f.get(n).number() == 9) {
-                var i = Intent.decode(QueryCodecSupport.nested(f.get(n++), 9));
+                var i = Intent.decode(QueryCodecSupport.nested(f.get(n++), 9), maximumPreparedReferences);
                 if (intents.put(Bytes.hex(i.id), i) != null) {
                     throw new IllegalArgumentException("duplicate publication ID");
                 }
@@ -1317,7 +1319,7 @@ public final class OxiaSyncTargetKafkaReceiptProtectionCatalog {
             final var recovery = new TreeMap<String, RecoveryIntent>();
             if (version >= 2) {
                 while (n < f.size() && f.get(n).number() == 10) {
-                    var i = RecoveryIntent.decode(QueryCodecSupport.nested(f.get(n++), 10));
+                    var i = RecoveryIntent.decode(QueryCodecSupport.nested(f.get(n++), 10), maximumPreparedReferences);
                     if (recovery.put(Bytes.hex(i.id), i) != null) {
                         throw new IllegalArgumentException("duplicate recovery discovery ID");
                     }
@@ -4181,11 +4183,15 @@ public final class OxiaSyncTargetKafkaReceiptProtectionCatalog {
         // Seven header fields, closure sequence and guard binding. Publications and recoveries share their limit;
         // each may also have a closure and a marker reservation.
         final int maximum = 9 + expected.maximumTopics() + 3 * expected.maximumPublications();
+        return readRepeatedFields(encoded, maximum, "receipt capacity root");
+    }
+
+    private static List<CanonicalProtobuf.Reader.Field> readRepeatedFields(byte[] encoded, int maximum, String label) {
         final var reader = new CanonicalProtobuf.Reader(encoded, true);
         final var fields = new ArrayList<CanonicalProtobuf.Reader.Field>();
         while (reader.hasRemaining()) {
             if (fields.size() == maximum) {
-                throw new IllegalArgumentException("receipt capacity root exceeds its field bound");
+                throw new IllegalArgumentException(label + " exceeds its field bound");
             }
             fields.add(reader.next());
         }

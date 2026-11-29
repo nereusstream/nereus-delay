@@ -63,6 +63,7 @@ import com.nereusstream.delay.protocol.PulsarMetadata;
 import com.nereusstream.delay.protocol.RetryJitter;
 import com.nereusstream.delay.protocol.RetryPolicyRef;
 import com.nereusstream.delay.protocol.RetryPolicySemantic;
+import com.nereusstream.delay.protocol.ScheduleCommandBody;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
 import com.nereusstream.delay.protocol.SourcePosition;
@@ -204,6 +205,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             0,
             false,
             bytes(32, 0xa3));
+    private PreparedCommand currentSchedule;
+    private KafkaSourcePosition currentScheduleSource;
     private SystemMutation admission;
     private KafkaSourcePosition admissionSource;
     private SystemMutation outcome;
@@ -439,6 +442,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 nativePolicy);
         originalControls.add(queue.targetControl());
         originalControls.add(queue.membershipControl());
+        currentSchedule = queue.command();
+        currentScheduleSource = queue.source();
         if (nativePolicy != null) {
             originalControls.addAll(nativePolicy.originalControls());
         }
@@ -539,7 +544,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     }
 
     TargetMessageRecord message() {
-        return message(store, queue.command());
+        return message(store, currentSchedule);
     }
 
     long deliverAtEpochMs() {
@@ -587,11 +592,59 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     }
 
     PreparedCommand schedule() {
-        return queue.command();
+        return currentSchedule;
     }
 
     KafkaSourcePosition scheduleSource() {
-        return queue.source();
+        return currentScheduleSource;
+    }
+
+    void scheduleNextKafkaReceiptMessage() throws Exception {
+        assertPublished();
+        assertEquals(
+                6, TargetPublishAdmissionBody.decode(admission.canonicalBody()).bodyVersion());
+        final var intent =
+                ScheduleCommandBody.decode(currentSchedule.canonicalBody()).intent();
+        final long now = System.currentTimeMillis();
+        final var next = CanonicalScheduleIntent.create(
+                intent.profile(),
+                intent.retryPolicy(),
+                now + 1_000,
+                now + WINDOW_MS,
+                intent.deliveryMode(),
+                intent.orderingMode(),
+                intent.orderingKey(),
+                bytes(4, 0x32),
+                null,
+                intent.adapterMetadata(),
+                intent.businessKey(),
+                intent.eventTimeEpochMs(),
+                intent.nativeDeliveryPolicy());
+        final var command = PreparedCommand.schedule(
+                fixture.scope.shard(),
+                new UUID((now << 16) | 0x7003L, 0x8000000000000003L),
+                new UUID((now << 16) | 0x7004L, 0x8000000000000004L),
+                next,
+                now + WINDOW_MS);
+        final var at = source.append(command);
+        commitSchedule(fixture, backend, command, at, queue.commandPolicy(), queue.schedules());
+        assertEquals(at, store.appliedShardLogPosition());
+        assertEquals(GenerationAggregateState.SCHEDULED, message(store, command).aggregateState());
+        originalProfileUses.add(new OriginalProfileUse(destination, at, queue.profiles()));
+        originalProfileUses.add(new OriginalProfileUse(capability, at, queue.profiles()));
+        currentSchedule = command;
+        currentScheduleSource = at;
+        admission = null;
+        admissionSource = null;
+        outcome = null;
+        outcomeSource = null;
+        authenticatedResult = null;
+        authenticatedContext = null;
+        admissionInput = null;
+        admissionAuthorization = null;
+        admittedBudget = null;
+        outcomeInput = null;
+        outcomeAuthorization = null;
     }
 
     KafkaSourcePosition membershipSource() {
@@ -1652,7 +1705,6 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         profileUses.add(new OriginalProfileUse(destination, scheduleAt, profiles));
         profileUses.add(new OriginalProfileUse(capability, scheduleAt, profiles));
         final var retryUse = new OriginalRetryUse(intent.retryPolicy(), scheduleAt);
-        final var commands = new TargetCommandStore(backend, fixture.scope, fixture.lineage, 16, 1);
         final var commandPolicy = new TargetCommandStore.Policy(
                 fixture.scope,
                 commandWindow,
@@ -1683,22 +1735,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                         profiles,
                         nativeScope == null ? 0 : nativeScope.fixedLeadCapMs()),
                 TargetOrderState.OrderingContract.ADMISSION_WATERMARK);
-        assertEquals(
-                StableCode.SCHEDULED,
-                commands.commit(
-                                commands.prepareFirst(
-                                        budget(),
-                                        command,
-                                        scheduleAt,
-                                        commandPolicy,
-                                        (reader, binding, position) -> false,
-                                        (reader, binding) -> Optional.empty(),
-                                        schedules,
-                                        (binding, at) -> {
-                                            throw new AssertionError("inline Schedule cannot resolve payload proof");
-                                        }),
-                                (a, b, c) -> guard())
-                        .stableCode());
+        commitSchedule(fixture, backend, command, scheduleAt, commandPolicy, schedules);
         assertEquals(scheduleAt, store.appliedShardLogPosition());
         assertEquals(sequenceBefore + (nativeScope == null ? 3 : 6), store.shardMutationSequence());
         return new Queue(
@@ -1714,6 +1751,32 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 originalProfiles,
                 commandPolicy,
                 schedules);
+    }
+
+    private static void commitSchedule(
+            TargetProtocolStoreTestFixture fixture,
+            TargetStoreBackend backend,
+            PreparedCommand command,
+            KafkaSourcePosition scheduleAt,
+            TargetCommandStore.Policy policy,
+            TargetCommandStore.Schedules schedules) {
+        final var commands = new TargetCommandStore(backend, fixture.scope, fixture.lineage, 16, 1);
+        assertEquals(
+                StableCode.SCHEDULED,
+                commands.commit(
+                                commands.prepareFirst(
+                                        budget(),
+                                        command,
+                                        scheduleAt,
+                                        policy,
+                                        (reader, binding, position) -> false,
+                                        (reader, binding) -> Optional.empty(),
+                                        schedules,
+                                        (binding, at) -> {
+                                            throw new AssertionError("inline Schedule cannot resolve payload proof");
+                                        }),
+                                (a, b, c) -> guard())
+                        .stableCode());
     }
 
     static TargetProtocolStoreTestFixture.Signed signMembership(

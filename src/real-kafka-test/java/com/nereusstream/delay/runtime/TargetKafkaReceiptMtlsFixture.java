@@ -175,29 +175,42 @@ record TargetKafkaReceiptMtlsFixture(
                             io)
                     .get(35, TimeUnit.SECONDS);
             assertBroker(admin, workerAdmin, image, partition);
-            final byte[] sdk = Bytes.sha256(
-                    Files.readAllBytes(Path.of(TargetBaselinePublicationRealKafkaTest.required("kafkaClientJar"))));
-            final var sample = KafkaClientArtifactTargetReceiptAnchor.sample(
-                            worker,
-                            resource,
-                            image.physicalTopic(),
-                            partition,
-                            protection(original.catalog(), protection, sdk),
-                            Duration.ofSeconds(5),
-                            io)
-                    .get(25, TimeUnit.SECONDS)
-                    .orElseThrow(() -> new IllegalStateException("guarded empty-end fetch supplied no anchor"));
-            assertEquals(0, sample.offset());
-            final var binding = managed.anchorPublisher(
-                            protection, keys.getPrivate(), original.trust(), original.catalog(), io)
-                    .publish(sample, businessTopic)
-                    .get(35, TimeUnit.SECONDS);
-            assertArrayEquals(sample.digest(), binding.scanObservationDigest());
-            assertArrayEquals(protection.digest(), binding.retentionProtectionDigest());
-            return new Active(protection, binding);
+            final var active = anchor(managed, original, protection, keys, businessTopic, io);
+            assertEquals(0, active.binding().scanStartOffset());
+            return active;
         } finally {
             assertTrue(managed.resourcesTerminated(), "guarded manager native resources did not exit");
         }
+    }
+
+    Active anchor(
+            KafkaClientArtifactTargetReceiptManagement managed,
+            Attached original,
+            TargetKafkaReceiptControlArtifact protection,
+            KeyPair keys,
+            String businessTopic,
+            ThreadPoolExecutor io)
+            throws Exception {
+        final var pinned = protection.protection();
+        final byte[] sdk = Bytes.sha256(
+                Files.readAllBytes(Path.of(TargetBaselinePublicationRealKafkaTest.required("kafkaClientJar"))));
+        final var sample = KafkaClientArtifactTargetReceiptAnchor.sample(
+                        worker,
+                        pinned.resource(),
+                        pinned.physicalTopic(),
+                        pinned.physicalPartition(),
+                        protection(original.catalog(), protection, sdk),
+                        Duration.ofSeconds(5),
+                        io)
+                .get(25, TimeUnit.SECONDS)
+                .orElseThrow(() -> new IllegalStateException("guarded empty-end fetch supplied no anchor"));
+        final var binding = managed.anchorPublisher(
+                        protection, keys.getPrivate(), original.trust(), original.catalog(), io)
+                .publish(sample, businessTopic)
+                .get(35, TimeUnit.SECONDS);
+        assertArrayEquals(sample.digest(), binding.scanObservationDigest());
+        assertArrayEquals(protection.digest(), binding.retentionProtectionDigest());
+        return new Active(protection, binding);
     }
 
     void requireActive(

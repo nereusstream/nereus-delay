@@ -7,6 +7,7 @@ import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.budg
 import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.bytes;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.ownership.OwnerLease;
@@ -216,7 +217,8 @@ final class TargetKafkaReceiptV6Fixture {
                                     lease,
                                     broker,
                                     observer,
-                                    prefix + "/target-kafka-receipt-storage");
+                                    prefix + "/target-kafka-receipt-storage",
+                                    1);
                         }
                     });
                     return withManaged(endpoint, prefix + "/v6-observer", resources, io, handle -> {
@@ -271,6 +273,83 @@ final class TargetKafkaReceiptV6Fixture {
                                     broker,
                                     io,
                                     !cold);
+                            if (!cold) {
+                                final var first = state.admission();
+                                final var firstAt = state.admissionSource();
+                                final var firstOutcome = state.outcome();
+                                final var firstOutcomeAt = state.outcomeSource();
+                                state.scheduleNextKafkaReceiptMessage();
+                                broker.requireOriginal(state.schedule(), state.scheduleSource());
+                                final var second = tls.anchor(
+                                        manager, original, active.protection(), material.keys, targetName, io);
+                                assertTrue(second.binding().scanStartOffset()
+                                        > active.binding().scanStartOffset());
+                                final var secondAdoption = admitAndAdopt(
+                                        catalog,
+                                        second,
+                                        state,
+                                        credential.get(),
+                                        leases,
+                                        lease,
+                                        broker,
+                                        observer,
+                                        key,
+                                        2);
+                                assertArrayEquals(
+                                        adoption.protection().artifactDigest(),
+                                        secondAdoption.protection().artifactDigest());
+                                assertFalse(java.util.Arrays.equals(
+                                        adoption.anchor().artifactDigest(),
+                                        secondAdoption.anchor().artifactDigest()));
+                                assertFalse(java.util.Arrays.equals(
+                                        first.systemMutationId(),
+                                        state.admission().systemMutationId()));
+                                assertFalse(java.util.Arrays.equals(
+                                        first.mutationHash(), state.admission().mutationHash()));
+                                TargetBaselinePublicationFixture.assertSystemResult(state.store(), first, firstAt);
+                                TargetBaselinePublicationFixture.assertSystemResult(
+                                        state.store(), firstOutcome, firstOutcomeAt);
+                                withManaged(endpoint, prefix + "/v6-shared-observer", resources, io, reopened -> {
+                                    try (var verifier = tls.openManager(managerImage, material.keys)) {
+                                        final var independent = TargetKafkaReceiptMtlsFixture.attached(
+                                                        reopened,
+                                                        prefix,
+                                                        directory,
+                                                        legacy,
+                                                        activeManagement,
+                                                        material.keys,
+                                                        rootAuthority,
+                                                        verifier)
+                                                .catalog();
+                                        final var oldAnchor =
+                                                independent.requireAnchor(active.protection(), active.binding());
+                                        final var newAnchor =
+                                                independent.requireAnchor(second.protection(), second.binding());
+                                        independent.requirePrepared(active.protection(), oldAnchor, first);
+                                        independent.requirePrepared(second.protection(), newAnchor, state.admission());
+                                        final var version = observer.client()
+                                                .get(key)
+                                                .version()
+                                                .versionId();
+                                        independent.bindPrepared(active.protection(), oldAnchor, first);
+                                        independent.bindPrepared(second.protection(), newAnchor, state.admission());
+                                        assertEquals(
+                                                version,
+                                                observer.client()
+                                                        .get(key)
+                                                        .version()
+                                                        .versionId());
+                                    }
+                                    return null;
+                                });
+                                System.out.printf(
+                                        "K2 shared protection: exact prepared Source %d/%d, scan anchors %d/%d, "
+                                                + "slot sequence=2 pending; independent bind retries wrote zero%n",
+                                        firstAt.offset(),
+                                        state.admissionSource().offset(),
+                                        active.binding().scanStartOffset(),
+                                        second.binding().scanStartOffset());
+                            }
                             if (cold) {
                                 broker.closeSourceWriter();
                                 return new TargetKafkaReceiptColdFixture.Prior(
@@ -367,7 +446,8 @@ final class TargetKafkaReceiptV6Fixture {
             OwnerLease lease,
             TargetBaselineKafkaBroker broker,
             OxiaSyncOwnerLeaseBackend.ClientHandle observer,
-            String rootKey)
+            String rootKey,
+            long expectedSequence)
             throws Exception {
         final var anchor = catalog.requireAnchor(active.protection(), active.binding());
         final var protectionKey =
@@ -404,7 +484,7 @@ final class TargetKafkaReceiptV6Fixture {
         assertTrue(lease.matchesTargetPublishOwner(admitted.body().owner()));
         final var mapping = admitted.kafkaMapping();
         assertNotNull(mapping);
-        assertEquals(1, mapping.logicalSequence());
+        assertEquals(expectedSequence, mapping.logicalSequence());
         mapping.requireOriginal(state.admission(), state.admissionSource());
         broker.requireOriginal(state.admission(), state.admissionSource());
         final TargetStoreBackend.ReadAuthority authority = (metadata, scope) -> {
