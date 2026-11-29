@@ -228,6 +228,10 @@ class TargetWorkerRuntimeConfigTest {
 
     /** Synthetic numeric fixture, not a release capacity declaration or runtime observation. */
     private Map<String, String> values() {
+        return values(root.resolve("db"));
+    }
+
+    static Map<String, String> values(Path dbPath) {
         // Satisfy the current fixed Native calculation only; the original Source frame hold is still absent.
         final long frameBytes = FIXED_SOURCE.fixedMaximumFrameBytes();
         final long sourceTaskBytes = Math.addExact(frameBytes, TargetSourcePosition.MAX_CANONICAL_BYTES);
@@ -244,7 +248,7 @@ class TargetWorkerRuntimeConfigTest {
                 Math.addExact(65536, Math.addExact(poolBytes, Math.multiplyExact(2, perShardInputBytes)));
         final long rssBytes = Math.addExact(heapBytes, 3 * 128 + 64);
         final var v = new HashMap<String, String>();
-        v.put("worker.rootPath", root.resolve("db").toString());
+        v.put("worker.rootPath", dbPath.toString());
         v.put("worker.maxOwnedShards", "2");
         v.put("worker.maxOpenShardDbs", "2");
         v.put("worker.maxOpenFilesPerDb", "8");

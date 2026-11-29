@@ -1,0 +1,88 @@
+// Host compilation only; the selected real-service test runs in an isolated Linux Java 21 runtime.
+gradle.projectsEvaluated {
+    def p = gradle.rootProject
+    if (p.name != 'nereus-delay') return
+    def runtime = p.sourceSets.test.runtimeClasspath
+    def console = p.configurations.detachedConfiguration(p.dependencies.create(
+            'org.junit.platform:junit-platform-console-standalone:1.13.4'))
+    p.tasks.register('prepareOxiaManagedLifecycle') {
+        dependsOn p.tasks.named('testClasses'), runtime
+        inputs.files(runtime, console)
+        doLast {
+            def destination = p.findProperty('oxiaManagedLifecycleDir')
+            if (destination == null || destination.toString().isBlank()) {
+                throw new GradleException('prepareOxiaManagedLifecycle requires -PoxiaManagedLifecycleDir=...')
+            }
+            def prepared = p.file(destination).canonicalFile
+            if (prepared.exists() && prepared.list().length != 0) {
+                throw new GradleException('managed lifecycle input directory must be isolated and empty')
+            }
+            prepared.mkdirs()
+            def copies = [:]
+            ['main', 'test'].each { name ->
+                p.sourceSets[name].output.files.eachWithIndex { original, index ->
+                    def from = original.canonicalFile
+                    def target = new File(prepared, "${name}-${index}")
+                    copies[from.path] = target
+                    if (from.exists()) {
+                        p.copy { spec -> spec.from(from); spec.into(target) }
+                    }
+                }
+            }
+            def hostRuntime = runtime.files.collect { it.canonicalFile }
+            def linuxRuntime = hostRuntime.findAll { original ->
+                if (!original.exists() && !copies.containsKey(original.path)) {
+                    throw new GradleException("runtime classpath input is absent: ${original}")
+                }
+                original.exists()
+            }.collect { original -> copies[original.path] ?: original }
+            def launcher = console.singleFile.canonicalFile
+            def classpath = [launcher] + linuxRuntime
+            classpath.each { entry ->
+                if (entry.path.contains(':') || entry.path.contains('\n')) {
+                    throw new GradleException("unsupported Java classpath path: ${entry}")
+                }
+            }
+            def quote = { String value -> '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"' }
+            def selection = 'com.nereusstream.delay.ownership.OxiaRealManagedRegistryLifecycleTest'
+            new File(prepared, 'java.args').text = [
+                '--show-version',
+                '-Xmx512m',
+                '-XX:MaxDirectMemorySize=256m',
+                '-Djava.io.tmpdir=/nereus-managed/native',
+                '-Djunit.jupiter.tempdir.basedir=/nereus-managed/data',
+                '-Xlog:class+load=info:file=/nereus-managed/reports/classes-%p.log',
+                '-cp', quote(classpath.collect { it.path }.join(':')),
+                'org.junit.platform.console.ConsoleLauncher', 'execute',
+                '--select-class', selection, '--fail-if-no-tests',
+                '--reports-dir=/nereus-managed/reports', '--disable-banner', '--details=tree'
+            ].join('\n') + '\n'
+            new File(prepared, 'runtime-classpath.txt').text = linuxRuntime.collect { it.path }.join('\n') + '\n'
+            new File(prepared, 'host-runtime-classpath.txt').text = hostRuntime.collect { it.path }.join('\n') + '\n'
+            new File(prepared, 'selection.txt').text = selection + '\n'
+            def mounts = [p.rootDir.parentFile.canonicalFile, gradle.gradleUserHomeDir.canonicalFile]
+            classpath.each { entry ->
+                if (!entry.toPath().startsWith(prepared.toPath())
+                        && !mounts.any { entry.toPath().startsWith(it.toPath()) }) {
+                    mounts.add(entry)
+                }
+            }
+            mounts.each { entry ->
+                if (entry.path.contains(',') || entry.path.contains('\n')) {
+                    throw new GradleException("unsupported Docker bind path: ${entry}")
+                }
+            }
+            new File(prepared, 'mounts.txt').text = mounts.unique().collect { it.path }.join('\n') + '\n'
+            p.copy {
+                from p.file('src/main/resources/META-INF/nereus-delay-oxia-client-lifecycle.properties')
+                into prepared
+            }
+            p.sourceSets.main.output.files.each { original ->
+                def identity = new File(original, 'META-INF/nereus-delay-source-identity.properties')
+                if (identity.isFile()) {
+                    p.copy { spec -> spec.from(identity); spec.into(prepared) }
+                }
+            }
+        }
+    }
+}
