@@ -233,8 +233,7 @@ record TargetKafkaReceiptMtlsFixture(
         }
     }
 
-    private KafkaClientArtifactTargetReceiptManagement openManager(
-            TargetKafkaReceiptManagementImage image, KeyPair keys) {
+    KafkaClientArtifactTargetReceiptManagement openManager(TargetKafkaReceiptManagementImage image, KeyPair keys) {
         return KafkaClientArtifactTargetReceiptManagement.open(manager, image, keys.getPrivate(), DEADLINE, 32, 3);
     }
 
@@ -292,10 +291,9 @@ record TargetKafkaReceiptMtlsFixture(
                 .collect(Collectors.toSet());
     }
 
-    private record Attached(
-            OxiaSyncTargetKafkaReceiptProtectionCatalog catalog, TargetKafkaReceiptProtectionTrust trust) {}
+    record Attached(OxiaSyncTargetKafkaReceiptProtectionCatalog catalog, TargetKafkaReceiptProtectionTrust trust) {}
 
-    private static Attached attached(
+    static Attached attached(
             OxiaSyncOwnerLeaseBackend.ClientHandle handle,
             String prefix,
             Path directory,

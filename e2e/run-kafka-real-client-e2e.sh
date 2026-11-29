@@ -148,6 +148,11 @@ case "${NEREUS_DELAY_K2_MANAGEMENT_MTLS:-0}" in
      compose+=(-f "${script_dir}/docker-compose.kafka-k2-mtls.yml") ;;
   *) echo "NEREUS_DELAY_K2_MANAGEMENT_MTLS must be 0 or 1" >&2; exit 1 ;;
 esac
+case "${NEREUS_DELAY_K2_VERIFY_V6:-0}" in
+  0) ;;
+  1) test "${NEREUS_DELAY_K2_MANAGEMENT_MTLS:-0}" = 1 ;;
+  *) echo "NEREUS_DELAY_K2_VERIFY_V6 must be 0 or 1" >&2; exit 1 ;;
+esac
 if [[ "${pulsar_target_baseline_publication_only}" != "0" && "${pulsar_target_baseline_publication_only}" != "1" ]]; then
   echo "NEREUS_DELAY_PULSAR_TARGET_BASELINE_PUBLICATION_ONLY must be 0 or 1" >&2
   exit 1
@@ -1240,6 +1245,13 @@ if [[ "${target_native_recovery_only}" == "1" || "${target_baseline_reclaim_only
     target_destination_suffix="target-native-recovery-unused"
   fi
   start_oxia
+  if [[ "${NEREUS_DELAY_K2_VERIFY_V6:-0}" == "1" ]]; then
+    GRADLE_USER_HOME="${gradle_user_home}" \
+      "${script_dir}/run-kafka-target-v6-linux-test.sh" \
+      "${image}" "${compose_project}_default" "$("${oxia_compose[@]}" ps -q oxia)" "${client_jar}" \
+      "${source_topic}-${target_source_suffix}" "${source_topic}-${target_destination_suffix}"
+    exit 0
+  fi
   NEREUS_DELAY_OXIA_ENDPOINT="${oxia_endpoint}" NEREUS_DELAY_OXIA_NAMESPACE=default \
     GRADLE_USER_HOME="${gradle_user_home}" ./gradlew \
     --init-script "${script_dir}/target-baseline-publication.gradle" testRealKafkaTargetPublication \

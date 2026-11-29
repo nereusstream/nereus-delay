@@ -154,6 +154,16 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 throws Exception;
     }
 
+    record KafkaReceiptPreparation(
+            com.nereusstream.delay.protocol.TargetKafkaReceiptBinding binding,
+            CapacityVector allocated,
+            java.util.function.Consumer<SystemMutation> bindPrepared,
+            java.util.function.BiFunction<
+                            SystemMutation,
+                            KafkaSourcePosition,
+                            TargetPublishAdmissionVerifier.MaterializationAuthority>
+                    materialization) {}
+
     record OpenedShard(
             TargetStoreBackend backend, KafkaSourcePosition rootSource, OwnerIdentity owner, OriginalControl root) {}
 
@@ -262,7 +272,29 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             ChannelOpening channelOpening)
             throws Exception {
         final long deadline = Math.addExact(System.currentTimeMillis(), WINDOW_MS);
-        final var fixture = new TargetProtocolStoreTestFixture(deadline, deadline);
+        return open(
+                root,
+                new TargetProtocolStoreTestFixture(deadline, deadline),
+                physical,
+                artifacts,
+                source,
+                managedCapability,
+                nativePolicy,
+                owner,
+                channelOpening);
+    }
+
+    static TargetBaselinePublicationFixture open(
+            Path root,
+            TargetProtocolStoreTestFixture fixture,
+            CanonicalTargetPartition physical,
+            ArtifactGenerationSet artifacts,
+            Source source,
+            DeliveryCapabilitySemantic managedCapability,
+            TargetNativePublicationTestPolicy nativePolicy,
+            OwnerOpening owner,
+            ChannelOpening channelOpening)
+            throws Exception {
         final var config = ShardStoreConfig.defaults(root);
         final var resources = WorkerRuntimeTestSupport.openWithSyntheticObservation(config);
         ShardStore store = null;
@@ -737,6 +769,10 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     }
 
     TargetPublishAdmissionStore.Applied admit(long now) throws Exception {
+        return admit(now, null);
+    }
+
+    TargetPublishAdmissionStore.Applied admit(long now, KafkaReceiptPreparation kafka) throws Exception {
         if (admission != null) {
             throw new IllegalStateException("fixture admits its one original message only once");
         }
@@ -779,6 +815,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         assertEquals(CurrentSendWorkKind.CLAIMED, message().runtime().currentWorkKind());
         final long[] reserve = new long[CapacityDimension.COUNT];
         reserve[CapacityDimension.RESULT_BYTES.wireValue() - 1] = 64 << 10;
+        final var allocated = kafka == null ? CapacityVector.empty() : kafka.allocated();
         final var admissions = admissions();
         final var body = admissions.prepareBody(
                 budget(),
@@ -787,32 +824,40 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 capability.ref(),
                 artifacts.setDigest(),
                 fixture.sourceRetryUntil,
-                new CapacityVector(reserve),
-                CapacityVector.empty(),
+                new CapacityVector(reserve).add(allocated),
+                allocated,
                 time,
                 currentPolicy,
+                kafka == null ? null : kafka.binding(),
                 (a, b) -> guard());
         admission = new TargetPublishAdmissionMutationFactory(1, fixture.keys.getPrivate(), 1 << 20).sign(body);
+        if (kafka != null) {
+            kafka.bindPrepared().accept(admission);
+        }
         admissionSource = source.append(admission);
         admissionInput = new TargetCheckpointDependencies.AdmissionImage(admissionSource, admission);
         originalProfileUses.add(new OriginalProfileUse(destination, admissionSource, queue.profiles()));
         originalProfileUses.add(new OriginalProfileUse(capability, admissionSource, queue.profiles()));
         final var originalSource = admissionSource;
-        final TargetPublishAdmissionVerifier.MaterializationAuthority originalMaterial = nativePolicy == null
-                ? (actual, p) -> {
-                    assertArrayEquals(body.canonicalBytes(), actual.canonicalBytes());
-                    assertEquals(originalSource, p);
-                    actual.channel().requireExactFrozenIdentity(channel);
-                    assertArrayEquals(
-                            artifacts.setDigest(), actual.publication().artifactGenerationSetDigest());
-                    assertEquals(physical, actual.publication().physical());
-                }
-                : nativePolicy.captureAdmission(body, originalSource, priorSource, publication);
+        final TargetPublishAdmissionVerifier.MaterializationAuthority originalMaterial = kafka != null
+                ? kafka.materialization().apply(admission, originalSource)
+                : nativePolicy == null
+                        ? (actual, p) -> {
+                            assertArrayEquals(body.canonicalBytes(), actual.canonicalBytes());
+                            assertEquals(originalSource, p);
+                            actual.channel().requireExactFrozenIdentity(channel);
+                            assertArrayEquals(
+                                    artifacts.setDigest(), actual.publication().artifactGenerationSetDigest());
+                            assertEquals(physical, actual.publication().physical());
+                        }
+                        : nativePolicy.captureAdmission(body, originalSource, priorSource, publication);
         admissionAuthorization = new TargetPublishAdmissionVerifier.Authorization(
                 fixture.keys.getPublic(),
-                nativePolicy == null
-                        ? ProtocolTuple.targetMaterializedPublishAdmission()
-                        : ProtocolTuple.targetNativeMaterializedPublishAdmission(),
+                kafka != null
+                        ? ProtocolTuple.targetKafkaReceiptPublishAdmission()
+                        : nativePolicy == null
+                                ? ProtocolTuple.targetMaterializedPublishAdmission()
+                                : ProtocolTuple.targetNativeMaterializedPublishAdmission(),
                 1,
                 CLOCK_DIVERGENCE_MS,
                 ENQUEUE_AGE_MS,
@@ -1223,9 +1268,12 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                     case KAFKA -> "kafka";
                     case PULSAR -> "pulsar";
                 };
-        final var template = TargetDispatchCompatibility.decode(vector(
-                "target-compatibility",
-                managedCapability == null ? baseline + ".baseline.dispatch" : "pulsar.journal.dispatch"));
+        final String dispatchVector = managedCapability == null
+                ? baseline + ".baseline.dispatch"
+                : managedCapability.outcomeCapability() == OutcomeCapability.KAFKA_TRANSACTIONAL_RECEIPT
+                        ? "kafka.receipt.dispatch"
+                        : "pulsar.journal.dispatch";
+        final var template = TargetDispatchCompatibility.decode(vector("target-compatibility", dispatchVector));
         final var dispatch = new TargetDispatchCompatibility(
                 physical.id(),
                 template.authorizationScope(),
@@ -1724,9 +1772,11 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 };
         final var template = TargetChannelIdentity.decode(vector(
                 "target-binding-channel",
-                dispatch.capability().outcomeCapability() == OutcomeCapability.PULSAR_BROKER_DEDUP
-                        ? "channel.pulsar.journal"
-                        : "channel." + baseline + ".baseline"));
+                switch (dispatch.capability().outcomeCapability()) {
+                    case KAFKA_TRANSACTIONAL_RECEIPT -> "channel.kafka.receipt";
+                    case PULSAR_BROKER_DEDUP -> "channel.pulsar.journal";
+                    default -> "channel." + baseline + ".baseline";
+                }));
         final var context = new TargetChannelIdentity.Context(
                 fixture.scope.shard(),
                 dispatch.target(),

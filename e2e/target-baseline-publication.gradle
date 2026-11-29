@@ -35,6 +35,13 @@ gradle.projectsEvaluated {
         }
         testLogging { events 'passed', 'failed', 'skipped'; showStandardStreams = true }
     }
+    p.tasks.register('writeRealKafkaTargetRuntime') {
+        dependsOn compile, runtime
+        doLast {
+            def path = p.file(p.property('realKafkaTargetRuntimeFile'))
+            path.text = p.files(classes, runtime).files.findAll { it.exists() }.collect { it.canonicalPath }.join(':')
+        }
+    }
     def pulsar = p.findProperty('pulsarClientClasspath')
     def pulsarFiles = pulsar == null ? p.files() : p.files(pulsar.toString().split(File.pathSeparator))
     // Match the locked P1 SDK's compileOnly annotations without changing Delay dependencies or runtime.

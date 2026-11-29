@@ -76,10 +76,18 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
         final String prefix = "k2-legacy-catalog/" + UUID.randomUUID();
         final String rootKey = prefix + "/target-kafka-receipt-storage";
         final String receiptTopic = required("kafkaTargetTopic") + "-receipt";
-        final var material = new TargetProtocolStoreTestFixture();
-        final var controlKeys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        final boolean verifyV6 = "1".equals(System.getenv("NEREUS_DELAY_K2_VERIFY_V6"));
+        final long retryUntil =
+                System.currentTimeMillis() + Duration.ofMinutes(4).toMillis();
+        final var material = verifyV6
+                ? new TargetProtocolStoreTestFixture(retryUntil, retryUntil)
+                : new TargetProtocolStoreTestFixture();
+        final var controlKeys = verifyV6
+                ? material.keys
+                : KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         final Path inputs = directory.toRealPath();
         final var tls = TargetKafkaReceiptMtlsFixture.configured(bootstrap);
+        assertTrue(!verifyV6 || tls != null, "v6 requires the isolated Kafka mTLS cluster");
         final var connection = tls == null ? Map.<String, Object>of("bootstrap.servers", bootstrap) : tls.bootstrap();
         try (var source = new TargetBaselineKafkaBroker(
                         bootstrap,
@@ -105,7 +113,8 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
                     material,
                     deploymentRoot,
                     false,
-                    tls != null);
+                    tls != null,
+                    verifyV6);
             assertNull(inspector.client().get(rootKey));
             assertNull(inspector.client().get(rootKey + "-guard"));
             writeLegacyInputs(inputs, artifact, controlKeys.getPublic().getEncoded());
@@ -219,6 +228,26 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
                 observeNextManagementPrerequisite(admin, management.physicalTopic());
                 return;
             }
+            if (verifyV6) {
+                final var receipt = createReceiptTopic(
+                        admin,
+                        receiptTopic + "-active",
+                        Math.addExact(material.scope.shard().partition(), 1));
+                TargetKafkaReceiptV6Fixture.verify(
+                        tls,
+                        admin,
+                        inspector,
+                        receipt,
+                        endpoint,
+                        prefix,
+                        inputs,
+                        artifact,
+                        material,
+                        signed.authority(),
+                        resources,
+                        io);
+                return;
+            }
             final var next = management(
                     source,
                     admin,
@@ -230,7 +259,8 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
                     material,
                     deploymentRoot,
                     true,
-                    true);
+                    true,
+                    false);
             tls.prepareAdmin(
                     admin,
                     TargetKafkaReceiptManagementImage.decode(next.image()).physicalTopic());
@@ -282,39 +312,13 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
             TargetProtocolStoreTestFixture fixture,
             byte[] deploymentRoot,
             boolean activeTopic,
-            boolean mtls)
+            boolean mtls,
+            boolean reuseActor)
             throws Exception {
-        final var receiptConfiguration = Map.of(
-                "cleanup.policy", "delete", "message.timestamp.type", "LogAppendTime", "min.insync.replicas", "2");
         final int partitions = activeTopic ? Math.addExact(fixture.scope.shard().partition(), 1) : 1;
-        admin.createTopics(List.of(new NewTopic(receiptTopic, partitions, (short) 3).configs(receiptConfiguration)))
-                .all()
-                .get(20, TimeUnit.SECONDS);
-        final String cluster = admin.describeCluster().clusterId().get(10, TimeUnit.SECONDS);
-        final var topic = admin.describeTopics(List.of(receiptTopic))
-                .allTopicNames()
-                .get(10, TimeUnit.SECONDS)
-                .get(receiptTopic);
-        assertEquals(partitions, topic.partitions().size());
-        assertEquals(3, topic.partitions().getFirst().replicas().size());
-        final var topicId = new UUID(
-                topic.topicId().getMostSignificantBits(), topic.topicId().getLeastSignificantBits());
-        final var receipt = BrokerResourceIdentity.kafka(new KafkaBrokerResourceIdentity(cluster, topicId));
-        final var original = DeliveryCapabilitySemantic.decode(
-                TargetBaselinePublicationFixture.vector("target-compatibility", "kafka.receipt.capability"));
-        final var capability = new DeliveryCapabilitySemantic(
-                original.adapterKind(),
-                original.outcomeCapability(),
-                original.timingCapabilityBits(),
-                receipt,
-                partitions,
-                original.minimumEvidenceRetentionMs(),
-                original.minimumDedupHorizonMs(),
-                original.maximumCertifiedProducerKeys(),
-                original.brokerPrerequisiteDigest(),
-                original.sourceLockDigest(),
-                original.adapterConformanceVersion(),
-                original.rejectionClassifierVersion());
+        final var provisioned = createReceiptTopic(admin, receiptTopic, partitions);
+        final var receipt = provisioned.resource();
+        final var capability = provisioned.capability();
         final var profiles =
                 TargetBaselinePublicationFixture.queueProfiles(source.target(), fixture.scope.shard(), capability);
         final var context = new TargetChannelIdentity.Context(
@@ -343,7 +347,7 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
                 until,
                 1);
         final var actor = new ControlAuthorizationContext(
-                Bytes.sha256(Bytes.utf8(prefix + "/legacy-operator")),
+                reuseActor ? fixture.actor.actorIdHash() : Bytes.sha256(Bytes.utf8(prefix + "/legacy-operator")),
                 TargetKafkaLegacyCatalogFixture.ROLES,
                 fixture.actor.tenantResourceScopeHash());
         final var request = TargetChannelControlRequest.create(
@@ -379,6 +383,42 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
                         at.canonicalBytes(),
                         prepared.control().canonicalBytes()));
         return TargetKafkaReceiptControlArtifact.signManagement(deployment, prepared.control(), at, keys.getPrivate());
+    }
+
+    record ReceiptTopic(String name, BrokerResourceIdentity resource, DeliveryCapabilitySemantic capability) {}
+
+    static ReceiptTopic createReceiptTopic(Admin admin, String receiptTopic, int partitions) throws Exception {
+        final var receiptConfiguration = Map.of(
+                "cleanup.policy", "delete", "message.timestamp.type", "LogAppendTime", "min.insync.replicas", "2");
+        admin.createTopics(List.of(new NewTopic(receiptTopic, partitions, (short) 3).configs(receiptConfiguration)))
+                .all()
+                .get(20, TimeUnit.SECONDS);
+        final String cluster = admin.describeCluster().clusterId().get(10, TimeUnit.SECONDS);
+        final var topic = admin.describeTopics(List.of(receiptTopic))
+                .allTopicNames()
+                .get(10, TimeUnit.SECONDS)
+                .get(receiptTopic);
+        assertEquals(partitions, topic.partitions().size());
+        assertEquals(3, topic.partitions().getFirst().replicas().size());
+        final var topicId = new UUID(
+                topic.topicId().getMostSignificantBits(), topic.topicId().getLeastSignificantBits());
+        final var receipt = BrokerResourceIdentity.kafka(new KafkaBrokerResourceIdentity(cluster, topicId));
+        final var original = DeliveryCapabilitySemantic.decode(
+                TargetBaselinePublicationFixture.vector("target-compatibility", "kafka.receipt.capability"));
+        final var capability = new DeliveryCapabilitySemantic(
+                original.adapterKind(),
+                original.outcomeCapability(),
+                original.timingCapabilityBits(),
+                receipt,
+                partitions,
+                original.minimumEvidenceRetentionMs(),
+                original.minimumDedupHorizonMs(),
+                original.maximumCertifiedProducerKeys(),
+                original.brokerPrerequisiteDigest(),
+                original.sourceLockDigest(),
+                original.adapterConformanceVersion(),
+                original.rejectionClassifierVersion());
+        return new ReceiptTopic(receiptTopic, receipt, capability);
     }
 
     private static void writeLegacyInputs(Path directory, TargetKafkaReceiptControlArtifact artifact, byte[] publicKey)
@@ -490,11 +530,11 @@ class TargetKafkaLegacyCatalogUpgradeRealTest {
             TargetCatalogRootAuthority authority,
             byte[] session) {}
 
-    private interface ManagedAction<T> {
+    interface ManagedAction<T> {
         T run(OxiaSyncOwnerLeaseBackend.ClientHandle handle) throws Exception;
     }
 
-    private static <T> T withManaged(
+    static <T> T withManaged(
             String endpoint,
             String prefix,
             SharedRocksDbResources resources,
