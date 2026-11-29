@@ -8,7 +8,7 @@ import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
 import com.nereusstream.delay.store.BoundedReadBudget;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.Executor;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -34,8 +34,19 @@ public record TargetWorkerPublishingConfiguration(
             TargetPulsarPublishExecutor.ResultAuthority results,
             PulsarAttemptJournal.NegativeSettlementAuthority negativeAuthority,
             Runnable protection,
-            TargetJournalNegativeSettlementMaintenance.History history)
+            TargetJournalNegativeSettlementMaintenance.History history,
+            TargetPublishRecoveryMaintenance.PulsarHistory resolutionHistory)
             implements Endpoint {
+        public Managed(
+                BoundedDestinationPublishAdapter.TargetPreparedPublishPreflight ordinaryGate,
+                BoundedDestinationPublishAdapter.TargetNativePreparedPublishPreflight nativeGate,
+                TargetPulsarPublishExecutor.ResultAuthority results,
+                PulsarAttemptJournal.NegativeSettlementAuthority negativeAuthority,
+                Runnable protection,
+                TargetJournalNegativeSettlementMaintenance.History history) {
+            this(ordinaryGate, nativeGate, results, negativeAuthority, protection, history, null);
+        }
+
         public Managed {
             Objects.requireNonNull(ordinaryGate);
             Objects.requireNonNull(nativeGate);
@@ -109,13 +120,14 @@ public record TargetWorkerPublishingConfiguration(
             OwnedSourceSystemWriter writer,
             PulsarAttemptJournal journal,
             TargetWorkerPublicationDispatch dispatch,
-            Executor io) {
+            ThreadPoolExecutor io) {
         final var adapter = dispatch.adapter();
         final var managed = endpoints.stream()
                 .filter(Managed.class::isInstance)
                 .map(Managed.class::cast)
                 .findFirst();
         TargetPulsarPublishRuntime driver = null;
+        TargetPublishRecoveryMaintenance.Pulsar pulsarRecovery = null;
         if (managed.isPresent()) {
             final var selected = managed.orElseThrow();
             driver = worker.configurePulsarPublishing(
@@ -144,6 +156,10 @@ public record TargetWorkerPublishingConfiguration(
                     selected.history(),
                     io,
                     ownerClock);
+            if (selected.resolutionHistory() != null) {
+                pulsarRecovery = new TargetPublishRecoveryMaintenance.Pulsar(
+                        journal, selected.protection(), selected.resolutionHistory(), io);
+            }
         }
         for (var endpoint : endpoints) {
             switch (endpoint) {
@@ -194,7 +210,8 @@ public record TargetWorkerPublishingConfiguration(
                 }
             }
         }
-        worker.configurePublishRecoveryMaintenance(outcomes, writer, reads, recoveryHistory, ownerClock);
+        worker.configurePublishRecoveryMaintenance(
+                outcomes, writer, reads, recoveryHistory, ownerClock, pulsarRecovery);
         return Objects.requireNonNull(driver);
     }
 }

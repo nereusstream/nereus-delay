@@ -12,10 +12,14 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.adapter.DestinationPublishResult;
+import com.nereusstream.delay.adapter.PulsarAttemptJournal;
+import com.nereusstream.delay.adapter.PulsarJournalResource;
+import com.nereusstream.delay.adapter.PulsarPreparedRecordFactory;
 import com.nereusstream.delay.adapter.TargetOrdinaryPublishRequest;
 import com.nereusstream.delay.ownership.TargetPublishOutcomeMutationFactory;
 import com.nereusstream.delay.ownership.TargetSourceAuthorityPreparation;
 import com.nereusstream.delay.ownership.TargetTimeFenceMutationFactory;
+import com.nereusstream.delay.ownership.TargetWorkerHostTestBridge;
 import com.nereusstream.delay.protocol.ArtifactGenerationSet;
 import com.nereusstream.delay.protocol.CanonicalProtobuf;
 import com.nereusstream.delay.protocol.CanonicalTargetPartition;
@@ -46,12 +50,181 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class TargetUnusedReserveDiscoveryTest {
     @TempDir
     Path directory;
+
+    @Test
+    void managedRecoveryAdvancesPastAnUnfinishedJournalAndRevisitsItAtTheSameSourceCut() throws Exception {
+        final long retryUntil = System.currentTimeMillis() + 240_000;
+        final var fixture = new TargetProtocolStoreTestFixture(retryUntil, retryUntil);
+        final var source = new OrderedSource(fixture.origin);
+        final var config = ShardStoreConfig.defaults(directory);
+        final var physical = CanonicalTargetPartition.decode(vector("target-compatibility", "pulsar.target"));
+        final var managed = TargetDispatchCompatibility.decode(
+                        vector("target-compatibility", "pulsar.journal.dispatch"))
+                .capability();
+        final var artifacts = ArtifactGenerationSet.current(1, PulsarSourceLock.digest(), bytes(32, 0x74));
+        try (var resources = WorkerRuntimeTestSupport.openWithSyntheticObservation(config);
+                var store = ShardStore.createTarget(config, fixture.scope.shard(), resources);
+                var io = new ThreadPoolExecutor(
+                        1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1), new ThreadPoolExecutor.AbortPolicy())) {
+            final var shard = TargetBaselinePublicationFixture.openShard(store, fixture, source, null);
+            final var first = TargetBaselinePublicationFixture.onShard(
+                    store,
+                    fixture,
+                    shard,
+                    physical,
+                    artifacts,
+                    source,
+                    managed,
+                    queueSeed(fixture, 0x60, 1),
+                    "first",
+                    0x63);
+            final var second = TargetBaselinePublicationFixture.onShard(
+                    store,
+                    fixture,
+                    shard,
+                    new CanonicalTargetPartition(physical.resource(), physical.physicalPartition() + 1),
+                    artifacts,
+                    source,
+                    managed,
+                    queueSeed(fixture, 0x64, 3),
+                    "second",
+                    0x67);
+            final long due = Math.max(first.deliverAtEpochMs(), second.deliverAtEpochMs());
+            source.notBefore(due);
+            final var entries = new AtomicLong();
+            final var journal = PulsarAttemptJournal.forTargets(
+                    fixture.scope.shard(),
+                    // Only the Journal append port and Source positions are controlled in this Store test.
+                    request -> new PulsarAttemptJournal.JournalPosition(1, entries.getAndIncrement(), 0, 1, due),
+                    new PulsarJournalResource(
+                            "managed-recovery-test",
+                            bytes(32, 0x75),
+                            "persistent://public/default/managed-recovery-test",
+                            1,
+                            fixture.scope.shard().partition()),
+                    16,
+                    1 << 20);
+            final var firstMapping = ownershipStarted(first, due, journal);
+            final var secondMapping = ownershipStarted(second, due, journal);
+            final TargetStoreBackend.ReadAuthority read = (metadata, scope) -> guard();
+            final var discovery = new TargetPublishRecoveryDiscovery(shard.backend(), fixture.scope, fixture.lineage);
+            final long before = store.latestSequenceNumber();
+            final var cut = store.appliedShardLogPosition();
+            final var page = discovery.scanPulsarUnknown(budget(), null, 1, read);
+            final var earlier = page.entries().getFirst();
+            final var laterPage = discovery.scanPulsarUnknown(budget(), page.continuation(), 1, read);
+            final var later = laterPage.entries().getFirst();
+            final boolean firstIsEarlier = Arrays.equals(
+                    firstMapping.publishAttemptId(), earlier.attempt().publishAttemptId());
+            final var unfinished = firstIsEarlier ? firstMapping : secondMapping;
+            final var published = firstIsEarlier ? secondMapping : firstMapping;
+            journal.markPublished(published);
+            assertTrue(TargetWorkerHostTestBridge.preparePulsarRecovery(
+                            journal,
+                            () -> assertEquals(cut, store.appliedShardLogPosition()),
+                            (selected, mapping) -> {
+                                throw new AssertionError("unfinished Journal must not load history");
+                            },
+                            io,
+                            earlier,
+                            image -> {
+                                throw new AssertionError("unfinished Journal must not load UNKNOWN");
+                            },
+                            image -> {
+                                throw new AssertionError("unfinished Journal has no proposal");
+                            },
+                            () -> assertFalse(store.isClosed()))
+                    .get(5, TimeUnit.SECONDS)
+                    .isEmpty());
+            assertHistoryReached(journal, published, later, io, store);
+            assertTrue(discovery
+                    .scanPulsarUnknown(budget(), laterPage.continuation(), 1, read)
+                    .complete());
+
+            journal.markPublished(unfinished);
+            final var revisited = discovery
+                    .scanPulsarUnknown(budget(), null, 1, read)
+                    .entries()
+                    .getFirst();
+            assertArrayEquals(earlier.envelopeDigest(), revisited.envelopeDigest());
+            assertHistoryReached(journal, unfinished, revisited, io, store);
+            assertEquals(before, store.latestSequenceNumber());
+            assertEquals(cut, store.appliedShardLogPosition());
+            assertEquals(
+                    TargetQuotaAttemptBudget.Phase.UNKNOWN,
+                    first.attemptBudget().phase());
+            assertEquals(
+                    TargetQuotaAttemptBudget.Phase.UNKNOWN,
+                    second.attemptBudget().phase());
+        }
+    }
+
+    private static PulsarAttemptJournal.Mapping ownershipStarted(
+            TargetBaselinePublicationFixture state, long due, PulsarAttemptJournal journal) throws Exception {
+        final var applied = state.admit(due);
+        final var payload = applied.message().inlinePayload();
+        final var request = TargetOrdinaryPublishRequest.fromApplied(
+                applied, PayloadForPublish.inline(payload), ResolvedPayload.of(payload), state.artifacts());
+        final var publication = request.publication();
+        final var mapping = journal.appendOrReuseCurrent(
+                        PulsarAttemptJournal.ProducerKey.target(publication.channel(), publication.physical()),
+                        PulsarPreparedRecordFactory.targetJournalIdentity(
+                                publication,
+                                applied.message(),
+                                PayloadForPublish.inline(payload),
+                                state.admissionSource()))
+                .record()
+                .mapping();
+        journal.markOwnershipStarted(mapping);
+        final var result = DestinationPublishResult.unknown(StableCode.DESTINATION_OUTCOME_UNKNOWN, null);
+        final var outcome = new TargetPublishOutcomeMutationFactory(
+                        1, state.fixture().keys.getPrivate())
+                .create(applied, result, state.outcomeContext(request, result));
+        assertEquals(ApplyStatus.APPLIED, state.applyOutcome(outcome, result).applyStatus());
+        return mapping;
+    }
+
+    private static void assertHistoryReached(
+            PulsarAttemptJournal journal,
+            PulsarAttemptJournal.Mapping mapping,
+            TargetPublishRecoveryDiscovery.Reference reference,
+            ThreadPoolExecutor io,
+            ShardStore store) {
+        final var unavailable = new IllegalStateException("this local Journal fixture has no SERVICE authority");
+        final var failure =
+                assertThrows(ExecutionException.class, () -> TargetWorkerHostTestBridge.preparePulsarRecovery(
+                                journal,
+                                () -> assertFalse(store.isClosed()),
+                                (selected, actual) -> {
+                                    assertArrayEquals(
+                                            mapping.publishAttemptId(),
+                                            selected.attempt().publishAttemptId());
+                                    assertArrayEquals(mapping.canonicalBytes(), actual.canonicalBytes());
+                                    throw unavailable;
+                                },
+                                io,
+                                reference,
+                                image -> {
+                                    throw new AssertionError("unavailable SERVICE history must not reach the Store");
+                                },
+                                image -> {
+                                    throw new AssertionError("unavailable SERVICE history has no proposal");
+                                },
+                                () -> assertFalse(store.isClosed()))
+                        .get(5, TimeUnit.SECONDS));
+        assertEquals(unavailable, failure.getCause());
+    }
 
     @Test
     void completedManagedAttemptCannotBlockBaselineDiscovery() throws Exception {

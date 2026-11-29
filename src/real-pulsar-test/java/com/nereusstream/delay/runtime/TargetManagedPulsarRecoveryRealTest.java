@@ -21,6 +21,8 @@ import com.nereusstream.delay.ownership.OwnerLease;
 import com.nereusstream.delay.ownership.OxiaOwnerLeaseStore;
 import com.nereusstream.delay.ownership.SourceAssignment;
 import com.nereusstream.delay.ownership.TargetPublishOutcomeMutationFactory;
+import com.nereusstream.delay.ownership.TargetPublishRecoveryMaintenance;
+import com.nereusstream.delay.ownership.TargetWorkerHostTestBridge;
 import com.nereusstream.delay.ownership.TargetWorkerOwnerActivation;
 import com.nereusstream.delay.ownership.WorkerPublishOutcomeMutationFactory.OutcomeContext;
 import com.nereusstream.delay.protocol.ArtifactGenerationSet;
@@ -60,9 +62,15 @@ import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -297,7 +305,9 @@ class TargetManagedPulsarRecoveryRealTest {
                 source.requireOriginalAndCaptureBarrier(hold.mutation(), hold.source())
                         .exclusiveOffset());
         resource.requireResolutionRetention(minimumRetentionMs);
-        try (var reopened = resource.open(() -> requireCurrent(leases, active))) {
+        try (var reopened = resource.open(() -> requireCurrent(leases, active));
+                var io = new ThreadPoolExecutor(
+                        1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1), new ThreadPoolExecutor.AbortPolicy())) {
             assertEquals(3, reopened.replayedRecords());
             final var journal = reopened.journal();
             final var mapping =
@@ -320,27 +330,136 @@ class TargetManagedPulsarRecoveryRealTest {
             assertArrayEquals(resource.resource().resourceIncarnation(), cursor.evidenceResourceIncarnation());
             assertEquals(resource.resource().physicalTopic(), cursor.physicalTopic());
             assertEquals(resource.resource().physicalTopicCreationTimestamp(), cursor.physicalTopicCreationTimestamp());
-            final var context = publishedContext(admission, prior.policy(), service.validUntil());
+            final var context = new AtomicReference<OutcomeContext>();
+            final var signings = new AtomicInteger();
             final var signer =
                     new TargetPublishOutcomeMutationFactory(3, service.keys().getPrivate(), at -> {
                         requireCurrent(leases, active);
-                        assertEquals(context.observedAt(), at);
+                        assertEquals(context.get().observedAt(), at);
                         service.requireCurrent(service.identity());
                     });
-            final var resolved = signer.createPulsarResolution(
-                    unknown,
-                    journal,
-                    service.identity(),
-                    context,
-                    (exact, writer, candidate, observedCursor, evidence) -> {
-                        service.requireCurrent(writer);
-                        resource.requireOpen();
-                        assertArrayEquals(mapping.canonicalBytes(), candidate.canonicalBytes());
-                        assertEquals(cursor, observedCursor);
-                        unknown.requireSame(exact);
-                        assertEquals(PublishEvidenceKind.PULSAR_ATTEMPT_JOURNAL, evidence.evidenceKind());
-                        assertEquals(EvidenceVerificationStatus.VERIFIED_PUBLISHED, evidence.verificationStatus());
-                    });
+            final var discovery = new TargetPublishRecoveryDiscovery(backend, scope, prior.fixture().lineage);
+            final long beforeDiscovery = store.latestSequenceNumber();
+            final var page = discovery.scanPulsarUnknown(budget(), null, 1, reads);
+            final var reference = page.entries().getFirst();
+            assertEquals(TargetPublishRecoveryDiscovery.Stop.PAGE_LIMIT, page.stop());
+            assertEquals(prior.source(), reference.source());
+            assertTrue(discovery
+                    .scanPulsarUnknown(budget(), page.continuation(), 1, reads)
+                    .complete());
+            final var replay = new TargetSystemReplayStore(backend, scope, prior.fixture().lineage, 16, 1);
+            final var caller = Thread.currentThread();
+            final var retained = new AtomicReference<SystemMutation>();
+            final var mayReplaceAfter = new AtomicReference<SystemMutationResult>();
+            final Supplier<CompletableFuture<Optional<SystemMutation>>> load =
+                    () -> TargetWorkerHostTestBridge.preparePulsarRecovery(
+                            journal,
+                            resource::requireOpen,
+                            (selected, published) -> {
+                                assertFalse(caller == Thread.currentThread());
+                                assertArrayEquals(mapping.canonicalBytes(), published.canonicalBytes());
+                                selected.requireImage(prior.admission(), prior.source());
+                                try {
+                                    source.requireOriginalAndCaptureBarrier(prior.admission(), prior.source());
+                                    source.requireOriginalAndCaptureBarrier(hold.mutation(), hold.source());
+                                    resource.requireResolutionRetention(minimumRetentionMs);
+                                } catch (Exception failure) {
+                                    throw new IllegalStateException(
+                                            "original Source/Journal protection unavailable", failure);
+                                }
+                                final var actualContext = publishedContext(
+                                        admission,
+                                        prior.policy(),
+                                        service.validUntil() - (mayReplaceAfter.get() == null ? 1 : 0));
+                                context.set(actualContext);
+                                return Optional.of(new TargetPublishRecoveryMaintenance.PulsarInput(
+                                        prior.admission(),
+                                        service.identity(),
+                                        actualContext,
+                                        signer,
+                                        service.keys().getPublic(),
+                                        (exact, writer, candidate, observedCursor, evidence) -> {
+                                            service.requireCurrent(writer);
+                                            resource.requireOpen();
+                                            assertArrayEquals(mapping.canonicalBytes(), candidate.canonicalBytes());
+                                            assertEquals(cursor, observedCursor);
+                                            unknown.requireSame(exact);
+                                            assertEquals(
+                                                    PublishEvidenceKind.PULSAR_ATTEMPT_JOURNAL,
+                                                    evidence.evidenceKind());
+                                            assertEquals(
+                                                    EvidenceVerificationStatus.VERIFIED_PUBLISHED,
+                                                    evidence.verificationStatus());
+                                        },
+                                        (sign, readSourceFirst) -> {
+                                            final var previous = retained.get();
+                                            final var approved = mayReplaceAfter.getAndSet(null);
+                                            if (previous == null || approved != null) {
+                                                if (approved != null) {
+                                                    final var actual = readSourceFirst
+                                                            .apply(previous)
+                                                            .orElseThrow();
+                                                    assertArrayEquals(approved.encode(), actual.encode());
+                                                    assertEquals(ApplyStatus.REJECTED, actual.applyStatus());
+                                                }
+                                                signings.incrementAndGet();
+                                                retained.set(sign.get());
+                                            }
+                                            return Optional.of(retained.get());
+                                        }));
+                            },
+                            io,
+                            reference,
+                            image -> outcomes.readPulsarUnknown(budget(), image, reads),
+                            image -> replay.appliedResult(budget(), image, reads),
+                            () -> requireCurrent(leases, active));
+            final var firstProposal = load.get().get(30, TimeUnit.SECONDS).orElseThrow();
+            assertEquals(beforeDiscovery, store.latestSequenceNumber());
+
+            // The independent Source authorizer has not yet enabled the SERVICE writer for this handoff.
+            final var rejectedAt = source.appendRecovery(firstProposal, () -> requireCurrent(leases, active));
+            assertEquals(hold.source().offset() + 1, rejectedAt.offset());
+            assertEquals(
+                    rejectedAt.offset() + 1,
+                    source.requireOriginalAndCaptureBarrier(firstProposal, rejectedAt)
+                            .exclusiveOffset());
+            final var rejected = outcomes.commit(
+                    outcomes.prepareFirst(budget(), firstProposal, rejectedAt, (s, author, image, position) -> {
+                        assertEquals(service.identity(), author);
+                        assertEquals(rejectedAt, position);
+                        return null;
+                    }),
+                    (metadata, requested, mutation) -> leaseGuard(leases, active, store, true));
+            assertEquals(ApplyStatus.REJECTED, rejected.applyStatus());
+            assertEquals(StableCode.UNAUTHORIZED_SYSTEM_MUTATION, rejected.stableCode());
+            final var rejectedFirst = TargetBaselinePublicationFixture.result(
+                    store,
+                    Bytes.concat(
+                            new byte[] {TargetKeyCodec.RESULT_SYSTEM_TAG, TargetKeyCodec.KEY_FORMAT},
+                            firstProposal.systemMutationId()));
+            final var rejectedPosition = TargetBaselinePublicationFixture.result(
+                    store,
+                    Bytes.concat(
+                            new byte[] {TargetKeyCodec.RESULT_POSITION_TAG, TargetKeyCodec.KEY_FORMAT},
+                            rejectedAt.canonicalBytes()));
+            rejectedPosition.requireFirst(rejectedFirst);
+            assertArrayEquals(rejected.encode(), rejectedFirst.typedPayload());
+            unknown.requireSame(outcomes.readPulsarUnknown(budget(), prior.admission(), reads));
+            final long beforeRepoll = store.latestSequenceNumber();
+            assertTrue(load.get().get(30, TimeUnit.SECONDS).isEmpty());
+            assertArrayEquals(firstProposal.encodeFrame(), retained.get().encodeFrame());
+            assertEquals(1, signings.get());
+            assertEquals(beforeRepoll, store.latestSequenceNumber());
+            assertEquals(
+                    rejectedAt.offset() + 1,
+                    source.requireOriginalAndCaptureBarrier(firstProposal, rejectedAt)
+                            .exclusiveOffset());
+
+            // A controlled change of Source authorization explicitly permits replacing this exact rejected first.
+            mayReplaceAfter.set(rejected);
+            final var resolved = load.get().get(30, TimeUnit.SECONDS).orElseThrow();
+            assertFalse(java.util.Arrays.equals(firstProposal.systemMutationId(), resolved.systemMutationId()));
+            assertEquals(2, signings.get());
             final var decoded = SystemMutation.decodeTargetFrame(resolved.encodeFrame());
             final var outcome = PublishOutcomeBody.decodeEvidenceResolution(decoded.canonicalBody());
             assertEquals(ProtocolTuple.currentSystemMutation(), outcome.requiredTuple());
@@ -355,7 +474,7 @@ class TargetManagedPulsarRecoveryRealTest {
                 assertTrue(decoded.verifySignature(service.keys().getPublic()));
             };
             final var at = source.appendRecovery(decoded, handoff);
-            assertEquals(hold.source().offset() + 1, at.offset());
+            assertEquals(rejectedAt.offset() + 1, at.offset());
             assertEquals(
                     at.offset() + 1,
                     source.requireOriginalAndCaptureBarrier(decoded, at).exclusiveOffset());
@@ -391,7 +510,7 @@ class TargetManagedPulsarRecoveryRealTest {
                         (s, w, p, t) -> requested.equals(s)
                                 && author.equals(w)
                                 && at.equals(p)
-                                && context.observedAt().equals(t),
+                                && context.get().observedAt().equals(t),
                         new TargetPublishOutcomeVerifier.RetryContext(
                                 prior.admission(), prior.admission(), prior.policy()),
                         evidenceContext);
@@ -415,7 +534,6 @@ class TargetManagedPulsarRecoveryRealTest {
                             TargetValueEnvelope.decode(cursorSeed, 1).payload()));
             requireSettled(store, unknown, at);
             final long after = store.latestSequenceNumber();
-            final var replay = new TargetSystemReplayStore(backend, scope, prior.fixture().lineage, 16, 1);
             final var repeated = replay.commit(
                     replay.prepareIfPresent(budget(), decoded, at).orElseThrow(),
                     (metadata, requested, mutation) -> {
@@ -426,14 +544,16 @@ class TargetManagedPulsarRecoveryRealTest {
             assertEquals(after, store.latestSequenceNumber());
             assertEquals(1, sends.get());
             System.out.printf(
-                    "Managed successor P1: SDK SEND=1, PUBLISHED journal sequence=%d, epoch %d→%d, "
-                            + "K1 Admission/UNKNOWN/Resolution offsets=%d/%d/%d, "
-                            + "META cursor and retained charge; replay writes=0%n",
+                    "Managed successor P1 bounded Store scan and owned I/O preparation: "
+                            + "SDK SEND=1, PUBLISHED journal sequence=%d, epoch %d→%d, "
+                            + "K1 Admission/UNKNOWN/rejected/accepted offsets=%d/%d/%d/%d, "
+                            + "no repeat after rejected first; META cursor and retained charge; replay writes=0%n",
                     mapping.sequenceId(),
                     prior.lease().ownerEpoch(),
                     active.ownerEpoch(),
                     prior.source().offset(),
                     hold.source().offset(),
+                    rejectedAt.offset(),
                     at.offset());
         }
     }

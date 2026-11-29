@@ -1966,6 +1966,13 @@ public final class TargetWorkerShardRuntime
         return target.readKafkaUnknown(budget, admission, clock);
     }
 
+    synchronized com.nereusstream.delay.runtime.TargetPublishOutcomeStore.PulsarUnknown readPulsarUnknown(
+            BoundedReadBudget budget, SystemMutation admission, LongSupplier clock) {
+        requireNewTurnsAdmitted();
+        resources.requireRuntimeBusinessAdmission();
+        return target.readPulsarUnknown(budget, admission, clock);
+    }
+
     public synchronized boolean kafkaMappingSettled(
             BoundedReadBudget budget,
             SystemMutation admission,
@@ -1995,6 +2002,16 @@ public final class TargetWorkerShardRuntime
         requireNewTurnsAdmitted();
         resources.requireRuntimeBusinessAdmission();
         return target.discoverKafkaUnknown(reads, continuation, maximumRows, clock);
+    }
+
+    synchronized com.nereusstream.delay.runtime.TargetPublishRecoveryDiscovery.Page discoverPulsarUnknown(
+            BoundedReadBudget reads,
+            com.nereusstream.delay.runtime.TargetPublishRecoveryDiscovery.Cursor continuation,
+            int maximumRows,
+            LongSupplier clock) {
+        requireNewTurnsAdmitted();
+        resources.requireRuntimeBusinessAdmission();
+        return target.discoverPulsarUnknown(reads, continuation, maximumRows, clock);
     }
 
     synchronized boolean publishRecoveryStillPending(
@@ -2384,6 +2401,16 @@ public final class TargetWorkerShardRuntime
             final Supplier<BoundedReadBudget> reads,
             final TargetPublishRecoveryMaintenance.History history,
             final LongSupplier recoveryClock) {
+        return configurePublishRecoveryMaintenance(outcomes, appender, reads, history, recoveryClock, null);
+    }
+
+    synchronized TargetPublishRecoveryMaintenance configurePublishRecoveryMaintenance(
+            TargetPublishOutcomeMutationFactory outcomes,
+            ShardLogMutationAppender appender,
+            Supplier<BoundedReadBudget> reads,
+            TargetPublishRecoveryMaintenance.History history,
+            LongSupplier recoveryClock,
+            TargetPublishRecoveryMaintenance.Pulsar pulsar) {
         requirePublishRecoveryOwner(recoveryClock);
         if (publishRecoveryMaintenance != null) {
             throw new IllegalStateException("Target publish recovery maintenance is already configured");
@@ -2391,7 +2418,7 @@ public final class TargetWorkerShardRuntime
         final var handoff = new TargetOutcomeWorkClassExecutor(this, appender);
         final var executor = new TargetPublishRecoveryExecutor(this, handoff, outcomes);
         publishRecoveryMaintenance =
-                new TargetPublishRecoveryMaintenance(this, executor, reads, history, recoveryClock);
+                new TargetPublishRecoveryMaintenance(this, executor, reads, history, recoveryClock, pulsar);
         return publishRecoveryMaintenance;
     }
 
@@ -2959,6 +2986,18 @@ public final class TargetWorkerShardRuntime
                     ownerClock);
         }
         return appended;
+    }
+
+    synchronized Optional<ShardLogMutationAppender.AppendOutcome> appendOutcomeUnlessDecided(
+            SystemMutation mutation, ShardLogMutationAppender appender, LongSupplier clock) {
+        if (outcomeMutationResult(mutation, clock).isPresent()) {
+            return Optional.empty();
+        }
+        return Optional.of(appendOutcome(mutation, appender, clock));
+    }
+
+    synchronized boolean withdrawOrConfirmOutcomeActionExited(WorkClassTask task) {
+        return workClasses.withdrawQueued(task) || workClasses.state(task).isEmpty();
     }
 
     synchronized Optional<SystemMutationResult> outcomeMutationResult(

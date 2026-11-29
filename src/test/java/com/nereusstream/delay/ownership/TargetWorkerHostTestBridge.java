@@ -1,12 +1,21 @@
 package com.nereusstream.delay.ownership;
 
+import com.nereusstream.delay.adapter.PulsarAttemptJournal;
+import com.nereusstream.delay.protocol.SystemMutation;
+import com.nereusstream.delay.runtime.SystemMutationResult;
+import com.nereusstream.delay.runtime.TargetPublishOutcomeStore;
+import com.nereusstream.delay.runtime.TargetPublishRecoveryDiscovery;
 import com.nereusstream.delay.scheduler.SchedulerBudget;
 import com.nereusstream.delay.scheduler.WorkClassExecutionRegistry;
 import com.nereusstream.delay.store.SharedRocksDbResources;
 import com.nereusstream.delay.store.TargetStoreBackend;
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.function.Function;
 
 /** Constructs the real Host admission graph without racing an unrelated maintenance tick. */
 public final class TargetWorkerHostTestBridge {
@@ -26,6 +35,21 @@ public final class TargetWorkerHostTestBridge {
 
     public static TargetStoreBackend.TargetQueueChangeSignal.Changes drainChanges(final TargetWorkerHostRuntime host) {
         return host.drainTargetQueueChanges();
+    }
+
+    /** Runs the production bounded preparation without issuing a Source frame reservation or a Worker permit. */
+    public static CompletableFuture<Optional<SystemMutation>> preparePulsarRecovery(
+            PulsarAttemptJournal journal,
+            Runnable protection,
+            TargetPublishRecoveryMaintenance.PulsarHistory history,
+            ThreadPoolExecutor io,
+            TargetPublishRecoveryDiscovery.Reference reference,
+            Function<SystemMutation, TargetPublishOutcomeStore.PulsarUnknown> guardedRead,
+            Function<SystemMutation, Optional<SystemMutationResult>> readSourceFirst,
+            Runnable requireOwner) {
+        return new TargetPublishRecoveryMaintenance.Pulsar(journal, protection, history, io)
+                .start(reference, guardedRead, readSourceFirst, requireOwner)
+                .thenApply(prepared -> prepared.map(TargetPublishRecoveryMaintenance.PreparedPulsar::mutation));
     }
 
     /** Stops only an owned test timer; leaves the actual Host/Worker admission graph for explicit test turns. */

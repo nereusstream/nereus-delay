@@ -4696,6 +4696,14 @@ public final class TargetSourceApplyRuntime extends SourceApplyTarget {
         return result;
     }
 
+    synchronized TargetPublishOutcomeStore.PulsarUnknown readPulsarUnknown(
+            BoundedReadBudget budget, SystemMutation admission, LongSupplier clock) {
+        requireGcOwner(clock);
+        final var result = targetOutcomes.readPulsarUnknown(budget, admission, workerReads(clock));
+        requireGcOwner(clock);
+        return result;
+    }
+
     synchronized TargetPublishOutcomeStore.KafkaRecoveryPending readKafkaRecoveryPending(
             BoundedReadBudget budget,
             SystemMutation admission,
@@ -4738,6 +4746,18 @@ public final class TargetSourceApplyRuntime extends SourceApplyTarget {
         requireGcOwner(clock);
         final var page =
                 publishRecoveryDiscovery.scanKafkaUnknown(reads, continuation, maximumRows, workerReads(clock));
+        requireGcOwner(clock);
+        return page;
+    }
+
+    synchronized TargetPublishRecoveryDiscovery.Page discoverPulsarUnknown(
+            BoundedReadBudget reads,
+            TargetPublishRecoveryDiscovery.Cursor continuation,
+            int maximumRows,
+            LongSupplier clock) {
+        requireGcOwner(clock);
+        final var page =
+                publishRecoveryDiscovery.scanPulsarUnknown(reads, continuation, maximumRows, workerReads(clock));
         requireGcOwner(clock);
         return page;
     }

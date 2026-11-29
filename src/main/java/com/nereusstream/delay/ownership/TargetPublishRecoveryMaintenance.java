@@ -1,18 +1,38 @@
 package com.nereusstream.delay.ownership;
 
+import com.nereusstream.delay.adapter.PulsarAttemptJournal;
+import com.nereusstream.delay.protocol.AuthorIdentity;
+import com.nereusstream.delay.protocol.Bytes;
+import com.nereusstream.delay.protocol.ChannelKind;
+import com.nereusstream.delay.protocol.DeliveryContract;
 import com.nereusstream.delay.protocol.OwnerIdentity;
+import com.nereusstream.delay.protocol.PublishEvidence;
 import com.nereusstream.delay.protocol.SystemMutation;
+import com.nereusstream.delay.protocol.TargetPublishAdmissionBody;
+import com.nereusstream.delay.runtime.SystemMutationResult;
+import com.nereusstream.delay.runtime.TargetPublishOutcomeStore;
 import com.nereusstream.delay.runtime.TargetPublishRecoveryDiscovery;
 import com.nereusstream.delay.store.BoundedReadBudget;
 import com.nereusstream.delay.store.ReadIncompleteException;
+import java.security.PublicKey;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /** One-row recovery turns and one caller-owned asynchronous history load; no extra thread, queue or SEND path. */
 public final class TargetPublishRecoveryMaintenance {
+    private enum Scan {
+        ADMITTED,
+        KAFKA_UNKNOWN,
+        PULSAR_UNKNOWN
+    }
+
     public enum Status {
         DISCOVERED,
         SCAN_YIELD,
@@ -33,6 +53,137 @@ public final class TargetPublishRecoveryMaintenance {
     public interface History {
         CompletableFuture<Prepared> load(TargetPublishRecoveryDiscovery.Reference reference);
     }
+
+    /**
+     * Loads authenticated original Source bytes and independent SERVICE authority for the exact PUBLISHED mapping.
+     * The configured owner retains Source/Journal protection through handoff and Source reconciliation.
+     */
+    @FunctionalInterface
+    public interface PulsarHistory {
+        Optional<PulsarInput> load(
+                TargetPublishRecoveryDiscovery.Reference reference, PulsarAttemptJournal.Mapping published);
+    }
+
+    /**
+     * The independent SERVICE owner retains or deterministically reloads the exact signed proposal by original
+     * UNKNOWN and PUBLISHED member, across Worker replacement. It may return empty while no proposal is authorized.
+     * It invokes sign only for a new authorized operation, or an explicit replacement based on the previous exact
+     * REJECTED Source first and corrected authority. A refreshed time or later Journal cursor is insufficient.
+     * Both callbacks are scoped to the current load and run on the bounded I/O pool.
+     */
+    @FunctionalInterface
+    public interface PulsarProposal {
+        Optional<SystemMutation> retain(
+                Supplier<SystemMutation> sign,
+                Function<SystemMutation, Optional<SystemMutationResult>> readSourceFirst);
+    }
+
+    public record PulsarInput(
+            SystemMutation admission,
+            AuthorIdentity service,
+            WorkerPublishOutcomeMutationFactory.OutcomeContext context,
+            TargetPublishOutcomeMutationFactory signer,
+            PublicKey writerKey,
+            TargetPublishOutcomeMutationFactory.PulsarResolutionAuthority authority,
+            PulsarProposal proposal) {
+        public PulsarInput {
+            Objects.requireNonNull(admission, "original guarded Admission");
+            Objects.requireNonNull(service, "actual SERVICE author");
+            Objects.requireNonNull(context, "positive result context");
+            Objects.requireNonNull(signer, "SERVICE signer");
+            Objects.requireNonNull(writerKey, "authorized SERVICE verification key");
+            Objects.requireNonNull(authority, "independent Journal and SERVICE authorization");
+            Objects.requireNonNull(proposal, "original SERVICE proposal owner");
+        }
+    }
+
+    record Pulsar(PulsarAttemptJournal journal, Runnable protection, PulsarHistory history, ThreadPoolExecutor io) {
+        Pulsar {
+            Objects.requireNonNull(journal, "original Target Journal");
+            Objects.requireNonNull(protection, "original managed Journal protection");
+            Objects.requireNonNull(history, "managed retained history and SERVICE authority");
+            Objects.requireNonNull(io, "bounded Worker I/O");
+        }
+
+        CompletableFuture<Optional<PreparedPulsar>> start(
+                TargetPublishRecoveryDiscovery.Reference reference,
+                Function<SystemMutation, TargetPublishOutcomeStore.PulsarUnknown> guardedRead,
+                Function<SystemMutation, Optional<SystemMutationResult>> readSourceFirst,
+                Runnable requireOwner) {
+            return OwnedCheckpointIo.submit(
+                            guard -> prepare(reference, guardedRead, readSourceFirst, guard),
+                            () -> {
+                                requireOwner.run();
+                                protection.run();
+                            },
+                            io)
+                    .receipt();
+        }
+
+        private Optional<PreparedPulsar> prepare(
+                TargetPublishRecoveryDiscovery.Reference reference,
+                Function<SystemMutation, TargetPublishOutcomeStore.PulsarUnknown> guardedRead,
+                Function<SystemMutation, Optional<SystemMutationResult>> readSourceFirst,
+                Runnable guard) {
+            final var mapping = journal.targetMapping(reference.attempt().publishAttemptId())
+                    .orElse(null);
+            if (mapping == null
+                    || mapping.deliveryContract() != DeliveryContract.NEREUS_MANAGED_NOT_BEFORE
+                    || journal.state(mapping.mappingId()) != PulsarAttemptJournal.AttemptState.PUBLISHED) {
+                // Absence or an unfinished mapping leaves the Source UNKNOWN untouched. A later sweep will recheck it.
+                return Optional.empty();
+            }
+            final var input = history.load(reference, mapping).orElse(null);
+            if (input == null) {
+                return Optional.empty();
+            }
+            final var image = reference.requireImage(input.admission(), reference.source());
+            final var admission = TargetPublishAdmissionBody.decode(image.canonicalBody());
+            if (admission.bodyVersion() != TargetPublishAdmissionBody.MATERIALIZED_BODY_VERSION
+                    || admission.channel().context().kind() != ChannelKind.PULSAR_DEDUP_PRODUCER) {
+                return Optional.empty();
+            }
+            guard.run();
+            final var unknown = guardedRead.apply(image);
+            final Function<SystemMutation, Optional<SystemMutationResult>> first = candidate -> {
+                guard.run();
+                TargetPublishOutcomeMutationFactory.requirePulsarResolution(unknown, journal, candidate);
+                return readSourceFirst.apply(candidate);
+            };
+            final var mutation = input.proposal()
+                    .retain(
+                            () -> {
+                                guard.run();
+                                return input.signer()
+                                        .createPulsarResolution(
+                                                unknown, journal, input.service(), input.context(), input.authority());
+                            },
+                            first)
+                    .orElse(null);
+            if (mutation == null) {
+                return Optional.empty();
+            }
+            guard.run();
+            final var body = TargetPublishOutcomeMutationFactory.requirePulsarResolution(unknown, journal, mutation);
+            if (readSourceFirst.apply(mutation).isPresent()) {
+                return Optional.empty();
+            }
+            if (!Bytes.constantTimeEquals(input.service().canonicalBytes(), mutation.authorIdentity())
+                    || !mutation.verifySignature(input.writerKey())) {
+                throw new IllegalStateException("retained Pulsar proposal lost its authorized SERVICE signer");
+            }
+            input.authority()
+                    .requireCurrent(
+                            unknown,
+                            input.service(),
+                            mapping,
+                            body.evidenceCursor(),
+                            PublishEvidence.decode(body.evidence()));
+            return Optional.of(new PreparedPulsar(unknown, mutation));
+        }
+    }
+
+    record PreparedPulsar(TargetPublishOutcomeStore.PulsarUnknown unknown, SystemMutation mutation) {}
 
     /** Actual provider authentication of the private guarded scan plus original Source/resource/Artifact protection. */
     @FunctionalInterface
@@ -129,10 +280,12 @@ public final class TargetPublishRecoveryMaintenance {
     private final Supplier<BoundedReadBudget> reads;
     private final History history;
     private final LongSupplier ownerClock;
+    private final Pulsar pulsar;
     private TargetPublishRecoveryDiscovery.Cursor cursor;
-    private boolean scanningKafkaUnknown;
+    private Scan scan = Scan.ADMITTED;
     private TargetPublishRecoveryDiscovery.Reference selected;
     private CompletableFuture<Prepared> loading;
+    private CompletableFuture<Optional<PreparedPulsar>> pulsarLoading;
     private TargetPublishRecoveryExecutor.Submission pending;
 
     public TargetPublishRecoveryMaintenance(
@@ -141,12 +294,23 @@ public final class TargetPublishRecoveryMaintenance {
             Supplier<BoundedReadBudget> reads,
             History history,
             LongSupplier ownerClock) {
+        this(worker, executor, reads, history, ownerClock, null);
+    }
+
+    TargetPublishRecoveryMaintenance(
+            TargetWorkerShardRuntime worker,
+            TargetPublishRecoveryExecutor executor,
+            Supplier<BoundedReadBudget> reads,
+            History history,
+            LongSupplier ownerClock,
+            Pulsar pulsar) {
         this.worker = Objects.requireNonNull(worker, "worker");
         this.executor = Objects.requireNonNull(executor, "executor");
         this.executor.requireWorker(this.worker);
         this.reads = Objects.requireNonNull(reads, "reads");
         this.history = Objects.requireNonNull(history, "history");
         this.ownerClock = Objects.requireNonNull(ownerClock, "ownerClock");
+        this.pulsar = pulsar;
     }
 
     public synchronized Turn runTurn() {
@@ -156,11 +320,15 @@ public final class TargetPublishRecoveryMaintenance {
                 if (executor.settleApplied(ownerClock)) {
                     final var mutation = pending.mutation();
                     final boolean rejected = pending.rejected();
+                    final boolean retainCursor = pending.pulsarRejected();
                     pending = null;
                     selected = null;
                     loading = null;
+                    pulsarLoading = null;
                     // Any Source/local delta can insert an earlier attempt; do not rebase an old cursor by guesswork.
-                    cursor = null;
+                    if (!retainCursor) {
+                        cursor = null;
+                    }
                     return new Turn(rejected ? Status.SOURCE_REJECTED : Status.SETTLED, mutation, null);
                 }
                 executor.retryHandoff(ownerClock);
@@ -170,9 +338,12 @@ public final class TargetPublishRecoveryMaintenance {
                         pending.failure().orElse(null));
             }
             if (selected == null) {
-                final var page = scanningKafkaUnknown
-                        ? worker.discoverKafkaUnknown(readBudget(), cursor, 1, ownerClock)
-                        : worker.discoverPublishRecovery(readBudget(), cursor, 1, ownerClock);
+                final var page =
+                        switch (scan) {
+                            case ADMITTED -> worker.discoverPublishRecovery(readBudget(), cursor, 1, ownerClock);
+                            case KAFKA_UNKNOWN -> worker.discoverKafkaUnknown(readBudget(), cursor, 1, ownerClock);
+                            case PULSAR_UNKNOWN -> worker.discoverPulsarUnknown(readBudget(), cursor, 1, ownerClock);
+                        };
                 cursor = page.continuation();
                 if (!page.entries().isEmpty()) {
                     selected = page.entries().getFirst();
@@ -180,10 +351,17 @@ public final class TargetPublishRecoveryMaintenance {
                 }
                 if (page.complete()) {
                     cursor = null;
-                    scanningKafkaUnknown = !scanningKafkaUnknown;
-                    return new Turn(scanningKafkaUnknown ? Status.SCAN_YIELD : Status.IDLE, null, null);
+                    scan = switch (scan) {
+                        case ADMITTED -> Scan.KAFKA_UNKNOWN;
+                        case KAFKA_UNKNOWN -> pulsar == null ? Scan.ADMITTED : Scan.PULSAR_UNKNOWN;
+                        case PULSAR_UNKNOWN -> Scan.ADMITTED;
+                    };
+                    return new Turn(scan == Scan.ADMITTED ? Status.IDLE : Status.SCAN_YIELD, null, null);
                 }
                 return new Turn(Status.SCAN_YIELD, null, null);
+            }
+            if (scan == Scan.PULSAR_UNKNOWN) {
+                return advancePulsar();
             }
             if (loading == null) {
                 if (!worker.publishRecoveryStillPending(readBudget(), selected, ownerClock)) {
@@ -236,15 +414,69 @@ public final class TargetPublishRecoveryMaintenance {
         }
     }
 
+    private Turn advancePulsar() {
+        if (pulsarLoading == null) {
+            if (!worker.publishRecoveryStillPending(readBudget(), selected, ownerClock)) {
+                return clearPulsar(Status.ALREADY_HANDLED, null);
+            }
+            final var reference = selected;
+            try {
+                pulsarLoading = pulsar.start(
+                        reference,
+                        image -> worker.readPulsarUnknown(readBudget(), image, ownerClock),
+                        image -> worker.outcomeMutationResult(image, ownerClock),
+                        () -> worker.requirePublishRecoveryOwner(ownerClock));
+            } catch (RejectedExecutionException full) {
+                if (pulsar.io().isShutdown()) {
+                    throw full;
+                }
+                return new Turn(Status.SCAN_YIELD, null, null);
+            }
+            return new Turn(Status.LOADING, null, null);
+        }
+        if (!CheckpointInputFuture.ioExited(pulsarLoading)) {
+            CheckpointInputFuture.retryCleanup(pulsarLoading);
+            return new Turn(Status.LOADING, null, null);
+        }
+        try {
+            final var prepared = pulsarLoading.join();
+            if (prepared.isEmpty()) {
+                return clearPulsar(Status.SCAN_YIELD, null);
+            }
+            if (!worker.publishRecoveryStillPending(readBudget(), selected, ownerClock)) {
+                return clearPulsar(Status.ALREADY_HANDLED, null);
+            }
+            final var actual = prepared.orElseThrow();
+            pending = executor.submitPulsarResolution(readBudget(), actual, ownerClock)
+                    .orElse(null);
+            if (pending == null) {
+                return clearPulsar(Status.ALREADY_HANDLED, null);
+            }
+            return new Turn(
+                    Status.SUBMITTED, pending.mutation(), pending.failure().orElse(null));
+        } catch (CompletionException failed) {
+            final var reason = failed.getCause() == null ? failed : failed.getCause();
+            return reason instanceof ReadIncompleteException
+                    ? clearPulsar(Status.SCAN_YIELD, null)
+                    : clearPulsar(Status.FAILED, reason);
+        } catch (ReadIncompleteException incomplete) {
+            return new Turn(Status.SCAN_YIELD, null, null);
+        } catch (RuntimeException failed) {
+            return clearPulsar(Status.FAILED, failed);
+        }
+    }
+
     /** Drain owns only the selected row/loading/Source handoff; it does not start another discovery sweep. */
     public synchronized boolean pendingForDrain() {
-        return selected != null || pending != null || loading != null && !CheckpointInputFuture.ioExited(loading);
+        return selected != null
+                || pending != null
+                || !CheckpointInputFuture.ioExited(loading)
+                || !CheckpointInputFuture.ioExited(pulsarLoading);
     }
 
     public synchronized void retryLoadingCleanup() {
-        if (loading != null) {
-            CheckpointInputFuture.retryCleanup(loading);
-        }
+        CheckpointInputFuture.retryCleanup(loading);
+        CheckpointInputFuture.retryCleanup(pulsarLoading);
     }
 
     public synchronized Optional<SystemMutation> pendingMutation() {
@@ -265,5 +497,11 @@ public final class TargetPublishRecoveryMaintenance {
         loading = null;
         cursor = null;
         return new Turn(Status.ALREADY_HANDLED, null, null);
+    }
+
+    private Turn clearPulsar(Status status, Throwable failure) {
+        selected = null;
+        pulsarLoading = null;
+        return new Turn(status, null, failure);
     }
 }

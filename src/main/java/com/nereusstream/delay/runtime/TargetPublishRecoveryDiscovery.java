@@ -40,37 +40,31 @@ public final class TargetPublishRecoveryDiscovery {
         }
     }
 
+    private enum Scan {
+        ADMITTED,
+        RETAINED,
+        KAFKA_UNKNOWN,
+        PULSAR_UNKNOWN
+    }
+
     /** An opaque continuation for this exact discovery instance and unchanged physical Store view. */
     public static final class Cursor {
         private final TargetPublishRecoveryDiscovery owner;
         private final byte[] after;
         private final TargetQueueSnapshotReader.Cut cut;
-        private final boolean retainedInputs;
-        private final boolean kafkaUnknown;
+        private final Scan scan;
 
         private Cursor(
-                TargetPublishRecoveryDiscovery owner,
-                byte[] after,
-                TargetQueueSnapshotReader.Cut cut,
-                boolean retainedInputs) {
+                TargetPublishRecoveryDiscovery owner, byte[] after, TargetQueueSnapshotReader.Cut cut, Scan scan) {
             this.owner = owner;
             this.after = after == null ? null : Bytes.copy(after);
             this.cut = cut;
-            this.retainedInputs = retainedInputs;
-            this.kafkaUnknown = false;
-        }
-
-        private Cursor(TargetPublishRecoveryDiscovery owner, byte[] after, TargetQueueSnapshotReader.Cut cut) {
-            this.owner = owner;
-            this.after = after == null ? null : Bytes.copy(after);
-            this.cut = cut;
-            retainedInputs = false;
-            kafkaUnknown = true;
+            this.scan = scan;
         }
 
         /** Identity comparison only; owning Worker/Owner and current Store protection are still mandatory. */
         public void requireSameRetainedCut(TargetQueueSnapshotReader.Cut expected) {
-            if (!retainedInputs) {
+            if (scan != Scan.RETAINED) {
                 throw new IllegalStateException("Target Admission inputs are not a retained checkpoint scan");
             }
             if (!cut.equals(Objects.requireNonNull(expected, "expected"))) {
@@ -176,7 +170,7 @@ public final class TargetPublishRecoveryDiscovery {
             final Cursor continuation,
             final int maximumRows,
             final TargetStoreBackend.ReadAuthority authority) {
-        return scan(budget, continuation, maximumRows, authority, false);
+        return scan(budget, continuation, maximumRows, authority, Scan.ADMITTED);
     }
 
     /** Checkpoint/input protection includes UNKNOWN and resolved retained budgets; this never authorizes SEND. */
@@ -185,7 +179,7 @@ public final class TargetPublishRecoveryDiscovery {
             final Cursor continuation,
             final int maximumRows,
             final TargetStoreBackend.ReadAuthority authority) {
-        return scan(budget, continuation, maximumRows, authority, true);
+        return scan(budget, continuation, maximumRows, authority, Scan.RETAINED);
     }
 
     /** The production checkpoint path uses an original hold with a real Store-local validation token. */
@@ -194,7 +188,17 @@ public final class TargetPublishRecoveryDiscovery {
             final Cursor continuation,
             final int maximumRows,
             final TargetStoreBackend.CheckpointReadAuthority authority) {
-        return scan(budget, continuation, maximumRows, null, Objects.requireNonNull(authority, "authority"), true);
+        return scan(
+                budget, continuation, maximumRows, null, Objects.requireNonNull(authority, "authority"), Scan.RETAINED);
+    }
+
+    /** Returns exact Source UNKNOWN references. The separate Journal determines which can settle. */
+    public Page scanPulsarUnknown(
+            BoundedReadBudget budget,
+            Cursor continuation,
+            int maximumRows,
+            TargetStoreBackend.ReadAuthority authority) {
+        return scan(budget, continuation, maximumRows, authority, Scan.PULSAR_UNKNOWN);
     }
 
     /** Enumerates only immutable K2 mappings whose exact attempt still has a Source UNKNOWN hold. */
@@ -203,7 +207,8 @@ public final class TargetPublishRecoveryDiscovery {
             Cursor continuation,
             int maximumRows,
             TargetStoreBackend.ReadAuthority authority) {
-        if (maximumRows <= 0 || continuation != null && (continuation.owner != this || !continuation.kafkaUnknown)) {
+        if (maximumRows <= 0
+                || continuation != null && (continuation.owner != this || continuation.scan != Scan.KAFKA_UNKNOWN)) {
             throw new IllegalArgumentException("invalid K2 UNKNOWN recovery page or continuation");
         }
         return backend.guardedRead(
@@ -225,7 +230,8 @@ public final class TargetPublishRecoveryDiscovery {
                             final var row = reader.first(ColumnFamily.META, lower, upper, List.of());
                             if (row == null) {
                                 reader.requireWithinElapsedBudget();
-                                return new Page(entries, new Cursor(this, after, cut), Stop.RANGE_END);
+                                return new Page(
+                                        entries, new Cursor(this, after, cut, Scan.KAFKA_UNKNOWN), Stop.RANGE_END);
                             }
                             final var mapping =
                                     com.nereusstream.delay.protocol.TargetKafkaReceiptMapping.decodeForStore(
@@ -264,10 +270,11 @@ public final class TargetPublishRecoveryDiscovery {
                             lower = afterKey(after);
                             reader.requireWithinElapsedBudget();
                         } catch (ReadIncompleteException incomplete) {
-                            return new Page(entries, new Cursor(this, after, cut), Stop.READ_BUDGET);
+                            return new Page(
+                                    entries, new Cursor(this, after, cut, Scan.KAFKA_UNKNOWN), Stop.READ_BUDGET);
                         }
                     }
-                    return new Page(entries, new Cursor(this, after, cut), Stop.PAGE_LIMIT);
+                    return new Page(entries, new Cursor(this, after, cut, Scan.KAFKA_UNKNOWN), Stop.PAGE_LIMIT);
                 },
                 authority);
     }
@@ -277,14 +284,8 @@ public final class TargetPublishRecoveryDiscovery {
             final Cursor continuation,
             final int maximumRows,
             final TargetStoreBackend.ReadAuthority authority,
-            final boolean retainedInputs) {
-        return scan(
-                budget,
-                continuation,
-                maximumRows,
-                Objects.requireNonNull(authority, "authority"),
-                null,
-                retainedInputs);
+            final Scan scan) {
+        return scan(budget, continuation, maximumRows, Objects.requireNonNull(authority, "authority"), null, scan);
     }
 
     private Page scan(
@@ -293,12 +294,8 @@ public final class TargetPublishRecoveryDiscovery {
             final int maximumRows,
             final TargetStoreBackend.ReadAuthority authority,
             final TargetStoreBackend.CheckpointReadAuthority checkpointAuthority,
-            final boolean retainedInputs) {
-        if (maximumRows < 1
-                || continuation != null
-                        && (continuation.owner != this
-                                || continuation.retainedInputs != retainedInputs
-                                || continuation.kafkaUnknown)) {
+            final Scan scan) {
+        if (maximumRows < 1 || continuation != null && (continuation.owner != this || continuation.scan != scan)) {
             throw new IllegalArgumentException("invalid Target recovery page limit or foreign continuation");
         }
         Objects.requireNonNull(budget, "budget");
@@ -316,26 +313,37 @@ public final class TargetPublishRecoveryDiscovery {
                     final var row = reader.first(ColumnFamily.META, lower, UPPER, List.of());
                     if (row == null) {
                         reader.requireWithinElapsedBudget();
-                        return new Page(entries, new Cursor(this, after, cut, retainedInputs), Stop.RANGE_END);
+                        return new Page(entries, new Cursor(this, after, cut, scan), Stop.RANGE_END);
                     }
                     final var attempt = TargetQuotaAttemptBudget.decodeForStore(
                             row.key(),
                             TargetValueEnvelope.decode(row.value(), TargetQuotaAttemptBudget.VALUE_TYPE)
                                     .payload(),
                             scope.shard());
-                    if (retainedInputs || attempt.phase() == TargetQuotaAttemptBudget.Phase.ADMITTED) {
-                        final var reference =
-                                retainedInputs ? retainedReference(reader, attempt) : verify(reader, attempt);
+                    final var reference =
+                            switch (scan) {
+                                case ADMITTED ->
+                                    attempt.phase() == TargetQuotaAttemptBudget.Phase.ADMITTED
+                                            ? verify(reader, attempt)
+                                            : null;
+                                case RETAINED -> retainedReference(reader, attempt);
+                                case PULSAR_UNKNOWN ->
+                                    attempt.phase() == TargetQuotaAttemptBudget.Phase.UNKNOWN
+                                            ? retainedReference(reader, attempt)
+                                            : null;
+                                case KAFKA_UNKNOWN -> throw new IllegalStateException("K2 scans receipt mappings");
+                            };
+                    if (reference != null) {
                         reader.requireWithinElapsedBudget();
                         entries.add(reference);
                     }
                     after = row.key();
                     lower = afterKey(after);
                 } catch (ReadIncompleteException incomplete) {
-                    return new Page(entries, new Cursor(this, after, cut, retainedInputs), Stop.READ_BUDGET);
+                    return new Page(entries, new Cursor(this, after, cut, scan), Stop.READ_BUDGET);
                 }
             }
-            return new Page(entries, new Cursor(this, after, cut, retainedInputs), Stop.PAGE_LIMIT);
+            return new Page(entries, new Cursor(this, after, cut, scan), Stop.PAGE_LIMIT);
         };
         return checkpointAuthority == null
                 ? backend.guardedRead(budget, projection, authority)
@@ -345,7 +353,7 @@ public final class TargetPublishRecoveryDiscovery {
     /** Validates the original retained-input Store cut without advancing its continuation. */
     public void requireRetainedCursorCurrent(
             final BoundedReadBudget budget, final Cursor cursor, final TargetStoreBackend.ReadAuthority authority) {
-        if (cursor == null || cursor.owner != this || !cursor.retainedInputs) {
+        if (cursor == null || cursor.owner != this || cursor.scan != Scan.RETAINED) {
             throw new IllegalArgumentException("retained input validation requires its exact continuation");
         }
         backend.guardedRead(
@@ -367,7 +375,7 @@ public final class TargetPublishRecoveryDiscovery {
             final BoundedReadBudget budget,
             final Cursor cursor,
             final TargetStoreBackend.CheckpointReadAuthority authority) {
-        if (cursor == null || cursor.owner != this || !cursor.retainedInputs) {
+        if (cursor == null || cursor.owner != this || cursor.scan != Scan.RETAINED) {
             throw new IllegalArgumentException("retained input validation requires its exact continuation");
         }
         backend.checkpointRead(

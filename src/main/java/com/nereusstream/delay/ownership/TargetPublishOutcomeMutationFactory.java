@@ -253,6 +253,35 @@ public final class TargetPublishOutcomeMutationFactory {
         return signed;
     }
 
+    /** Revalidates the retained proposal's frozen cursor and exact PUBLISHED member. */
+    static PublishOutcomeBody requirePulsarResolution(
+            TargetPublishOutcomeStore.PulsarUnknown unknown, PulsarAttemptJournal journal, SystemMutation proposal) {
+        final var admission =
+                TargetPublishAdmissionBody.decode(unknown.admission().canonicalBody());
+        if (proposal.type() != SystemMutationType.EVIDENCE_RESOLUTION
+                || !admission.shard().equals(proposal.shardId())
+                || AuthorIdentity.decode(proposal.authorIdentity()).kind() != AuthorIdentity.Kind.SERVICE) {
+            throw new IllegalStateException("retained Pulsar proposal changes its Shard or SERVICE writer kind");
+        }
+        final var body = PublishOutcomeBody.decodeEvidenceResolution(proposal.canonicalBody());
+        final var cursor = body.evidenceCursor();
+        if (body.sideEffect() != 1
+                || body.disposition() != 0
+                || body.stableCode() != StableCode.OK
+                || !Arrays.equals(body.publishAttemptId(), admission.publishAttemptId())
+                || !Arrays.equals(body.transfer(), admission.outcomeTransfer())
+                || !Arrays.equals(
+                        body.evidenceResolutionLogicalOperationIdentity(), proposal.logicalOperationIdentity())
+                || cursor.evidenceGeneration() != admission.channel().context().evidenceGeneration()) {
+            throw new IllegalStateException("retained Pulsar proposal changes its frozen positive settlement");
+        }
+        final var mapping = journal.targetMapping(admission.publishAttemptId()).orElseThrow();
+        final var evidence = PublishEvidence.decode(body.evidence());
+        journal.requireTargetPublishedEvidence(
+                mapping, admission.publication(), unknown.admissionSource(), cursor, evidence);
+        return body;
+    }
+
     /** SERVICE resolution of actual Source UNKNOWN; independent history/evidence/retention rights are mandatory. */
     public SystemMutation createKafkaResolution(
             com.nereusstream.delay.runtime.TargetPublishOutcomeStore.KafkaUnknown unknown,

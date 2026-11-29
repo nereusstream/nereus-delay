@@ -436,7 +436,17 @@ Managed Admission first/POS、初始 UNKNOWN first/POS、冻结预算及 `uncert
 
 交接前应从原 Store 复核未决事实，Source 首次应用独立核验受保护的 Journal、
 原历史、签名及顺序。普通 Managed 的一次实际完整接管见[执行记录](04-执行记录.md)。
-P1 自治后台发现、生产保留/身份提供方和后续回收仍需独立接入与验收。
+
+配置了独立 SERVICE 提案持有方时，Worker 原发布恢复轮转可从 Budget/first/POS 有界扫描
+UNKNOWN，在原有限 I/O 池筛选普通 Managed Journal 的 PUBLISHED，并从同一活动
+Owner 下复读精确 UNKNOWN 后走原 Source Outcome 队列。未完成的 Journal 行没有给出发布判决，
+扫描可继续，下一轮会复查 Journal，即使 Source cut 未变。Source 交接未决时沿用原签名帧。
+提交与队列实际执行前均查同一 Source 首结果，释放本地交接前确认相关动作退出。
+
+SERVICE 持有方按原 UNKNOWN 和精确 PUBLISHED member 保留或可靠重取同一份签名提案。
+提案中的冻结游标须被原 Journal 重放游标覆盖。已知 REJECTED 首结果结束当前交接，
+原业务义务仍保留。SERVICE 可基于该首结果和修正后的独立授权显式批准替换。
+生产 SERVICE 提案持有方、保留/身份提供方和完整 Worker 装配仍需独立验收。
 
 ### 2026-10-08 Target pre-ownership absence 通道绑定
 

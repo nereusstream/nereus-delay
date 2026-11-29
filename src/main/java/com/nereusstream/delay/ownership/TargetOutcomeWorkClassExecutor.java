@@ -29,6 +29,14 @@ public final class TargetOutcomeWorkClassExecutor {
     }
 
     public synchronized Submission submit(final SystemMutation mutation, final LongSupplier ownerClock) {
+        return submit(mutation, ownerClock, false);
+    }
+
+    synchronized Submission submitPulsarResolution(SystemMutation mutation, LongSupplier ownerClock) {
+        return submit(mutation, ownerClock, true);
+    }
+
+    private Submission submit(SystemMutation mutation, LongSupplier ownerClock, boolean reconcileBeforeAppend) {
         final var image = Objects.requireNonNull(mutation, "mutation");
         final var clock = Objects.requireNonNull(ownerClock, "ownerClock");
         if (pending != null) {
@@ -58,7 +66,7 @@ public final class TargetOutcomeWorkClassExecutor {
         final byte[] frame = image.encodeFrame();
         final var task = new WorkClassTask(
                 WorkClass.OUTCOME_AND_CONTROL, "target-outcome/" + Bytes.hex(Bytes.sha256(frame)), frame.length);
-        final var submission = new Submission(image, task);
+        final var submission = new Submission(image, task, reconcileBeforeAppend);
         pending = submission;
         try {
             enqueue(submission, clock);
@@ -77,7 +85,10 @@ public final class TargetOutcomeWorkClassExecutor {
         try {
             worker.submitOutcomeAction(submission.task, submission.mutation, clock, () -> {
                 try {
-                    submission.append = worker.appendOutcome(submission.mutation, appender, clock);
+                    submission.append = submission.reconcileBeforeAppend
+                            ? worker.appendOutcomeUnlessDecided(submission.mutation, appender, clock)
+                                    .orElse(null)
+                            : worker.appendOutcome(submission.mutation, appender, clock);
                 } catch (RuntimeException failure) {
                     worker.fenceMessageExpiry();
                     submission.failure = failure;
@@ -99,7 +110,11 @@ public final class TargetOutcomeWorkClassExecutor {
     public Optional<SystemMutationResult> readApplied(final SystemMutation mutation, final LongSupplier ownerClock) {
         return worker.outcomeMutationResult(mutation, ownerClock);
     }
-    /** Only an actual immutable Native terminal first can release this exact queued image, including a rejection. */
+
+    synchronized boolean pulsarActionExited() {
+        return pending == null || worker.withdrawOrConfirmOutcomeActionExited(pending.task);
+    }
+    /** Only an immutable Source first can release this exact image, including a rejection. */
     synchronized void releaseTerminal(SystemMutation image, LongSupplier clock) {
         final var actual = worker.outcomeMutationResult(image, clock)
                 .orElseThrow(() -> new IllegalStateException("Source terminal first is unavailable"));
@@ -119,12 +134,14 @@ public final class TargetOutcomeWorkClassExecutor {
     public static final class Submission {
         private final SystemMutation mutation;
         private final WorkClassTask task;
+        private final boolean reconcileBeforeAppend;
         private volatile ShardLogMutationAppender.AppendOutcome append;
         private volatile Throwable failure;
 
-        private Submission(SystemMutation mutation, WorkClassTask task) {
+        private Submission(SystemMutation mutation, WorkClassTask task, boolean reconcileBeforeAppend) {
             this.mutation = mutation;
             this.task = task;
+            this.reconcileBeforeAppend = reconcileBeforeAppend;
         }
 
         public SystemMutation mutation() {

@@ -14,6 +14,12 @@ import java.util.function.LongSupplier;
 
 /** Bounded recovery handoff for one retained Admission; it has no Journal or physical publication dependency. */
 public final class TargetPublishRecoveryExecutor {
+    private enum Kind {
+        INITIAL_HOLD,
+        KAFKA_RESOLUTION,
+        PULSAR_RESOLUTION
+    }
+
     private final TargetWorkerShardRuntime worker;
     private final TargetOutcomeWorkClassExecutor source;
     private final TargetPublishOutcomeMutationFactory outcomes;
@@ -46,14 +52,19 @@ public final class TargetPublishRecoveryExecutor {
         Objects.requireNonNull(recoveryOwner, "recoveryOwner");
         if (pending != null) {
             if (!Arrays.equals(pending.admission.canonicalEnvelope(), admission.canonicalEnvelope())
-                    || !pending.owner.equals(recoveryOwner)) {
+                    || !recoveryOwner.equals(pending.owner)
+                    || pending.kind != Kind.INITIAL_HOLD) {
                 throw new IllegalStateException("Target recovery already retains another exact Admission/Owner");
             }
             return pending;
         }
         final var proof = worker.readRecoveryAdmission(budget, admission, ownerClock);
         final var submission = new Submission(
-                admission, recoveryOwner, outcomes.createRecoveryUnknown(proof, recoveryOwner, context), false, null);
+                admission,
+                recoveryOwner,
+                outcomes.createRecoveryUnknown(proof, recoveryOwner, context),
+                Kind.INITIAL_HOLD,
+                null);
         pending = submission;
         handoff(submission, ownerClock);
         return submission;
@@ -68,8 +79,8 @@ public final class TargetPublishRecoveryExecutor {
             LongSupplier clock) {
         if (pending != null) {
             if (!Arrays.equals(pending.admission.canonicalEnvelope(), admission.canonicalEnvelope())
-                    || !pending.owner.equals(owner)
-                    || !pending.resolution) {
+                    || !owner.equals(pending.owner)
+                    || pending.kind != Kind.KAFKA_RESOLUTION) {
                 throw new IllegalStateException("Target recovery retains a different exact resolution");
             }
             return pending;
@@ -88,10 +99,28 @@ public final class TargetPublishRecoveryExecutor {
         }
         // External authority ran outside the Store view; re-read exact pending facts before accepting the image.
         proof.requireSame(worker.readKafkaUnknown(reads, admission, clock));
-        final var submission = new Submission(admission, owner, mutation, true, resolution.archived());
+        final var submission = new Submission(admission, owner, mutation, Kind.KAFKA_RESOLUTION, resolution.archived());
         pending = submission;
         handoff(submission, clock);
         return submission;
+    }
+
+    synchronized Optional<Submission> submitPulsarResolution(
+            BoundedReadBudget reads, TargetPublishRecoveryMaintenance.PreparedPulsar prepared, LongSupplier clock) {
+        if (pending != null) {
+            throw new IllegalStateException("Target recovery already retains a Source handoff");
+        }
+        final var admission = prepared.unknown().admission();
+        // Both reads are bound to this Worker's original ACTIVE lease, including its assignment, session and token.
+        prepared.unknown().requireSame(worker.readPulsarUnknown(reads, admission, clock));
+        final var submission = new Submission(admission, null, prepared.mutation(), Kind.PULSAR_RESOLUTION, null);
+        // A proposal with its exact Source first already present must never be appended again.
+        if (source.readApplied(submission.mutation, clock).isPresent()) {
+            return Optional.empty();
+        }
+        pending = submission;
+        handoff(submission, clock);
+        return Optional.of(submission);
     }
 
     /** Reuses the original signed bytes even if the Source append or queue acceptance was uncertain. */
@@ -110,10 +139,13 @@ public final class TargetPublishRecoveryExecutor {
         if (result == null) {
             return false;
         }
-        if (result.applyStatus() != ApplyStatus.APPLIED && submission.archived == null
+        if (result.applyStatus() != ApplyStatus.APPLIED
+                        && submission.archived == null
+                        && submission.kind != Kind.PULSAR_RESOLUTION
                 || result.mutationType() != submission.mutation.type()
                 || !Bytes.constantTimeEquals(result.mutationId(), submission.mutation.systemMutationId())
-                || !submission.resolution && result.stableCode() != StableCode.RECOVERY_FIRST_SEND_UNCERTAIN
+                || submission.kind == Kind.INITIAL_HOLD
+                        && result.stableCode() != StableCode.RECOVERY_FIRST_SEND_UNCERTAIN
                 || !Bytes.constantTimeEquals(result.mutationHash(), submission.mutation.mutationHash())) {
             throw new IllegalStateException("Target recovery hold lacks its exact applied Source first result");
         }
@@ -142,6 +174,9 @@ public final class TargetPublishRecoveryExecutor {
                 return false;
             }
         }
+        if (submission.kind == Kind.PULSAR_RESOLUTION && !source.pulsarActionExited()) {
+            return false;
+        }
         source.releaseTerminal(submission.mutation, ownerClock);
         pending = null;
         return true;
@@ -149,7 +184,9 @@ public final class TargetPublishRecoveryExecutor {
 
     private void handoff(final Submission submission, final LongSupplier ownerClock) {
         try {
-            submission.handoff = source.submit(submission.mutation, ownerClock);
+            submission.handoff = submission.kind == Kind.PULSAR_RESOLUTION
+                    ? source.submitPulsarResolution(submission.mutation, ownerClock)
+                    : source.submit(submission.mutation, ownerClock);
             submission.failure = null;
         } catch (RuntimeException failure) {
             submission.failure = failure;
@@ -160,7 +197,7 @@ public final class TargetPublishRecoveryExecutor {
         private final SystemMutation admission;
         private final OwnerIdentity owner;
         private final SystemMutation mutation;
-        private final boolean resolution;
+        private final Kind kind;
         private final TargetArchivedKafkaResolution archived;
         private SystemMutationResult observed;
         private java.util.concurrent.CompletableFuture<
@@ -173,12 +210,12 @@ public final class TargetPublishRecoveryExecutor {
                 SystemMutation admission,
                 OwnerIdentity owner,
                 SystemMutation mutation,
-                boolean resolution,
+                Kind kind,
                 TargetArchivedKafkaResolution archived) {
             this.admission = admission;
             this.owner = owner;
             this.mutation = mutation;
-            this.resolution = resolution;
+            this.kind = kind;
             this.archived = archived;
         }
 
@@ -195,11 +232,15 @@ public final class TargetPublishRecoveryExecutor {
         }
 
         public boolean awaitingCompletion() {
-            return observed != null && archived != null;
+            return observed != null && (archived != null || kind == Kind.PULSAR_RESOLUTION);
         }
 
         public boolean rejected() {
             return observed != null && observed.applyStatus() == ApplyStatus.REJECTED;
+        }
+
+        boolean pulsarRejected() {
+            return kind == Kind.PULSAR_RESOLUTION && rejected();
         }
     }
 }
