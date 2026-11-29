@@ -1,5 +1,6 @@
 package com.nereusstream.delay.runtime;
 
+import static com.nereusstream.delay.runtime.TargetBaselinePublicationFixture.assertSystemResult;
 import static com.nereusstream.delay.runtime.TargetBaselinePublicationFixture.vector;
 import static com.nereusstream.delay.runtime.TargetBaselinePublicationRealKafkaTest.required;
 import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.budget;
@@ -22,6 +23,7 @@ import com.nereusstream.delay.ownership.OxiaOwnerLeaseStore;
 import com.nereusstream.delay.ownership.ShardLifecycleState;
 import com.nereusstream.delay.ownership.SourceAssignment;
 import com.nereusstream.delay.protocol.ArtifactGenerationSet;
+import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalTargetPartition;
 import com.nereusstream.delay.protocol.CapacityDimension;
@@ -31,16 +33,20 @@ import com.nereusstream.delay.protocol.KafkaActivationBarrier;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.OwnerIdentity;
 import com.nereusstream.delay.protocol.PreparedCommand;
+import com.nereusstream.delay.protocol.ProfileKind;
+import com.nereusstream.delay.protocol.ProfileRef;
 import com.nereusstream.delay.protocol.PulsarSourceLock;
 import com.nereusstream.delay.protocol.RecoveryInstallPhase;
 import com.nereusstream.delay.protocol.ShardSubject;
 import com.nereusstream.delay.protocol.SystemMutation;
+import com.nereusstream.delay.protocol.SystemMutationType;
 import com.nereusstream.delay.protocol.TargetDispatchCompatibility;
 import com.nereusstream.delay.protocol.TargetPublishAdmissionBody;
 import com.nereusstream.delay.protocol.TargetQueueState;
 import com.nereusstream.delay.protocol.TargetQuotaAttemptBudget;
 import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
 import com.nereusstream.delay.scheduler.SchedulerBudget;
+import com.nereusstream.delay.store.BoundedReadBudget;
 import com.nereusstream.delay.store.CheckpointFileInventory;
 import com.nereusstream.delay.store.CheckpointManifest;
 import com.nereusstream.delay.store.CheckpointUploadIntentStore;
@@ -61,6 +67,7 @@ import com.nereusstream.delay.transport.TargetBaselineKafkaBroker;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.file.Path;
+import java.security.KeyPairGenerator;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -80,23 +87,31 @@ class TargetBaselineCheckpointRealKafkaTest {
     @Test
     @Tag("real-service")
     void deliveredBaselineMessageRestoresFromRealPublishedNonemptyCheckpoint() throws Exception {
-        exerciseCheckpoint(false);
+        exerciseCheckpoint(false, false);
     }
 
     @Test
     @Tag("real-service")
     void pendingNativeAdmissionRestoresWithoutFirstSendAuthority() throws Exception {
-        exerciseCheckpoint(true);
+        exerciseCheckpoint(true, false);
     }
 
-    private void exerciseCheckpoint(boolean pendingNative) throws Exception {
-        // This entry must never silently substitute local metadata or object storage.
-        for (var name : List.of(
-                "NEREUS_DELAY_OXIA_ENDPOINT",
-                "NEREUS_DELAY_MINIO_ENDPOINT",
-                "NEREUS_DELAY_MINIO_BUCKET",
-                "NEREUS_DELAY_MINIO_ACCESS_KEY",
-                "NEREUS_DELAY_MINIO_SECRET_KEY")) {
+    @Test
+    @Tag("real-service")
+    void completedBaselineBudgetBindsManagedFloorAndPin() throws Exception {
+        exerciseCheckpoint(false, true);
+    }
+
+    private void exerciseCheckpoint(boolean pendingNative, boolean reclaimProtection) throws Exception {
+        // Recovery tests require the real object service. The managed Catalog test explicitly uses local objects.
+        for (var name : reclaimProtection
+                ? List.of("NEREUS_DELAY_OXIA_ENDPOINT")
+                : List.of(
+                        "NEREUS_DELAY_OXIA_ENDPOINT",
+                        "NEREUS_DELAY_MINIO_ENDPOINT",
+                        "NEREUS_DELAY_MINIO_BUCKET",
+                        "NEREUS_DELAY_MINIO_ACCESS_KEY",
+                        "NEREUS_DELAY_MINIO_SECRET_KEY")) {
             if (System.getenv(name) == null || System.getenv(name).isBlank()) {
                 throw new IllegalStateException("missing real checkpoint backend " + name);
             }
@@ -180,7 +195,14 @@ class TargetBaselineCheckpointRealKafkaTest {
                             SEMANTIC,
                             outcomes,
                             protection);
-            final var objectProfile = TargetRootCheckpointIntegrationTest.minioProfile();
+            final var objectProfile = reclaimProtection ? null : TargetRootCheckpointIntegrationTest.minioProfile();
+            final var profile = reclaimProtection
+                    ? new ProfileRef(
+                            Bytes.utf8("local-reclaim-checkpoint"),
+                            1,
+                            Bytes.sha256(Bytes.utf8("local-reclaim-checkpoint")),
+                            ProfileKind.OBJECT_STORE)
+                    : objectProfile.ref();
             final var pending = new CheckpointUploadIntent(
                     new ShardSubject(state.fixture().scope.shard()),
                     state.fixture().lineage,
@@ -191,7 +213,7 @@ class TargetBaselineCheckpointRealKafkaTest {
                     1,
                     null,
                     null,
-                    objectProfile.ref(),
+                    profile,
                     new TrustedUtcIntervalEvidence(
                             now,
                             now + 1,
@@ -228,6 +250,53 @@ class TargetBaselineCheckpointRealKafkaTest {
                     .map(file -> new CheckpointManifest.FileEntry(
                             file.name(), file.length(), file.checksum(), file.checksum(), file.checksum(), null))
                     .toList();
+            final TargetCheckpointRootVerifier.ImageAuthority imageAuthority = (manifest, ledger, companion) -> {
+                assertArrayEquals(
+                        fold.root().canonicalBytes(), ledger.root().root().canonicalBytes());
+                assertEquals(cut, ledger.root().source());
+                assertEquals(
+                        pendingNative ? 7 : 4,
+                        ledger.dependencies().controlResults().size());
+                assertEquals(1, ledger.dependencies().admissions().size());
+                assertEquals(
+                        pendingNative ? 0 : 1,
+                        ledger.dependencies().outcomeReferences().size());
+                controls(state, broker)
+                        .authenticateSnapshot(
+                                ledger.dependencies(), companion, SEMANTIC, state.initialControlAuthority(protection));
+                final var authenticated = ledger.dependencies()
+                        .authenticateAdmissionImages(
+                                companion.admissions(),
+                                4L << 20,
+                                budget(),
+                                (input, first) -> {
+                                    assertArrayEquals(
+                                            input.source().canonicalBytes(),
+                                            first.mutation().source().canonicalBytes());
+                                    original(broker, input.image(), (KafkaSourcePosition) input.source());
+                                },
+                                state.originalAdmissionAuthority(protection),
+                                protection);
+                if (pendingNative) {
+                    assertTrue(authenticated.artifactDigests().stream()
+                            .anyMatch(digest ->
+                                    Arrays.equals(digest, state.artifacts().setDigest())));
+                    assertTrue(authenticated.artifactDigests().stream()
+                            .anyMatch(digest -> Arrays.equals(
+                                    digest, policy.scope().artifacts().digest())));
+                }
+                companion.authenticateProfiles(
+                        ledger.dependencies(), SEMANTIC, budget(), state.profileAuthority(protection), protection);
+                final var retry = ledger.dependencies()
+                        .resolveRetryPolicies(state.retryPolicies(protection), budget(), protection);
+                assertEquals(1, retry.size());
+                assertEquals(1, companion.retryPolicies().size());
+                assertArrayEquals(
+                        retry.getFirst().canonicalBytes(),
+                        companion.retryPolicies().getFirst().canonicalBytes());
+                originalSchedule(broker, state);
+                companion.authenticateOutcomes(ledger.dependencies(), SEMANTIC, budget(), outcomes, protection);
+            };
             final var image =
                     TargetCheckpointRootVerifier.authenticateCandidate(new TargetCheckpointRootVerifier.CandidateImage(
                             result.checkpointPath(),
@@ -238,72 +307,37 @@ class TargetBaselineCheckpointRealKafkaTest {
                             QUOTA,
                             LEDGER,
                             SEMANTIC,
-                            (manifest, ledger, companion) -> {
-                                assertArrayEquals(
-                                        fold.root().canonicalBytes(),
-                                        ledger.root().root().canonicalBytes());
-                                assertEquals(cut, ledger.root().source());
-                                assertEquals(
-                                        pendingNative ? 7 : 4,
-                                        ledger.dependencies().controlResults().size());
-                                assertEquals(
-                                        1, ledger.dependencies().admissions().size());
-                                assertEquals(
-                                        pendingNative ? 0 : 1,
-                                        ledger.dependencies()
-                                                .outcomeReferences()
-                                                .size());
-                                controls(state, broker)
-                                        .authenticateSnapshot(
-                                                ledger.dependencies(),
-                                                companion,
-                                                SEMANTIC,
-                                                state.initialControlAuthority(protection));
-                                final var authenticated = ledger.dependencies()
-                                        .authenticateAdmissionImages(
-                                                companion.admissions(),
-                                                4L << 20,
-                                                budget(),
-                                                (input, first) -> {
-                                                    assertArrayEquals(
-                                                            input.source().canonicalBytes(),
-                                                            first.mutation()
-                                                                    .source()
-                                                                    .canonicalBytes());
-                                                    original(broker, input.image(), (KafkaSourcePosition)
-                                                            input.source());
-                                                },
-                                                state.originalAdmissionAuthority(protection),
-                                                protection);
-                                if (pendingNative) {
-                                    assertTrue(authenticated.artifactDigests().stream()
-                                            .anyMatch(digest -> Arrays.equals(
-                                                    digest, state.artifacts().setDigest())));
-                                    assertTrue(authenticated.artifactDigests().stream()
-                                            .anyMatch(digest -> Arrays.equals(
-                                                    digest,
-                                                    policy.scope().artifacts().digest())));
-                                }
-                                companion.authenticateProfiles(
-                                        ledger.dependencies(),
-                                        SEMANTIC,
-                                        budget(),
-                                        state.profileAuthority(protection),
-                                        protection);
-                                final var retry = ledger.dependencies()
-                                        .resolveRetryPolicies(state.retryPolicies(protection), budget(), protection);
-                                assertEquals(1, retry.size());
-                                assertEquals(1, companion.retryPolicies().size());
-                                assertArrayEquals(
-                                        retry.getFirst().canonicalBytes(),
-                                        companion.retryPolicies().getFirst().canonicalBytes());
-                                originalSchedule(broker, state);
-                                companion.authenticateOutcomes(
-                                        ledger.dependencies(), SEMANTIC, budget(), outcomes, protection);
-                            },
+                            imageAuthority,
                             protection));
             assertEquals(2, image.manifest().storeFormatVersion());
             assertEquals(cut, image.manifest().appliedShardLogPosition());
+            if (reclaimProtection) {
+                final var expected = state.attemptBudget();
+                final long rocksSequence = state.store().latestSequenceNumber();
+                final long shardSequence = state.store().shardMutationSequence();
+                final var before = state.store().operationStatistics();
+                TargetCheckpointCandidateTestBridge.withManagedTargetFloor(
+                        state.resources(),
+                        registry,
+                        image,
+                        PHYSICAL,
+                        directory.resolve("reclaim-objects"),
+                        profile,
+                        floor -> verifyManagedFloor(
+                                floor, image.manifest(), imageAuthority, protection, state, expected));
+                assertArrayEquals(
+                        expected.canonicalBytes(), state.attemptBudget().canonicalBytes());
+                assertEquals(rocksSequence, state.store().latestSequenceNumber());
+                assertEquals(shardSequence, state.store().shardMutationSequence());
+                assertEquals(cut, state.store().appliedShardLogPosition());
+                assertEquals(
+                        before.successfulWriteCalls(),
+                        state.store().operationStatistics().successfulWriteCalls());
+                assertEquals(
+                        before.nativeWriteCalls(),
+                        state.store().operationStatistics().nativeWriteCalls());
+                return;
+            }
             final var expected = retainedRows(state);
             final var metadata = state.store().metadata();
             final long sequence = state.store().shardMutationSequence();
@@ -379,6 +413,99 @@ class TargetBaselineCheckpointRealKafkaTest {
                 assertEquals(0, adapter.requireProviderQuiescence().activeOperationCount());
             }
         }
+    }
+
+    private static void verifyManagedFloor(
+            TargetCheckpointCandidateTestBridge.ManagedFloor opening,
+            CheckpointManifest published,
+            TargetCheckpointRootVerifier.ImageAuthority history,
+            Runnable originalInputs,
+            TargetBaselinePublicationFixture state,
+            TargetQuotaAttemptBudget expected) {
+        assertEquals(TargetQuotaAttemptBudget.Phase.RESOLVED_AWAITING_FLOOR, expected.phase());
+        assertEquals(0, expected.effectiveCharge().amount(CapacityDimension.INFLIGHT_MESSAGES));
+        assertTrue(expected.effectiveCharge().amount(CapacityDimension.RESULT_BYTES)
+                > expected.allocated().amount(CapacityDimension.RESULT_BYTES));
+        assertSystemResult(state.store(), state.admission(), state.admissionSource());
+        assertSystemResult(state.store(), state.outcome(), state.outcomeSource());
+        final var image = TargetCheckpointRootVerifier.authenticateImage(
+                opening.downloadedImage(), published, PHYSICAL, QUOTA, LEDGER, SEMANTIC, history, originalInputs);
+        final var catalog = opening.catalog();
+        final var floor = opening.pin().observedFloor();
+        final var selected = catalog.selectNativeReclaimBody(
+                state.fixture().scope,
+                state.fixture().lineage,
+                bytes(32, 0x39),
+                System.currentTimeMillis() + 120_000,
+                List.of(expected),
+                recoveryReads(),
+                originalInputs);
+        assertEquals(floor, selected.floor());
+        assertEquals(state.outcomeSource(), floor.appliedSourcePosition());
+        assertArrayEquals(published.manifestSha256(), floor.manifestSha256());
+        assertEquals(1, selected.operations().size());
+        final SystemMutation draft;
+        try {
+            final var signing = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            final var signed = SystemMutation.signed(
+                    selected.shard(),
+                    SystemMutationType.TARGET_RESOURCE_RECLAIM,
+                    selected.retryUntil(),
+                    selected.logicalOperationIdentity(),
+                    selected.canonicalBytes(),
+                    AuthorIdentity.service(bytes(16, 0x37), bytes(16, 0x38), 1).canonicalBytes(),
+                    1,
+                    signing.getPrivate());
+            final byte[] frame = signed.encodeFrame();
+            draft = SystemMutation.decodeTargetFrame(frame);
+            assertArrayEquals(frame, draft.encodeFrame());
+            assertTrue(draft.verifySignature(signing.getPublic()));
+        } catch (java.security.GeneralSecurityException failure) {
+            throw new AssertionError("isolated candidate signing", failure);
+        }
+        final var copies = List.of(image);
+        final var captured = catalog.captureNewNativeRecoveryProtection(draft, copies, recoveryReads(), originalInputs);
+        assertEquals(1, captured.writers().size());
+        final var writer = captured.writers().getFirst();
+        assertArrayEquals(expected.canonicalBytes(), writer.expected().canonicalBytes());
+        assertArrayEquals(state.admission().encodeFrame(), writer.admission().encodeFrame());
+        assertArrayEquals(state.outcome().encodeFrame(), writer.outcome().encodeFrame());
+        assertEquals(state.admissionSource(), writer.admissionSource());
+        assertEquals(state.outcomeSource(), writer.outcomeSource());
+        assertTrue(writer.admission().verifySignature(state.fixture().keys.getPublic()));
+        assertTrue(writer.outcome().verifySignature(state.fixture().keys.getPublic()));
+        TargetResourceReclaimStore.requireUnusedReserveWriter(expected, writer);
+        captured.requireHeldFor(catalog, draft);
+        captured.requireCurrent(recoveryReads(), originalInputs);
+        assertNoReclaimFirst(state.store(), draft);
+
+        catalog.releaseRecoveryPin(opening.pin());
+        assertEquals(floor, opening.observer().currentFloorRef().orElseThrow());
+        assertTrue(opening.observer().activeRecoveryPin().isEmpty());
+        assertArrayEquals(
+                published.canonicalJsonBytes(),
+                opening.observer()
+                        .manifest(published.checkpointId())
+                        .orElseThrow()
+                        .canonicalJsonBytes());
+        final var invalidated = assertThrows(
+                IllegalStateException.class, () -> captured.requireCurrent(recoveryReads(), originalInputs));
+        assertEquals("Native protected Catalog/Floor/Pin changed", invalidated.getMessage());
+        assertNoReclaimFirst(state.store(), draft);
+        System.out.printf(
+                "Managed Oxia reclaim proof: Admission offset=%d, Outcome/Floor offset=%d, "
+                        + "Floor catalog generation=%d, exact writers=1; independent Pin release invalidated receipt%n",
+                state.admissionSource().offset(), state.outcomeSource().offset(), floor.catalogGeneration());
+    }
+
+    private static void assertNoReclaimFirst(ShardStore store, SystemMutation draft) {
+        final byte[] key = Bytes.concat(
+                new byte[] {TargetKeyCodec.RESULT_SYSTEM_TAG, TargetKeyCodec.KEY_FORMAT}, draft.systemMutationId());
+        assertNull(store.get(ColumnFamily.DEDUPE, key));
+    }
+
+    private static BoundedReadBudget recoveryReads() {
+        return new BoundedReadBudget(64, 512L << 20, 60_000_000_000L, System::nanoTime);
     }
 
     private TargetBaselinePublicationFixture openState(

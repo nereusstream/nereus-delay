@@ -1,9 +1,21 @@
 package com.nereusstream.delay.store;
 
+import com.nereusstream.delay.ownership.OxiaSyncOwnerLeaseBackend;
+import com.nereusstream.delay.ownership.TargetWorkerOxiaClientOwner;
+import com.nereusstream.delay.protocol.ProfileRef;
 import com.nereusstream.delay.protocol.RecoveryPin;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.SourcePosition;
+import com.nereusstream.delay.scheduler.WorkClassExecutionRegistry;
+import io.oxia.client.api.OxiaClientBuilder;
+import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /** Test-only access to the package-local physical candidate primitive from real Worker fixtures. */
 public final class TargetCheckpointCandidateTestBridge {
@@ -216,6 +228,115 @@ public final class TargetCheckpointCandidateTestBridge {
             com.nereusstream.delay.protocol.ProfileRef profile,
             CheckpointUploadAdapter adapter,
             CheckpointDownloadAdapter downloader) {
+        publishTargetFixture(
+                resources, registry, image, limits, objectRoot, recover, profile, adapter, downloader, null, null);
+    }
+
+    public record ManagedFloor(
+            OxiaSyncCheckpointPublicationBackend catalog,
+            OxiaSyncCheckpointPublicationBackend observer,
+            RecoveryPin pin,
+            Path downloadedImage) {}
+
+    /** Uses the original owned SDK for publication, Floor and Pin. The caller supplies its independent image proof. */
+    public static void withManagedTargetFloor(
+            SharedRocksDbResources resources,
+            WorkClassExecutionRegistry registry,
+            TargetCheckpointRootVerifier.AuthenticatedImage image,
+            CheckpointManifestLimits limits,
+            Path objectRoot,
+            ProfileRef profile,
+            Consumer<ManagedFloor> inspect)
+            throws Exception {
+        final String endpoint = System.getenv("NEREUS_DELAY_OXIA_ENDPOINT");
+        if (endpoint == null || endpoint.isBlank()) {
+            throw new IllegalStateException("managed Target Floor requires an actual Oxia endpoint");
+        }
+        final String namespace = System.getenv().getOrDefault("NEREUS_DELAY_OXIA_NAMESPACE", "default");
+        final String opening = "target-reclaim-" + UUID.randomUUID();
+        final Duration timeout = Duration.ofSeconds(15);
+        final var before = resources.nativeResourceLedger().snapshot();
+        try (var io = new ThreadPoolExecutor(
+                1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4), new ThreadPoolExecutor.AbortPolicy())) {
+            TargetWorkerOxiaClientOwner owner = null;
+            try {
+                owner = TargetWorkerOxiaClientOwner.open(
+                        OxiaClientBuilder.create(endpoint)
+                                .namespace(namespace)
+                                .clientIdentifier(opening)
+                                .requestTimeout(timeout)
+                                .sessionTimeout(timeout),
+                        io,
+                        resources,
+                        opening,
+                        1 << 20,
+                        timeout,
+                        image::requireCurrent);
+                owner.clientReady().get(30, TimeUnit.SECONDS);
+                awaitManagedClient(owner::readyForUse, "ready");
+                org.junit.jupiter.api.Assertions.assertEquals(
+                        before.activeAllocations() + 1,
+                        resources.nativeResourceLedger().snapshot().activeAllocations());
+                final var session = OxiaSyncOwnerLeaseBackend.fromOwnedClient(owner, opening);
+                publishTargetFixture(
+                        resources,
+                        registry,
+                        image,
+                        limits,
+                        objectRoot,
+                        null,
+                        profile,
+                        new FilesystemCheckpointUploadAdapter(objectRoot, "fixture", limits),
+                        new FilesystemCheckpointDownloadAdapter(objectRoot, limits),
+                        session,
+                        java.util.Objects.requireNonNull(inspect));
+            } catch (TargetWorkerOxiaClientOwner.OpenFailure failure) {
+                owner = failure.owner();
+                throw failure;
+            } finally {
+                if (owner != null) {
+                    owner.requestClose();
+                    final var closing = owner;
+                    awaitManagedClient(
+                            () -> {
+                                closing.retryCleanup();
+                                return closing.cleanupComplete();
+                            },
+                            "terminated");
+                    org.junit.jupiter.api.Assertions.assertTrue(
+                            owner.nativeStatus().orElseThrow().terminated());
+                    org.junit.jupiter.api.Assertions.assertTrue(
+                            owner.firstFailure().isEmpty());
+                    org.junit.jupiter.api.Assertions.assertEquals(
+                            before, resources.nativeResourceLedger().snapshot());
+                }
+            }
+        }
+    }
+
+    private static void awaitManagedClient(java.util.function.BooleanSupplier condition, String state)
+            throws InterruptedException {
+        final long start = System.nanoTime();
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(30)) {
+                throw new AssertionError("original Oxia owner did not become " + state);
+            }
+            Thread.sleep(10);
+        }
+    }
+
+    private static void publishTargetFixture(
+            SharedRocksDbResources resources,
+            WorkClassExecutionRegistry registry,
+            TargetCheckpointRootVerifier.AuthenticatedImage image,
+            CheckpointManifestLimits limits,
+            Path objectRoot,
+            java.util.function.BiConsumer<ShardStore, PublishedRecovery> recover,
+            ProfileRef profile,
+            CheckpointUploadAdapter adapter,
+            CheckpointDownloadAdapter downloader,
+            OxiaSyncOwnerLeaseBackend.ClientHandle managedSession,
+            Consumer<ManagedFloor> inspect) {
         final var manifest = image.manifest();
         final var catalog = new RecoveryCatalog();
         final var intentStore = new CheckpointUploadIntentStore();
@@ -225,7 +346,13 @@ public final class TargetCheckpointCandidateTestBridge {
         final String endpoint = System.getenv("NEREUS_DELAY_OXIA_ENDPOINT");
         final String prefix = "target-publication-fixture/" + java.util.UUID.randomUUID();
         try {
-            if (endpoint != null && !endpoint.isBlank()) {
+            if (managedSession != null) {
+                nativeSession = managedSession;
+                final var backend = new OxiaSyncCheckpointPublicationBackend(nativeSession, prefix, limits);
+                backend.requireOriginalEvidenceOwner(nativeSession.backend());
+                authority = backend;
+                intents = backend;
+            } else if (endpoint != null && !endpoint.isBlank()) {
                 try {
                     final String namespace = System.getenv("NEREUS_DELAY_OXIA_NAMESPACE");
                     nativeSession = com.nereusstream.delay.ownership.OxiaSyncOwnerLeaseBackend.connect(
@@ -397,6 +524,40 @@ public final class TargetCheckpointCandidateTestBridge {
                     floor.catalogGeneration(),
                     recoverySession);
             org.junit.jupiter.api.Assertions.assertEquals(pin, authority.createRecoveryPin(pin));
+            if (inspect != null) {
+                final var catalogBackend = (OxiaSyncCheckpointPublicationBackend) authority;
+                try (var independent = OxiaSyncOwnerLeaseBackend.connect(
+                        endpoint,
+                        System.getenv().getOrDefault("NEREUS_DELAY_OXIA_NAMESPACE", "default"),
+                        "target-reclaim-independent-observer",
+                        Duration.ofSeconds(15),
+                        prefix)) {
+                    org.junit.jupiter.api.Assertions.assertFalse(
+                            java.util.Arrays.equals(nativeSession.sessionIdentity(), independent.sessionIdentity()));
+                    final var observer = new OxiaSyncCheckpointPublicationBackend(independent, prefix, limits);
+                    org.junit.jupiter.api.Assertions.assertArrayEquals(
+                            manifest.canonicalJsonBytes(),
+                            observer.manifest(manifest.checkpointId())
+                                    .orElseThrow()
+                                    .canonicalJsonBytes());
+                    org.junit.jupiter.api.Assertions.assertEquals(
+                            published.uploadIntent(),
+                            observer.currentPublishedFor(pending).orElseThrow());
+                    org.junit.jupiter.api.Assertions.assertEquals(
+                            floor, observer.currentFloorRef().orElseThrow());
+                    org.junit.jupiter.api.Assertions.assertEquals(
+                            pin, observer.activeRecoveryPin().orElseThrow());
+                    inspect.accept(new ManagedFloor(catalogBackend, observer, pin, downloaded));
+                } catch (IOException | io.oxia.client.api.exceptions.OxiaException failure) {
+                    throw new AssertionError("independent managed Catalog observation", failure);
+                } finally {
+                    if (authority.activeRecoveryPin().filter(pin::equals).isPresent()) {
+                        authority.releaseRecoveryPin(pin);
+                    }
+                    org.junit.jupiter.api.Assertions.assertTrue(leases.release(acquiring));
+                }
+                return;
+            }
             final var restoreConfig =
                     ShardStoreConfig.defaults(objectRoot.resolveSibling(objectRoot.getFileName() + "-restore"));
             try (var restoreResources = new SharedRocksDbResources(restoreConfig)) {
@@ -457,7 +618,7 @@ public final class TargetCheckpointCandidateTestBridge {
                 }
             }
         } finally {
-            if (nativeSession != null) {
+            if (nativeSession != null && managedSession == null) {
                 try {
                     nativeSession.close();
                 } catch (java.io.IOException failure) {

@@ -508,7 +508,9 @@ public final class SystemMutation {
             throw new IllegalArgumentException("System Mutation body common fields do not match outer envelope");
         }
         for (int index = 3; index < fields.size(); index++) {
-            if (fields.get(index).number() < 10) {
+            final int number = fields.get(index).number();
+            // TargetResourceReclaimBody owns the registered field-9 generation and its closed type/version checks.
+            if (number < 10 && !(type == SystemMutationType.TARGET_RESOURCE_RECLAIM && index == 3 && number == 9)) {
                 throw new IllegalArgumentException("System Mutation operation fields must start at field 10");
             }
         }
