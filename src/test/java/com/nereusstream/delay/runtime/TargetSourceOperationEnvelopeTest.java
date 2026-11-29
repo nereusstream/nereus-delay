@@ -18,6 +18,9 @@ import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardLogFrame;
 import com.nereusstream.delay.protocol.TargetMigrationArchiveSourceFrame;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
@@ -51,6 +54,73 @@ class TargetSourceOperationEnvelopeTest {
         assertFalse(covering.includes(fixed));
         assertFalse(fixed.includes(covering));
         assertThrows(TargetSourceAuthorityPreparation.InputUnavailable.class, covering::retainedBytes);
+    }
+
+    @Test
+    void commitBudgetsReleasedHistoryOnlyOnPathsThatCanReadIt() throws ReflectiveOperationException {
+        // Inspect the calculated branches: the public maximum can hide a missing history allowance.
+        final var envelope = TargetSourceOperationEnvelope.class;
+        final var capabilities = Class.forName(envelope.getName() + "$Capabilities");
+        final var constructor = capabilities.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        final var defaults = constructor.newInstance();
+        final var commandFamilies = envelope.getDeclaredMethod("commandFamilies", capabilities);
+        commandFamilies.setAccessible(true);
+        final var plans = new HashMap<String, Object>();
+        for (var plan : (List<?>) commandFamilies.invoke(null, defaults)) {
+            plans.put((String) member(plan, "source"), plan);
+        }
+
+        final var payloadRows = plans.keySet().stream()
+                .filter(label -> label.startsWith("command/commit/PAYLOAD") && label.endsWith("/1/no-sample"))
+                .map(label -> label.split("/")[2])
+                .toList();
+        assertEquals(2, payloadRows.size());
+        for (String payload : payloadRows) {
+            assertEquals(0, historyReads(plans.get("command/commit/" + payload + "/1/no-sample"), defaults));
+            assertEquals(
+                    0,
+                    historyReads(
+                            plans.get("command/commit/" + payload + "/1/retained-other-barrier/no-sample"), defaults));
+            // OBJECT proof reads its RELEASED history and the matching history of its first decision.
+            assertEquals(
+                    2,
+                    historyReads(
+                            plans.get("command/commit-existing-reservation-result/" + payload + "/no-sample"),
+                            defaults));
+        }
+        // The phase claim is local to the Commit edit. An unclassified payload edit retains its allowance.
+        assertTrue(historyReads(plans.get("command/cancel/PAYLOAD/1/true/true/no-sample"), defaults) >= 2);
+    }
+
+    private static long historyReads(Object plan, Object capabilities) throws ReflectiveOperationException {
+        final var planCost = TargetSourceOperationEnvelope.class.getDeclaredMethod(
+                "planCost", plan.getClass(), capabilities.getClass(), long.class);
+        planCost.setAccessible(true);
+        return countHistoryReads(member(planCost.invoke(null, plan, capabilities, 0L), "reads"));
+    }
+
+    private static long countHistoryReads(Object reads) throws ReflectiveOperationException {
+        long total = 0;
+        for (var row : ((Map<?, ?>) member(reads, "rows")).entrySet()) {
+            if ("HISTORY".equals(((Enum<?>) row.getKey()).name())) {
+                total = ((long[]) row.getValue())[1];
+            }
+        }
+        for (var alternatives : (List<?>) member(reads, "alternatives")) {
+            long maximum = 0;
+            for (var choice : (Object[]) alternatives) {
+                maximum = Math.max(maximum, countHistoryReads(choice));
+            }
+            total = Math.addExact(total, maximum);
+        }
+        return total;
+    }
+
+    private static Object member(Object receiver, String name) throws ReflectiveOperationException {
+        final var field = receiver.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(receiver);
     }
 
     @Test

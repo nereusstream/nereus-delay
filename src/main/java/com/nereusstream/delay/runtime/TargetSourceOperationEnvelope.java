@@ -624,14 +624,22 @@ public final class TargetSourceOperationEnvelope {
         }
     }
 
-    private record Edit(Row row, boolean before, boolean after, long count, long aggregatePayloadBytes) {
+    private record Edit(
+            Row row,
+            boolean before,
+            boolean after,
+            long count,
+            long aggregatePayloadBytes,
+            boolean reservedPayloadCommit) {
         private Edit(Row row, boolean before, boolean after, long count) {
-            this(row, before, after, count, -1);
+            this(row, before, after, count, -1, false);
         }
 
         private Edit {
             if (!before && !after
                     || count < 1
+                    || reservedPayloadCommit
+                            && ((row != Row.PAYLOAD && row != Row.PAYLOAD_V1) || !before || !after || count != 1)
                     || aggregatePayloadBytes < -1
                     || aggregatePayloadBytes >= 0 && (row != Row.ARCHIVE_COPY || before || !after)) {
                 throw new IllegalArgumentException("invalid repository edit shape");
@@ -730,7 +738,8 @@ public final class TargetSourceOperationEnvelope {
                 false,
                 true,
                 count,
-                TargetRecordAccounting.envelopeArchiveCopyCanonicalBytes(count, copyBatchRaw(count)));
+                TargetRecordAccounting.envelopeArchiveCopyCanonicalBytes(count, copyBatchRaw(count)),
+                false);
     }
 
     private static long copyBatchRaw(long count) {
@@ -741,6 +750,10 @@ public final class TargetSourceOperationEnvelope {
 
     private static Edit replace(Row row, long count) {
         return new Edit(row, true, true, count);
+    }
+
+    private static Edit commitReservedPayload(Row row) {
+        return new Edit(row, true, true, 1, -1, true);
     }
 
     private static Edit delete(Row row, long count) {
@@ -918,7 +931,8 @@ public final class TargetSourceOperationEnvelope {
 
     /** Actual typed dependency calls. Mandatory own-key after projections are local; other identities
      * retain a backing-read allowance until the assembly fixes an exact same-key overlay dependency. */
-    private static Reads chargeReads(Row row, boolean after, Assembly assembly, Plan plan, Capabilities c) {
+    private static Reads chargeReads(Edit edit, boolean after, Assembly assembly, Plan plan, Capabilities c) {
+        final var row = edit.row;
         final var reads = self(row, after, 1);
         final var business = assembly.business;
         final boolean importedPayload =
@@ -950,7 +964,10 @@ public final class TargetSourceOperationEnvelope {
                 }
             }
             case PAYLOAD, PAYLOAD_V1 -> {
-                reads.add(Row.DESCRIPTOR, 1).add(retirementPayloadReclaim(c));
+                reads.add(Row.DESCRIPTOR, 1);
+                if (!edit.reservedPayloadCommit) {
+                    reads.add(retirementPayloadReclaim(c));
+                }
                 if (importedPayload) {
                     reads.add(Row.MIGRATION, 1).add(Row.BINDING, 1);
                 }
@@ -1099,29 +1116,47 @@ public final class TargetSourceOperationEnvelope {
         }
         final var ownerChoices = new Row[] {Row.PAYLOAD_V1, Row.PAYLOAD};
         for (var owner : ownerChoices) {
+            final var commitReads = new Reads()
+                    .add(Row.RESERVATION, 4)
+                    .add(owner, 1)
+                    .add(Row.DESCRIPTOR, 1)
+                    .add(Row.BINDING, 1)
+                    .add(Row.QUEUE, 1)
+                    .add(Row.MESSAGE, 1, false)
+                    .add(commandReservationControls());
+            if (c.migration) {
+                commitReads.add(commandPayloadAttribution(c)).add(commandImportedReservation(c));
+            }
+            // A terminal reservation can read its released history (or its retained Message) and
+            // still write only the Command results. The successful reservation transition is a different path.
+            commandFinish(
+                    c,
+                    plans,
+                    "command/commit-existing-reservation-result/" + owner,
+                    List.of(),
+                    new Reads()
+                            .add(commitReads)
+                            .add(Reads.either(
+                                    new Reads(), new Reads().add(Row.MESSAGE, 1), retirementPayloadReclaim(c))),
+                    2,
+                    0,
+                    1,
+                    false,
+                    false);
             for (int path = 0; path < 3; path++) {
                 final boolean strict = path == 1, nativeWork = path == 2;
+                // The exact before image belongs to the reservation's RESERVED owner; commit() writes ACTIVE.
                 final var commit = edits(
                         replace(Row.RESERVATION, 2),
                         delete(Row.RESERVATION, 2),
-                        replace(owner, 1),
+                        commitReservedPayload(owner),
                         create(Row.MESSAGE, 1),
                         create(Row.EXPIRY, 1),
                         create(Row.WORK, nativeWork ? 2 : 1));
                 if (strict) {
                     commandStrictEdits(commit, false, false);
                 }
-                final var commitReads = new Reads()
-                        .add(Row.RESERVATION, 4)
-                        .add(owner, 1)
-                        .add(Row.DESCRIPTOR, 1)
-                        .add(Row.BINDING, 1)
-                        .add(Row.QUEUE, 1)
-                        .add(Row.MESSAGE, 1, false)
-                        .add(commandReservationControls());
-                if (c.migration) {
-                    commitReads.add(commandPayloadAttribution(c)).add(commandImportedReservation(c));
-                }
+                final var pathReads = new Reads().add(commitReads);
                 if (strict) {
                     commandFinish(
                             c,
@@ -1129,7 +1164,7 @@ public final class TargetSourceOperationEnvelope {
                             "command/commit-strict-rejected-after-reservation-projection/" + owner,
                             List.of(),
                             new Reads()
-                                    .add(commitReads)
+                                    .add(pathReads)
                                     .add(Row.ORDER, 1)
                                     .add(replacementReads(
                                             edits(replace(Row.RESERVATION, 2), delete(Row.RESERVATION, 2)))),
@@ -1140,14 +1175,14 @@ public final class TargetSourceOperationEnvelope {
                             false);
                 }
                 if (strict) {
-                    commitReads.add(Row.ORDER, 1).add(commandStrictReads(false, false, 0));
+                    pathReads.add(Row.ORDER, 1).add(commandStrictReads(false, false, 0));
                 }
                 commandFinish(
                         c,
                         plans,
                         "command/commit/" + owner + "/" + path,
                         commit,
-                        commitReads,
+                        pathReads,
                         2,
                         1,
                         slots,
@@ -3858,10 +3893,10 @@ public final class TargetSourceOperationEnvelope {
                 }
                 if (c.scoped && assembly.scopeReferences > 0) {
                     if (edit.before) {
-                        reads.add(repeat(chargeReads(edit.row, false, assembly, plan, c), edit.count));
+                        reads.add(repeat(chargeReads(edit, false, assembly, plan, c), edit.count));
                     }
                     if (edit.after) {
-                        reads.add(repeat(chargeReads(edit.row, true, assembly, plan, c), edit.count));
+                        reads.add(repeat(chargeReads(edit, true, assembly, plan, c), edit.count));
                     }
                     if (edit.after && edit.row.type == 59) {
                         reads.local(edit.row, edit.count);
@@ -4059,10 +4094,10 @@ public final class TargetSourceOperationEnvelope {
             }
             for (var edit : business) {
                 if (edit.before) {
-                    assemblyReads.add(repeat(chargeReads(edit.row, false, actualAssembly, plan, c), edit.count));
+                    assemblyReads.add(repeat(chargeReads(edit, false, actualAssembly, plan, c), edit.count));
                 }
                 if (edit.after) {
-                    assemblyReads.add(repeat(chargeReads(edit.row, true, actualAssembly, plan, c), edit.count));
+                    assemblyReads.add(repeat(chargeReads(edit, true, actualAssembly, plan, c), edit.count));
                 }
             }
             final long touchedCounters = Math.multiplyExact(2L, plan.ownerPairs), changedCounters = touchedCounters;
