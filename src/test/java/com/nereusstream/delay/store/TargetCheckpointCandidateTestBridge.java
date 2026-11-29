@@ -188,6 +188,34 @@ public final class TargetCheckpointCandidateTestBridge {
             CheckpointManifestLimits limits,
             Path objectRoot,
             java.util.function.BiConsumer<ShardStore, PublishedRecovery> recover) {
+        final var profile = new com.nereusstream.delay.protocol.ProfileRef(
+                com.nereusstream.delay.protocol.Bytes.utf8("target-checkpoint-object-fixture"),
+                1,
+                image.manifest().manifestSha256(),
+                com.nereusstream.delay.protocol.ProfileKind.OBJECT_STORE);
+        publishTargetFixture(
+                resources,
+                registry,
+                image,
+                limits,
+                objectRoot,
+                recover,
+                profile,
+                new FilesystemCheckpointUploadAdapter(objectRoot, "fixture", limits),
+                new FilesystemCheckpointDownloadAdapter(objectRoot, limits));
+    }
+
+    /** Uses one explicit provider/profile for publication, independent download and WorkClass restore. */
+    public static void publishTargetFixture(
+            SharedRocksDbResources resources,
+            com.nereusstream.delay.scheduler.WorkClassExecutionRegistry registry,
+            TargetCheckpointRootVerifier.AuthenticatedImage image,
+            CheckpointManifestLimits limits,
+            Path objectRoot,
+            java.util.function.BiConsumer<ShardStore, PublishedRecovery> recover,
+            com.nereusstream.delay.protocol.ProfileRef profile,
+            CheckpointUploadAdapter adapter,
+            CheckpointDownloadAdapter downloader) {
         final var manifest = image.manifest();
         final var catalog = new RecoveryCatalog();
         final var intentStore = new CheckpointUploadIntentStore();
@@ -213,11 +241,6 @@ public final class TargetCheckpointCandidateTestBridge {
                     throw new AssertionError("native publication session", failure);
                 }
             }
-            final var profile = new com.nereusstream.delay.protocol.ProfileRef(
-                    com.nereusstream.delay.protocol.Bytes.utf8("target-checkpoint-object-fixture"),
-                    1,
-                    manifest.manifestSha256(),
-                    com.nereusstream.delay.protocol.ProfileKind.OBJECT_STORE);
             final var owner = new com.nereusstream.delay.protocol.OwnerIdentity(
                     manifest.createdBy().deploymentId(),
                     manifest.createdBy().workerRunId(),
@@ -290,7 +313,6 @@ public final class TargetCheckpointCandidateTestBridge {
                     authority.currentInitialization().orElseThrow().canonicalBytes());
             final var coordinator = new CheckpointPublicationCoordinator(resources, intents, limits, authority);
             final var executor = new TargetCheckpointPublicationWorkClassExecutor(registry, coordinator);
-            final var adapter = new FilesystemCheckpointUploadAdapter(objectRoot, "fixture", limits);
             final var submitted = executor.submit(pending, image, 1, 1_000, adapter);
             org.junit.jupiter.api.Assertions.assertTrue(submitted.outcome().isEmpty());
             registry.runTurn(new com.nereusstream.delay.scheduler.SchedulerBudget(
@@ -315,11 +337,10 @@ public final class TargetCheckpointCandidateTestBridge {
                             .publishTargetUploadedCheckpoint(published.uploadIntent(), image, 1)
                             .catalogGeneration());
             final Path downloaded = objectRoot.resolveSibling(objectRoot.getFileName() + "-download");
-            new FilesystemCheckpointDownloadAdapter(objectRoot, limits)
-                    .download(
-                            new CheckpointDownloadRequest(
-                                    manifest, published.uploadIntent().publishedManifest()),
-                            downloaded);
+            downloader.download(
+                    new CheckpointDownloadRequest(
+                            manifest, published.uploadIntent().publishedManifest()),
+                    downloaded);
             org.junit.jupiter.api.Assertions.assertEquals(
                     manifest.files().size(),
                     CheckpointFileInventory.collect(downloaded, limits).size());
@@ -381,12 +402,7 @@ public final class TargetCheckpointCandidateTestBridge {
             try (var restoreResources = new SharedRocksDbResources(restoreConfig)) {
                 final var restoreRegistry = restorationWorkClasses();
                 final var restore = new CheckpointRestoreCoordinator(
-                        restoreConfig,
-                        manifest.shardId(),
-                        restoreResources,
-                        new FilesystemCheckpointDownloadAdapter(objectRoot, limits),
-                        authority,
-                        limits);
+                        restoreConfig, manifest.shardId(), restoreResources, downloader, authority, limits);
                 final var handoff = new CheckpointRestoreWorkClassExecutor(restoreRegistry, restore);
                 final var attempt = handoff.submit(new CheckpointRestoreWorkClassExecutor.RestoreRequest(
                         new CheckpointDownloadRequest(
@@ -416,16 +432,29 @@ public final class TargetCheckpointCandidateTestBridge {
             org.junit.jupiter.api.Assertions.assertTrue(
                     authority.activeRecoveryPin().isEmpty());
             if (nativeSession != null) {
-                final var reopened = new OxiaSyncCheckpointPublicationBackend(nativeSession, prefix, limits);
-                org.junit.jupiter.api.Assertions.assertArrayEquals(
-                        manifest.canonicalJsonBytes(),
-                        reopened.manifest(manifest.checkpointId()).orElseThrow().canonicalJsonBytes());
-                org.junit.jupiter.api.Assertions.assertEquals(
-                        published.uploadIntent(),
-                        reopened.currentPublishedFor(pending).orElseThrow());
-                System.out.println("C5 real Oxia Target PUBLISHED intent/catalog CAS and independent reread; "
-                        + ("exact File Object Store image downloaded, remaining permission/bootstrap "
-                                + "authority is fixture."));
+                final String namespace = System.getenv("NEREUS_DELAY_OXIA_NAMESPACE");
+                try (var independent = com.nereusstream.delay.ownership.OxiaSyncOwnerLeaseBackend.connect(
+                        endpoint,
+                        namespace == null || namespace.isBlank() ? "default" : namespace,
+                        "target-image-independent-reader",
+                        java.time.Duration.ofSeconds(15),
+                        prefix)) {
+                    org.junit.jupiter.api.Assertions.assertFalse(
+                            java.util.Arrays.equals(nativeSession.sessionIdentity(), independent.sessionIdentity()));
+                    final var reopened = new OxiaSyncCheckpointPublicationBackend(independent, prefix, limits);
+                    org.junit.jupiter.api.Assertions.assertArrayEquals(
+                            manifest.canonicalJsonBytes(),
+                            reopened.manifest(manifest.checkpointId())
+                                    .orElseThrow()
+                                    .canonicalJsonBytes());
+                    org.junit.jupiter.api.Assertions.assertEquals(
+                            published.uploadIntent(),
+                            reopened.currentPublishedFor(pending).orElseThrow());
+                    System.out.println("C5 real Oxia Target PUBLISHED intent/catalog and independent session reread; "
+                            + "published objects downloaded and restored with explicit fixture authority.");
+                } catch (java.io.IOException | io.oxia.client.api.exceptions.OxiaException failure) {
+                    throw new AssertionError("independent publication session", failure);
+                }
             }
         } finally {
             if (nativeSession != null) {
