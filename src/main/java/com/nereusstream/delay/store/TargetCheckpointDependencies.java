@@ -713,14 +713,12 @@ public final class TargetCheckpointDependencies {
         final var values = new java.util.ArrayList<ExternalEvidenceImage>();
         for (var owner : externalEvidence) {
             beforeAuthentication(budget, guard);
+            if (!budget.tryCharge(Bytes.utf8(owner.exactKey()).length, Math.toIntExact(owner.canonicalValueBytes()))) {
+                throw budget.incomplete();
+            }
             final var actual = Objects.requireNonNull(authority.resolve(owner), "original actual external object");
             guard.run();
             owner.requireObject(actual.kind(), actual.digest(), owner.exactKey(), actual.canonicalBytes());
-            if (!budget.tryCharge(
-                    owner.exactKey().getBytes(java.nio.charset.StandardCharsets.UTF_8).length,
-                    actual.canonicalBytes().length)) {
-                throw budget.incomplete();
-            }
             values.add(new ExternalEvidenceImage(owner.exactKey(), actual));
             afterAuthentication(budget, guard);
         }
