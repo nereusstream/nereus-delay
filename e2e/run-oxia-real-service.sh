@@ -14,6 +14,8 @@ route_restart_notifications=${NEREUS_DELAY_OXIA_ROUTE_RESTART_NOTIFICATIONS:-0}
 native_policy_restart=${NEREUS_DELAY_OXIA_NATIVE_POLICY_RESTART:-0}
 route_restart_pause_seconds=${NEREUS_DELAY_OXIA_ROUTE_RESTART_PAUSE_SECONDS:-5}
 managed_lifecycle_only=${NEREUS_DELAY_OXIA_MANAGED_LIFECYCLE_ONLY:-0}
+failed_source_startup_only=${NEREUS_DELAY_OXIA_FAILED_SOURCE_STARTUP_ONLY:-0}
+oxia_lifecycle_test_class=""
 managed_jdk_image=${NEREUS_DELAY_OXIA_TEST_JDK_IMAGE:-eclipse-temurin:21-jdk}
 managed_dir=""
 managed_reports=""
@@ -35,9 +37,22 @@ if [[ "$managed_lifecycle_only" != 0 && "$managed_lifecycle_only" != 1 ]]; then
     echo "NEREUS_DELAY_OXIA_MANAGED_LIFECYCLE_ONLY must be 0 or 1" >&2
     exit 1
 fi
-if [[ "$managed_lifecycle_only" == 1 ]] && [[ "$route_restart" != 0 || "$route_restart_only" != 0 \
+if [[ "$failed_source_startup_only" != 0 && "$failed_source_startup_only" != 1 ]]; then
+    echo "NEREUS_DELAY_OXIA_FAILED_SOURCE_STARTUP_ONLY must be 0 or 1" >&2
+    exit 1
+fi
+if [[ "$managed_lifecycle_only" == 1 && "$failed_source_startup_only" == 1 ]]; then
+    echo "managed lifecycle-only and failed Source startup-only modes are mutually exclusive" >&2
+    exit 1
+fi
+if [[ "$managed_lifecycle_only" == 1 ]]; then
+    oxia_lifecycle_test_class="com.nereusstream.delay.ownership.OxiaRealManagedRegistryLifecycleTest"
+elif [[ "$failed_source_startup_only" == 1 ]]; then
+    oxia_lifecycle_test_class="com.nereusstream.delay.ownership.OxiaRealFailedSourceStartupTest"
+fi
+if [[ -n "$oxia_lifecycle_test_class" ]] && [[ "$route_restart" != 0 || "$route_restart_only" != 0 \
     || "$route_restart_notifications" != 0 || "$native_policy_restart" != 0 ]]; then
-    echo "managed lifecycle-only mode cannot be combined with restart modes" >&2
+    echo "single-class lifecycle modes cannot be combined with restart modes" >&2
     exit 1
 fi
 if [[ "$route_restart" != 0 && "$route_restart" != 1 ]]; then
@@ -78,18 +93,18 @@ if [[ ! "$route_restart_pause_seconds" =~ ^[0-9]+$ ]]; then
 fi
 
 oxia_sha=$(git -C "$oxia_checkout" rev-parse HEAD)
-if [[ "$managed_lifecycle_only" == 1 ]]; then
+if [[ -n "$oxia_lifecycle_test_class" ]]; then
     if [[ "$oxia_sha" != 37a17bef17202d5fd6e23282da5fd26d94865484 \
         || -n "$(git -C "$oxia_checkout" status --porcelain)" ]]; then
-        echo "managed lifecycle-only mode requires the original clean locked Oxia server" >&2
+        echo "single-class lifecycle mode requires the original clean locked Oxia server" >&2
         exit 1
     fi
     if ! docker image inspect "$managed_jdk_image" >/dev/null 2>&1; then
-        echo "managed lifecycle Java 21 image must already be present: $managed_jdk_image" >&2
+        echo "lifecycle Java 21 image must already be present: $managed_jdk_image" >&2
         exit 1
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        echo "managed lifecycle-only mode requires python3 to verify the actual JUnit XML" >&2
+        echo "single-class lifecycle mode requires python3 to verify the actual JUnit XML" >&2
         exit 1
     fi
 fi
@@ -114,7 +129,7 @@ cleanup() {
         kill "$route_restart_pid" >/dev/null 2>&1 || true
         wait "$route_restart_pid" >/dev/null 2>&1 || true
     fi
-    if [[ "$managed_lifecycle_only" == 1 ]]; then
+    if [[ -n "$oxia_lifecycle_test_class" ]]; then
         compose down --remove-orphans --volumes --rmi local >/dev/null 2>&1 || true
     else
         compose down --remove-orphans >/dev/null 2>&1 || true
@@ -207,6 +222,7 @@ prepare_managed_lifecycle() {
         "$delay_root/gradlew" --project-dir "$delay_root" \
             --init-script "$e2e_root/oxia-managed-registry-lifecycle.gradle" \
             -PoxiaManagedLifecycleDir="$managed_dir/inputs" \
+            -PoxiaLifecycleTestClass="$oxia_lifecycle_test_class" \
             prepareOxiaManagedLifecycle --max-workers=1 --no-daemon --console=plain \
             2>&1 | tee "$managed_reports/prepare.log"
     cp "$managed_dir/inputs/java.args" "$managed_dir/inputs/selection.txt" \
@@ -245,7 +261,7 @@ run_managed_lifecycle() {
         echo "Compose project: $compose_project"
         echo "Test container: $managed_container"
         echo "Test image: $managed_jdk_image"
-        echo "Selected class: com.nereusstream.delay.ownership.OxiaRealManagedRegistryLifecycleTest"
+        echo "Selected class: $oxia_lifecycle_test_class"
     } >"$managed_reports/runner-identity.txt"
     local attach_status=0
     docker start --attach "$managed_container" 2>&1 | tee "$managed_reports/console.log" || attach_status=$?
@@ -257,7 +273,7 @@ run_managed_lifecycle() {
         echo "managed lifecycle test failed: attach=$attach_status container=$test_status; reports=$managed_reports" >&2
         return 1
     fi
-    python3 - "$managed_reports" <<'PY'
+    python3 - "$managed_reports" "$oxia_lifecycle_test_class" <<'PY'
 import pathlib
 import sys
 import xml.etree.ElementTree as ET
@@ -267,7 +283,7 @@ suite = ET.parse(report).getroot()
 expected = {"tests": 1, "errors": 0, "failures": 0, "skipped": 0}
 actual = {key: int(suite.get(key, "0")) for key in expected}
 cases = suite.findall("testcase")
-selected = "com.nereusstream.delay.ownership.OxiaRealManagedRegistryLifecycleTest"
+selected = sys.argv[2]
 if actual != expected or len(cases) != 1 or cases[0].get("classname") != selected:
     raise SystemExit(f"managed lifecycle JUnit selection/count mismatch: {actual}; report={report}")
 if any(cases[0].find(tag) is not None for tag in ("skipped", "error", "failure")):
@@ -279,13 +295,13 @@ PY
 
 export NEREUS_DELAY_OXIA_CHECKOUT="$oxia_checkout"
 export NEREUS_DELAY_OXIA_E2E_PORT="$oxia_port"
-if [[ "$managed_lifecycle_only" == 1 ]]; then
+if [[ -n "$oxia_lifecycle_test_class" ]]; then
     prepare_managed_lifecycle
 fi
 compose up --build --detach
 wait_for_oxia_health
 
-if [[ "$managed_lifecycle_only" == 1 ]]; then
+if [[ -n "$oxia_lifecycle_test_class" ]]; then
     run_managed_lifecycle
     exit 0
 fi

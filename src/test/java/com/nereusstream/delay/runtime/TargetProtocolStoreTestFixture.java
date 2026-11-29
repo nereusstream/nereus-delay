@@ -1,6 +1,9 @@
 package com.nereusstream.delay.runtime;
 
+import com.nereusstream.delay.ownership.ControlTargetRegistrationAuthority;
 import com.nereusstream.delay.ownership.InMemoryControlTargetRegistrationAuthority;
+import com.nereusstream.delay.ownership.SourceReplayMutation;
+import com.nereusstream.delay.ownership.TargetWorkerSourceStartup;
 import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CapacityVector;
@@ -36,7 +39,7 @@ import java.util.List;
 import java.util.Properties;
 
 /** Real signed SHARD bootstrap shared by Store tests; external capacity and Owner are explicit fixture authorities. */
-final class TargetProtocolStoreTestFixture {
+public final class TargetProtocolStoreTestFixture {
     final TargetQuotaGrantActivation template;
     final TargetQuotaGrantControlRequest request;
     final KafkaSourcePosition origin;
@@ -114,6 +117,59 @@ final class TargetProtocolStoreTestFixture {
                 List.of(),
                 1,
                 snapshotKeys.getPrivate());
+    }
+
+    /** Signed first-Root inputs; Source position, start/capacity and signing permissions remain test authorities. */
+    public static TargetWorkerSourceStartup.Initial initialSource(
+            ControlTargetRegistrationAuthority originalRegistrations) throws Exception {
+        final var fixture = new TargetProtocolStoreTestFixture();
+        originalRegistrations.register(fixture.rootOperation.control());
+        final var source = fixture.earlier;
+        final var snapshot = fixture.snapshot(source);
+        final var original = fixture.rootAuthority;
+        final var grants = new TargetQuotaGrantControlVerifier.Authority(
+                originalRegistrations,
+                original.keys(),
+                original.routes(),
+                (body, view, at, allocation) -> {
+                    if (!fixture.rootRequest.equals(body.request())
+                            || !source.equals(at)
+                            || view.sequence() != 0
+                            || view.source() != null
+                            || allocation != null) {
+                        throw new IllegalStateException("Root fixture changed its exact first Source/grant");
+                    }
+                },
+                original.actor(),
+                fixture.rootScopeProof);
+        return new TargetWorkerSourceStartup.Initial(
+                fixture.scope,
+                fixture.lineage,
+                fixture.rootOperation.control(),
+                new SourceReplayMutation(fixture.rootOperation.mutation(), source, null, null),
+                grants,
+                (metadata, root, complete) -> {
+                    if (!fixture.scope.shard().equals(metadata.shardId())
+                            || !root.scope().equals(fixture.scope)
+                            || !Arrays.equals(root.recoveryLineage(), fixture.lineage)
+                            || complete.quota().counters().mutation().sequence() != 1
+                            || !source.equals(
+                                    complete.quota().counters().mutation().source())) {
+                        throw new IllegalStateException("Root fixture lost its exact new Store/source batch");
+                    }
+                },
+                snapshot,
+                (input, control, mutation, at) -> {
+                    if (!Arrays.equals(snapshot.canonicalBytes(), input.canonicalBytes())
+                            || !source.equals(at)
+                            || !Arrays.equals(
+                                    fixture.rootOperation.mutation().canonicalEnvelope(), mutation.canonicalEnvelope())
+                            || !Arrays.equals(
+                                    fixture.rootOperation.control().canonicalBytes(), control.canonicalBytes())) {
+                        throw new IllegalStateException("Root fixture snapshot changed its signed input");
+                    }
+                    return fixture.snapshotKeys.getPublic();
+                });
     }
 
     TargetStoreBootstrap.Initialized bootstrap(ShardStore store, TargetStoreBackend.WriteLimits limits) {

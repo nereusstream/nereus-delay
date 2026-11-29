@@ -373,7 +373,7 @@ class OxiaRealManagedRegistryLifecycleTest {
         return result;
     }
 
-    private static TargetWorkerOxiaRuntime.Connection connection(String endpoint, String namespace, String prefix) {
+    static TargetWorkerOxiaRuntime.Connection connection(String endpoint, String namespace, String prefix) {
         return new TargetWorkerOxiaRuntime.Connection(
                 endpoint,
                 namespace,
@@ -387,7 +387,7 @@ class OxiaRealManagedRegistryLifecycleTest {
                 CLIENT_NATIVE_BYTES);
     }
 
-    private static TargetWorkerOxiaRuntime.Registries registries(String prefix, KeyPair keys) {
+    static TargetWorkerOxiaRuntime.Registries registries(String prefix, KeyPair keys) {
         return new TargetWorkerOxiaRuntime.Registries(
                 new TargetWorkerOxiaProviders.Prefixes(
                         prefix + "/registry/routes",
@@ -423,11 +423,11 @@ class OxiaRealManagedRegistryLifecycleTest {
         return new CapacityVector(cost);
     }
 
-    private static TargetWorkerRuntimeConfig worker(Path root) {
+    static TargetWorkerRuntimeConfig worker(Path root) {
         return TargetWorkerRuntimeConfigLoader.load(workerValues(root));
     }
 
-    private static void await(BooleanSupplier complete, String operation) {
+    static void await(BooleanSupplier complete, String operation) {
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         while (!complete.getAsBoolean()) {
             if (System.nanoTime() - deadline >= 0) {

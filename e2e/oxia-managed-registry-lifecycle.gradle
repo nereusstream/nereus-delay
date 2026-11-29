@@ -44,7 +44,16 @@ gradle.projectsEvaluated {
                 }
             }
             def quote = { String value -> '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"' }
-            def selection = 'com.nereusstream.delay.ownership.OxiaRealManagedRegistryLifecycleTest'
+            def selection = p.findProperty('oxiaLifecycleTestClass')
+            selection = selection == null
+                    ? 'com.nereusstream.delay.ownership.OxiaRealManagedRegistryLifecycleTest'
+                    : selection.toString()
+            if (![
+                'com.nereusstream.delay.ownership.OxiaRealManagedRegistryLifecycleTest',
+                'com.nereusstream.delay.ownership.OxiaRealFailedSourceStartupTest'
+            ].contains(selection)) {
+                throw new GradleException('managed lifecycle preparation requires one exact approved test class')
+            }
             new File(prepared, 'java.args').text = [
                 '--show-version',
                 '-Xmx512m',
