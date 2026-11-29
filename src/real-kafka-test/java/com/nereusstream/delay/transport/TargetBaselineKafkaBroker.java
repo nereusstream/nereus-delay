@@ -22,6 +22,8 @@ import com.nereusstream.delay.protocol.PublishEvidence;
 import com.nereusstream.delay.protocol.PublishEvidenceKind;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.SystemMutation;
+import com.nereusstream.delay.protocol.TargetKafkaReceiptWire;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -32,9 +34,11 @@ import java.util.concurrent.TimeUnit;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.TransactionState;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerResourceGuard;
+import org.apache.kafka.clients.consumer.GuardedConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -264,6 +268,55 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
         evidence.requireOrdinaryTargetPublishedBinding(request.publication());
         final long offset = number(evidence, 3);
         final var read = read(targetTopic, targetId, 0, offset);
+        requireBusinessRecord(request, read);
+        assertEquals(number(evidence, 5), read.timestamp());
+        System.out.println("Target BASELINE real KAFKA_PRODUCE_ACK independently read: targetId=" + targetId
+                + " partition=0 offset=" + offset + " sourceRecords=" + sourceRecords);
+    }
+
+    public void requireCommittedTransaction(
+            TargetOrdinaryPublishRequest request, KafkaClientArtifactTargetReceiptReader.Observation observation)
+            throws Exception {
+        final var mapping = request.applied().kafkaMapping();
+        assertArrayEquals(mapping.canonicalBytes(), observation.mapping().canonicalBytes());
+        TargetKafkaReceiptWire.requirePublished(mapping, observation.evidence());
+        final var business = requireSingleCommitted(targetTopic, targetId, 0, 0);
+        requireBusinessRecord(request, business);
+        final var binding = mapping.admission().kafkaReceipt();
+        final var receipt = requireSingleCommitted(
+                binding.receiptPhysicalTopic(), binding.receiptResource().receiptTopicUuid(),
+                binding.receiptPartition(), binding.scanStartOffset());
+        TargetKafkaReceiptWire.requireRecord(mapping, receipt.key(), receipt.value());
+        assertEquals(number(observation.evidence(), 2), receipt.offset());
+        assertEquals(observation.brokerPersistenceTime(), receipt.timestamp());
+        final String transaction =
+                new String(mapping.admission().channel().context().producerIdentity(), StandardCharsets.US_ASCII);
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        var transactionState = admin.describeTransactions(List.of(transaction))
+                .description(transaction)
+                .get(5, TimeUnit.SECONDS);
+        while (transactionState.state() == TransactionState.PREPARE_COMMIT && System.nanoTime() < deadline) {
+            transactionState = admin.describeTransactions(List.of(transaction))
+                    .description(transaction)
+                    .get(5, TimeUnit.SECONDS);
+        }
+        assertEquals(TransactionState.COMPLETE_COMMIT, transactionState.state());
+        final long producer = transactionState.producerId();
+        final var partitions = List.of(
+                new TopicPartition(targetTopic, 0),
+                new TopicPartition(binding.receiptPhysicalTopic(), binding.receiptPartition()));
+        final var producers = admin.describeProducers(partitions).all().get(5, TimeUnit.SECONDS);
+        for (var partition : partitions) {
+            final var matching = producers.get(partition).activeProducers().stream()
+                    .filter(candidate -> candidate.producerId() == producer)
+                    .toList();
+            assertEquals(1, matching.size(), "both records must belong to the exact committed transactional producer");
+            // A transaction marker can advance the producer epoch and reset the partition's sequence state.
+            assertTrue(matching.getFirst().currentTransactionStartOffset().isEmpty());
+        }
+    }
+
+    private void requireBusinessRecord(TargetOrdinaryPublishRequest request, ConsumerRecord<byte[], byte[]> read) {
         final var expected = KafkaClientArtifactTargetRecordEncoder.configure(targetTopic, request);
         assertArrayEquals(expected.key(), read.key());
         assertArrayEquals(expected.value(), read.value());
@@ -278,9 +331,6 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
         assertArrayEquals(
                 request.publication().publishAttemptId(),
                 read.headers().lastHeader("nereus.delay.attempt_id").value());
-        assertEquals(number(evidence, 5), read.timestamp());
-        System.out.println("Target BASELINE real KAFKA_PRODUCE_ACK independently read: targetId=" + targetId
-                + " partition=0 offset=" + offset + " sourceRecords=" + sourceRecords);
     }
 
     private KafkaSourcePosition sourcePosition(ConsumerRecord<byte[], byte[]> read) {
@@ -296,21 +346,7 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
 
     private GuardedRead readGuarded(String topic, UUID id, int partition, long offset) throws Exception {
         final var guard = new ConsumerResourceGuard(cluster, topic, kafkaUuid(id), partition);
-        final var config = new HashMap<>(connection);
-        config.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
-        config.put(ConsumerConfig.GROUP_ID_CONFIG, "target-baseline-independent-" + UUID.randomUUID());
-        config.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
-        config.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
-        config.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none");
-        config.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, false);
-        config.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 1);
-        config.put(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG, 1 << 20);
-        config.put(ConsumerConfig.FETCH_MAX_BYTES_CONFIG, 1 << 20);
-        config.put(ConsumerConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, 10_000);
-        config.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
-        config.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
-        final var consumer = KafkaClientArtifactSourceConsumerFactory.create(
-                config, cluster, topic, id, partition, Duration.ofSeconds(10));
+        final var consumer = openReader(topic, id, partition);
         try {
             final var selected = new TopicPartition(topic, partition);
             consumer.assign(List.of(selected));
@@ -333,11 +369,77 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
                 }
             }
         } finally {
-            consumer.closeGuardedResources(Duration.ofSeconds(10));
-            assertTrue(consumer.guardedResourcesTerminated(), "independent reader native exit");
+            closeReader(consumer);
         }
         throw new IllegalStateException(
                 "independent guarded read did not find " + topic + '/' + partition + '@' + offset);
+    }
+
+    private ConsumerRecord<byte[], byte[]> requireSingleCommitted(String topic, UUID id, int partition, long start) {
+        final var guard = new ConsumerResourceGuard(cluster, topic, kafkaUuid(id), partition);
+        final var consumer = openReader(topic, id, partition);
+        try {
+            final var selected = guard.topicPartition();
+            consumer.assign(List.of(selected));
+            final long bound = consumer.endOffsets(List.of(selected), Duration.ofSeconds(5))
+                    .get(selected);
+            assertTrue(bound > start && bound - start <= 16, "isolated transaction range must be closed and finite");
+            consumer.seek(selected, start);
+            final var matches = new ArrayList<ConsumerRecord<byte[], byte[]>>(1);
+            long next = start;
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (next < bound && System.nanoTime() < deadline) {
+                final var records = consumer.pollGuarded(Duration.ofMillis(250));
+                final var proof = KafkaClientArtifactFetchEvidence.requireResponse(records, guard);
+                if (proof == null) {
+                    continue;
+                }
+                assertEquals(bound, proof.lastStableOffset());
+                assertTrue(proof.logStartOffset() <= start);
+                // A later poll can process control batches buffered from the same earlier Fetch.
+                assertTrue(proof.fetchOffset() <= next);
+                final var advance = records.nextOffsets().get(selected);
+                assertNotNull(advance, "guarded response must attest the processed continuation");
+                for (var record : records.records(selected)) {
+                    KafkaClientArtifactFetchEvidence.requireRecord(record, proof, guard);
+                    assertTrue(record.offset() >= next && record.offset() < bound);
+                    assertEquals(TimestampType.LOG_APPEND_TIME, record.timestampType());
+                    assertTrue(matches.isEmpty(), "more than one committed record in the isolated range");
+                    matches.add(record);
+                    next = Math.addExact(record.offset(), 1);
+                }
+                assertTrue(next <= advance.offset() && advance.offset() <= bound);
+                next = advance.offset();
+            }
+            assertEquals(bound, next, "guarded read did not reach the captured exclusive bound");
+            assertEquals(1, matches.size(), "isolated transaction must expose exactly one committed record");
+            return matches.getFirst();
+        } finally {
+            closeReader(consumer);
+        }
+    }
+
+    private GuardedConsumer<byte[], byte[]> openReader(String topic, UUID id, int partition) {
+        final var config = new HashMap<>(connection);
+        config.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        config.put(ConsumerConfig.GROUP_ID_CONFIG, "target-baseline-independent-" + UUID.randomUUID());
+        config.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        config.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
+        config.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none");
+        config.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, false);
+        config.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 1);
+        config.put(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG, 1 << 20);
+        config.put(ConsumerConfig.FETCH_MAX_BYTES_CONFIG, 1 << 20);
+        config.put(ConsumerConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, 10_000);
+        config.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
+        config.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
+        return KafkaClientArtifactSourceConsumerFactory.create(
+                config, cluster, topic, id, partition, Duration.ofSeconds(10));
+    }
+
+    private static void closeReader(GuardedConsumer<byte[], byte[]> consumer) {
+        consumer.closeGuardedResources(Duration.ofSeconds(10));
+        assertTrue(consumer.guardedResourcesTerminated(), "independent reader native exit");
     }
 
     private KafkaProducer<byte[], byte[]> producer(String label) {

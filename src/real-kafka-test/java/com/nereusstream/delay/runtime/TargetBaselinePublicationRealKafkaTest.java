@@ -107,6 +107,16 @@ class TargetBaselinePublicationRealKafkaTest {
         assertEquals(4, applied.body().bodyVersion());
         assertArrayEquals(
                 state.admissionSource().canonicalBytes(), applied.source().canonicalBytes());
+        return deliverApplied(state, target, opening, record, () -> {});
+    }
+
+    static Delivered deliverApplied(
+            TargetBaselinePublicationFixture state,
+            CanonicalTargetPartition target,
+            Callable<DestinationPublishAdapter> opening,
+            PublishedRecord record,
+            Runnable requireOwner)
+            throws Exception {
         final var io = new ThreadPoolExecutor(
                 1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4), new ThreadPoolExecutor.AbortPolicy());
         final var physical = new DestinationPhysicalAdmission(1, 1 << 20);
@@ -128,6 +138,7 @@ class TargetBaselinePublicationRealKafkaTest {
                     state.artifacts(),
                     state::currentApplied,
                     request -> {
+                        requireOwner.run();
                         state.requireCurrent(request);
                         return null;
                     },
@@ -143,9 +154,10 @@ class TargetBaselinePublicationRealKafkaTest {
                         }
                     },
                     new TargetPublishOutcomeMutationFactory(
-                            1, state.fixture().keys.getPrivate()),
+                            1, state.fixture().keys.getPrivate(), at -> requireOwner.run()),
                     mutation -> {
                         try {
+                            requireOwner.run();
                             first.complete(state.applyOutcome(mutation, result.get()));
                         } catch (Exception | AssertionError failure) {
                             first.completeExceptionally(failure);

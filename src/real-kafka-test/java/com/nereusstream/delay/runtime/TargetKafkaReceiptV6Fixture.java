@@ -195,6 +195,16 @@ final class TargetKafkaReceiptV6Fixture {
                                     openSource.offset(),
                                     state.admissionSource().offset(),
                                     adoption.mapping().logicalSequence());
+                            TargetKafkaReceiptV6Transaction.verify(
+                                    original.catalog(),
+                                    active,
+                                    state,
+                                    credential.get(),
+                                    leases,
+                                    lease,
+                                    adoption,
+                                    broker,
+                                    io);
                             return null;
                         }
                     });
@@ -216,7 +226,8 @@ final class TargetKafkaReceiptV6Fixture {
                 final var lease = activated.get();
                 if (lease == null) {
                     assertArrayEquals(material.rootOperation.mutation().encodeFrame(), mutation.encodeFrame());
-                } else if (mutation.type() == SystemMutationType.TARGET_PUBLISH_ADMISSION) {
+                } else if (mutation.type() == SystemMutationType.TARGET_PUBLISH_ADMISSION
+                        || mutation.type() == SystemMutationType.PUBLISH_OUTCOME) {
                     TargetNativeRecoveryRealKafkaTest.requirePublishWriter(leases, lease, mutation);
                 } else {
                     requireCurrent(leases, lease);
