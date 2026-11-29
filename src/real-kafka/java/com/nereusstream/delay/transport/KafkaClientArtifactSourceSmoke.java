@@ -61,11 +61,15 @@ public final class KafkaClientArtifactSourceSmoke {
                 AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG,
                 10_000);
         try (Admin admin = Admin.create(adminConfiguration)) {
-            ensureTopic(admin, topic);
             final String clusterId = admin.describeCluster().clusterId().get(10, TimeUnit.SECONDS);
-            final Uuid topicId = describe(admin, topic).topicId();
             final RouteIncarnation route = RouteIncarnation.random();
             final ShardId shard = new ShardId(route, 0);
+            if ("1".equals(System.getenv("NEREUS_DELAY_KAFKA_B6_LEGACY_REPLAY_ONLY"))) {
+                KafkaLegacyCheckpointReplaySmoke.run(bootstrap, admin, clusterId, shard);
+                return;
+            }
+            ensureTopic(admin, topic);
+            final Uuid topicId = describe(admin, topic).topicId();
             final PreparedCommand first = command(shard, "source-one");
             final PreparedCommand second = command(shard, "source-two");
             produce(bootstrap, clusterId, topic, topicId, first, second);

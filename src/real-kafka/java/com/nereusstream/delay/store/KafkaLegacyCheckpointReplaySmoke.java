@@ -1,5 +1,8 @@
 package com.nereusstream.delay.store;
 
+import com.google.gson.JsonParser;
+import com.nereusstream.delay.assessment.LegacyCheckpointMigrationDryRun;
+import com.nereusstream.delay.assessment.LegacyCheckpointMigrationDryRun.BatchBlocker;
 import com.nereusstream.delay.ownership.LegacyCheckpointTailReplayer;
 import com.nereusstream.delay.ownership.ReplayTurnBudget;
 import com.nereusstream.delay.ownership.SourceAcknowledgement;
@@ -12,18 +15,25 @@ import com.nereusstream.delay.protocol.AdapterMetadata;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalScheduleIntent;
 import com.nereusstream.delay.protocol.CommandCodec;
+import com.nereusstream.delay.protocol.DelayMessageId;
 import com.nereusstream.delay.protocol.DeliveryMode;
+import com.nereusstream.delay.protocol.DestinationLaneId;
 import com.nereusstream.delay.protocol.KafkaActivationBarrier;
 import com.nereusstream.delay.protocol.KafkaMetadata;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.OrderingMode;
+import com.nereusstream.delay.protocol.PrepareLargeScheduleBody;
 import com.nereusstream.delay.protocol.PreparedCommand;
 import com.nereusstream.delay.protocol.ProfileKind;
 import com.nereusstream.delay.protocol.ProfileRef;
 import com.nereusstream.delay.protocol.RetryPolicyRef;
 import com.nereusstream.delay.protocol.ShardId;
+import com.nereusstream.delay.protocol.SourcePosition;
+import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.runtime.DelayShard;
 import com.nereusstream.delay.runtime.DelayShardConfig;
+import com.nereusstream.delay.runtime.MessageStatus;
+import com.nereusstream.delay.runtime.ScheduleResolver;
 import com.nereusstream.delay.transport.KafkaClientArtifactRecoverySourceCursor;
 import com.nereusstream.delay.transport.KafkaClientArtifactSourceConsumerFactory;
 import com.nereusstream.delay.transport.KafkaClientArtifactSourceRecordConsumer;
@@ -35,8 +45,11 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -58,9 +71,14 @@ import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 
-/** Real Kafka verification of bounded legacy checkpoint-tail replay into an isolated Store copy. */
+/** Real Kafka verification of read-only legacy diagnosis and bounded tail replay into an isolated Store copy. */
 public final class KafkaLegacyCheckpointReplaySmoke {
     private static final Duration POLL_TIMEOUT = Duration.ofMillis(250);
+    private static final ProfileRef DESTINATION = new ProfileRef(
+            Bytes.utf8("b6-legacy-destination"),
+            1,
+            Bytes.sha256(Bytes.utf8("b6-legacy-destination-semantics")),
+            ProfileKind.DESTINATION);
     private static final CheckpointManifestLimits MANIFEST_LIMITS =
             new CheckpointManifestLimits(1_024, 1L << 30, 1L << 28, 4_096, 1 << 20, 256, 4_096);
 
@@ -133,7 +151,9 @@ public final class KafkaLegacyCheckpointReplaySmoke {
         KafkaSourcePosition sourceCutPosition = null;
         try (SharedRocksDbResources resources = new SharedRocksDbResources(config);
                 ShardStore originalStore = ShardStore.open(config, shard, resources)) {
-            final DelayShard originalApplier = new DelayShard(originalStore, DelayShardConfig.defaults());
+            final var resolver = scheduleResolver(assignment);
+            final DelayShard originalApplier =
+                    new DelayShard(originalStore, DelayShardConfig.defaults(), null, null, resolver);
             try (KafkaClientArtifactSourceRecordConsumer activeSource =
                     source(bootstrap, activeGroup, clusterId, topic, topicId, shard)) {
                 final SourceRecordConsumer.PolledSourceRecord checkpointRecord =
@@ -150,6 +170,10 @@ public final class KafkaLegacyCheckpointReplaySmoke {
                 final CheckpointManifest manifest =
                         manifestFor(checkpointPath, shard, originalStore, checkpointId, checkpointPosition);
                 activePointerBefore = Files.readAllBytes(activePointer);
+                final var proposed = new StoreMetadata(2, shard, uuidBytes(UUID.randomUUID()), randomBytes(32));
+                final var checkpointCut = activeSource.checkpointCut(checkpointPosition);
+                verifyMigrationReport(
+                        originalStore, checkpointPath, manifest, activePointer, checkpointCut, proposed, false);
 
                 final SourceRecordConsumer.PolledSourceRecord cutRecord = pollExpected(activeSource, cutCommand);
                 final SourceReplayRecord cutReplay = (SourceReplayRecord) cutRecord.entry();
@@ -165,6 +189,8 @@ public final class KafkaLegacyCheckpointReplaySmoke {
 
                 final SourceRecordConsumer.CheckpointCut protectedCut = activeSource.checkpointCut(sourceCutPosition);
                 protectedCut.requireCurrent();
+                verifyMigrationReport(
+                        originalStore, checkpointPath, manifest, activePointer, protectedCut, proposed, true);
                 final String recoveryGroup = activeGroup;
                 final long startOffset = Math.addExact(checkpointPosition.offset(), 1);
                 final KeyPair verificationKeys =
@@ -183,7 +209,7 @@ public final class KafkaLegacyCheckpointReplaySmoke {
                             SourceReplaySuccessor.strictKafka(),
                             protectedCut,
                             recovery,
-                            store -> new DelayShard(store, DelayShardConfig.defaults()),
+                            store -> new DelayShard(store, DelayShardConfig.defaults(), null, null, resolver),
                             verificationKeys.getPublic(),
                             System::currentTimeMillis,
                             new ReplayTurnBudget(8, 1 << 20, TimeUnit.SECONDS.toNanos(30)));
@@ -207,13 +233,100 @@ public final class KafkaLegacyCheckpointReplaySmoke {
                     throw new IllegalStateException("legacy replay changed the source checkpoint or ACTIVE pointer");
                 }
                 activeSource.checkpointCut(sourceCutPosition).requireCurrent();
-                System.out.println("Kafka B6 legacy checkpoint replay passed: topicId=" + topicId
-                        + ", checkpointOffset=" + checkpointPosition.offset()
-                        + ", sourceCutOffset=" + sourceCutPosition.offset()
-                        + ", postCutOffset=" + producedOffsets.get(2)
-                        + ", committedOffsetAfterReplay=" + (sourceCutPosition.offset() + 1));
+                System.out.println(
+                        "Kafka B6 legacy checkpoint replay and migration diagnosis passed: topicId=" + topicId
+                                + ", scheduledMessage="
+                                + Bytes.hex(checkpointCommand.delayMessageId().bytes())
+                                + ", checkpointOffset=" + checkpointPosition.offset()
+                                + ", sourceCutOffset=" + sourceCutPosition.offset()
+                                + ", postCutOffset=" + producedOffsets.get(2)
+                                + ", committedOffsetAfterReplay=" + (sourceCutPosition.offset() + 1));
             }
         }
+    }
+
+    private static void verifyMigrationReport(
+            final ShardStore live,
+            final Path image,
+            final CheckpointManifest manifest,
+            final Path activePointer,
+            final SourceRecordConsumer.CheckpointCut cut,
+            final StoreMetadata proposed,
+            final boolean staleImage)
+            throws IOException {
+        final byte[] pointer = Files.readAllBytes(activePointer);
+        final long sequence = live.latestSequenceNumber();
+        final var captured = cut.position();
+        final var applied = manifest.appliedShardLogPosition();
+        final var report = LegacyCheckpointMigrationDryRun.inspect(
+                image,
+                manifest,
+                MANIFEST_LIMITS,
+                new LegacyCheckpointStateInventory.ReadLimits(1024, 4L << 20, TimeUnit.SECONDS.toNanos(15)),
+                cut,
+                proposed);
+        final var expected = EnumSet.of(
+                BatchBlocker.FENCED_MAINTENANCE_AUTHORITY_NOT_AUDITED,
+                BatchBlocker.COMPLETE_STATE_MAPPING_NOT_AUDITED,
+                BatchBlocker.EXTERNAL_LEGACY_OBLIGATIONS_NOT_AUDITED,
+                BatchBlocker.CONSERVATION_NOT_AUDITED);
+        if (staleImage) {
+            expected.add(BatchBlocker.SOURCE_TAIL_NOT_APPLIED);
+        }
+        final String canonical = report.canonicalJson(1 << 20);
+        final var json = JsonParser.parseString(canonical).getAsJsonObject();
+        final var reasons = new HashSet<String>();
+        for (var conflict : json.getAsJsonArray("conflicts")) {
+            reasons.add(conflict.getAsJsonObject().get("reason").getAsString());
+        }
+        final var reportedShard = json.getAsJsonObject("shard");
+        if (!"BLOCKED".equals(json.get("summary").getAsString())
+                || !expected.equals(EnumSet.copyOf(report.blockers()))
+                || expected.stream().anyMatch(blocker -> !reasons.contains(blocker.name()))
+                || reasons.contains(BatchBlocker.SOURCE_TAIL_NOT_APPLIED.name()) != staleImage
+                || json.getAsJsonObject("messageStatuses").get("SCHEDULED").getAsLong() != 1
+                || json.getAsJsonObject("messageDispositions")
+                                .get("CANDIDATE_PENDING_FULL_AUDIT")
+                                .getAsLong()
+                        != 1
+                || !Bytes.hex(applied.canonicalBytes())
+                        .equals(json.get("appliedSourcePosition").getAsString())
+                || !Bytes.hex(captured.canonicalBytes())
+                        .equals(json.get("sourceCut").getAsString())
+                || !Bytes.hex(manifest.checkpointId())
+                        .equals(json.get("checkpointId").getAsString())
+                || !Bytes.hex(manifest.manifestSha256())
+                        .equals(json.get("manifestSha256").getAsString())
+                || !Bytes.hex(manifest.dbIdentity())
+                        .equals(json.get("oldDbIdentity").getAsString())
+                || !manifest.sourceStoreIncarnation()
+                        .toString()
+                        .equals(json.get("oldStoreIncarnation").getAsString())
+                || !Bytes.hex(proposed.dbIdentity())
+                        .equals(json.get("newDbIdentity").getAsString())
+                || !proposed.storeIncarnationUuid()
+                        .toString()
+                        .equals(json.get("newStoreIncarnation").getAsString())
+                || json.get("oldStoreFormat").getAsInt() != 1
+                || json.get("newStoreFormat").getAsInt() != 2
+                || reportedShard.get("partition").getAsInt() != live.shardId().partition()
+                || !live.shardId()
+                        .routeIncarnation()
+                        .uuid()
+                        .toString()
+                        .equals(reportedShard.get("routeIncarnation").getAsString())) {
+            throw new IllegalStateException(
+                    "migration report does not match its exact checkpoint and cut: " + canonical);
+        }
+        // The inspector rechecks the manifest's complete file hashes. The live cursor and Store stay at this cut.
+        LegacyCheckpointImageInspector.inspect(image, live.shardId(), manifest, MANIFEST_LIMITS);
+        cut.requireCurrent();
+        if (!samePosition(live.appliedShardLogPosition(), captured)
+                || live.latestSequenceNumber() != sequence
+                || !Arrays.equals(pointer, Files.readAllBytes(activePointer))) {
+            throw new IllegalStateException("migration diagnosis changed its live old Store or ACTIVE pointer");
+        }
+        System.out.println("Kafka B6 migration report " + (staleImage ? "behind" : "exact") + ": " + canonical);
     }
 
     private static KafkaClientArtifactSourceRecordConsumer source(
@@ -280,6 +393,15 @@ public final class KafkaLegacyCheckpointReplaySmoke {
             final DelayShard applier, final SourceRecordConsumer.PolledSourceRecord polled, final String label) {
         final SourceReplayRecord replay = (SourceReplayRecord) polled.entry();
         final var result = applier.apply(replay.command(), replay.position());
+        final var message = applier.getMessage(replay.command().delayMessageId());
+        if (result.stableCode() != StableCode.SCHEDULED
+                || message == null
+                || message.status() != MessageStatus.SCHEDULED
+                || !Arrays.equals(
+                        message.scheduleSourcePosition(), replay.position().canonicalBytes())) {
+            throw new IllegalStateException(
+                    label + " did not persist its exact pending Message: " + result.stableCode());
+        }
         final SourceAcknowledgement.AcknowledgementResult acknowledged =
                 polled.acknowledgement().acknowledge(replay, SourceReplayOutcome.command(replay.position(), result));
         if (acknowledged.disposition() != SourceAcknowledgement.Disposition.ACKED) {
@@ -334,17 +456,11 @@ public final class KafkaLegacyCheckpointReplaySmoke {
     }
 
     private static PreparedCommand command(final ShardId shard, final String name) {
-        final ProfileRef destination = new ProfileRef(
-                Bytes.utf8("b6-destination-" + name),
-                1,
-                Bytes.sha256(Bytes.utf8("b6-destination-semantics-" + name)),
-                ProfileKind.DESTINATION);
-        final RetryPolicyRef retryPolicy = new RetryPolicyRef(
-                Bytes.utf8("b6-retry-" + name), 1, Bytes.sha256(Bytes.utf8("b6-retry-semantics-" + name)));
+        final var retry = new RetryPolicyRef(Bytes.utf8("b6-retry"), 1, Bytes.sha256(Bytes.utf8("b6-retry-semantics")));
         final long deliverAt = System.currentTimeMillis() + 1_000;
-        final CanonicalScheduleIntent intent = CanonicalScheduleIntent.create(
-                destination,
-                retryPolicy,
+        final var intent = CanonicalScheduleIntent.create(
+                DESTINATION,
+                retry,
                 deliverAt,
                 deliverAt + 10_000,
                 DeliveryMode.MANAGED,
@@ -356,6 +472,38 @@ public final class KafkaLegacyCheckpointReplaySmoke {
                 null,
                 null);
         return PreparedCommand.schedule(shard, intent, deliverAt + 20_000);
+    }
+
+    /** Fixed local Lane projection for the original, isolated old applier and its replay copy. */
+    private static ScheduleResolver scheduleResolver(final SourceAssignment assignment) {
+        final byte[] tuple = Bytes.utf8("b6-legacy-lane");
+        final var lane = DestinationLaneId.derive(tuple);
+        return new ScheduleResolver() {
+            @Override
+            public ResolvedSchedule resolveSchedule(
+                    final ShardId shard,
+                    final DelayMessageId message,
+                    final CanonicalScheduleIntent intent,
+                    final SourcePosition source) {
+                assignment.activationBarrier().validatePosition(source);
+                if (!assignment.shardId().equals(shard)
+                        || !DESTINATION.equals(intent.profile())
+                        || !intent.hasInlinePayload()
+                        || intent.orderingMode() != OrderingMode.BEST_EFFORT) {
+                    throw new IllegalArgumentException("unexpected Schedule in the fixed legacy fixture");
+                }
+                return new ResolvedSchedule(lane, tuple, intent.inlinePayload(), null);
+            }
+
+            @Override
+            public ResolvedPrepare resolvePrepare(
+                    final ShardId shard,
+                    final DelayMessageId message,
+                    final PrepareLargeScheduleBody body,
+                    final SourcePosition source) {
+                throw new IllegalArgumentException("legacy fixture only accepts Schedule");
+            }
+        };
     }
 
     private static List<Long> produce(
