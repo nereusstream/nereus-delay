@@ -274,7 +274,7 @@ public final class TargetCheckpointCandidateTestBridge {
                     null,
                     profile,
                     evidence,
-                    10_000,
+                    Math.addExact(at.latestEpochMs(), 9_000),
                     com.nereusstream.delay.protocol.CheckpointUploadState.PENDING_UPLOAD,
                     1,
                     null,
@@ -313,7 +313,7 @@ public final class TargetCheckpointCandidateTestBridge {
                     authority.currentInitialization().orElseThrow().canonicalBytes());
             final var coordinator = new CheckpointPublicationCoordinator(resources, intents, limits, authority);
             final var executor = new TargetCheckpointPublicationWorkClassExecutor(registry, coordinator);
-            final var submitted = executor.submit(pending, image, 1, 1_000, adapter);
+            final var submitted = executor.submit(pending, image, 1, at.latestEpochMs(), adapter);
             org.junit.jupiter.api.Assertions.assertTrue(submitted.outcome().isEmpty());
             registry.runTurn(new com.nereusstream.delay.scheduler.SchedulerBudget(
                     1, submitted.task().bytes(), 1_000_000));

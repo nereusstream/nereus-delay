@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.adapter.BoundedDestinationPublishAdapter;
 import com.nereusstream.delay.adapter.DestinationPhysicalAdmission;
 import com.nereusstream.delay.adapter.DestinationPublishResult;
+import com.nereusstream.delay.adapter.TargetOrdinaryPublishRequest;
 import com.nereusstream.delay.ownership.TargetOrdinaryPublishExecutor;
 import com.nereusstream.delay.ownership.TargetPublishOutcomeMutationFactory;
 import com.nereusstream.delay.ownership.TargetSdkArtifactIdentity;
@@ -47,19 +48,14 @@ class TargetBaselinePublicationRealKafkaTest {
     @Tag("real-service")
     void sourceAppliedBaselineAdmissionPublishesOnceAndAppliesItsOriginalOutcome() throws Exception {
         final var identity = new TargetProtocolStoreTestFixture();
-        final byte[] sdk = Bytes.sha256(Files.readAllBytes(Path.of(required("kafkaClientJar"))));
-        TargetSdkArtifactIdentity.requireExact(GuardedProducer.class, sdk);
-        System.out.println("Target BASELINE guarded SDK: " + HexFormat.of().formatHex(sdk) + " from "
-                + GuardedProducer.class.getProtectionDomain().getCodeSource().getLocation());
-        final var artifacts = ArtifactGenerationSet.current(
-                1, PulsarSourceLock.digest(), Bytes.sha256(Bytes.utf8("target-baseline-component-schema-fixture")));
+        requireSdk();
         try (var broker = new TargetBaselineKafkaBroker(
                         required("kafkaBootstrap"),
                         required("kafkaSourceTopic"),
                         required("kafkaTargetTopic"),
                         identity.scope.shard());
                 var state = TargetBaselinePublicationFixture.open(
-                        directory, broker.target(), artifacts, new TargetBaselinePublicationFixture.Source() {
+                        directory, broker.target(), artifacts(), new TargetBaselinePublicationFixture.Source() {
                             @Override
                             public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
                                 return broker.append(mutation);
@@ -70,87 +66,114 @@ class TargetBaselinePublicationRealKafkaTest {
                                 return broker.append(command);
                             }
                         })) {
-            final long wait = state.deliverAtEpochMs() - System.currentTimeMillis();
-            if (wait > 0) {
-                if (wait > 5000) {
-                    throw new IllegalStateException("fixture due time exceeds this bounded scenario");
-                }
-                TimeUnit.MILLISECONDS.sleep(wait);
+            deliver(broker, state);
+        }
+    }
+
+    record Delivered(TargetOrdinaryPublishRequest request, DestinationPublishResult actualResult) {
+        Delivered {
+            java.util.Objects.requireNonNull(request, "original actual SDK request");
+            java.util.Objects.requireNonNull(actualResult, "original actual SDK result");
+        }
+    }
+
+    static Delivered deliver(TargetBaselineKafkaBroker broker, TargetBaselinePublicationFixture state)
+            throws Exception {
+        final long wait = state.deliverAtEpochMs() - System.currentTimeMillis();
+        if (wait > 0) {
+            if (wait > 5000) {
+                throw new IllegalStateException("fixture due time exceeds this bounded scenario");
             }
-            final var applied = state.admit(System.currentTimeMillis());
-            assertEquals(4, applied.body().bodyVersion());
-            assertArrayEquals(
-                    state.admissionSource().canonicalBytes(), applied.source().canonicalBytes());
-            final var io = new ThreadPoolExecutor(
-                    1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4), new ThreadPoolExecutor.AbortPolicy());
-            final var physical = new DestinationPhysicalAdmission(1, 1 << 20);
-            physical.registerTargetCluster(broker.target().resource().kafka().authenticatedClusterId(), 1, 1 << 20);
-            physical.registerTargetChannel(new DestinationPhysicalAdmission.TargetChannelSpec(
-                    state.channel(), broker.target(), 1, 1 << 20, 1, 1 << 20));
-            physical.openTargetReady(state.channel());
-            final var first = new CompletableFuture<SystemMutationResult>();
-            final var result = new AtomicReference<DestinationPublishResult>();
-            try (var bounded = new BoundedDestinationPublishAdapter(
-                    broker.adapter(state.channel()), physical, workClasses(), io)) {
-                final var sender = new TargetOrdinaryPublishExecutor(
-                        bounded,
-                        artifacts,
-                        state::currentApplied,
-                        request -> {
-                            state.requireCurrent(request);
-                            return null;
-                        },
-                        (request, observed) -> {
-                            try {
-                                broker.requirePublished(request, observed);
-                                result.set(observed);
-                                return state.outcomeContext(request, observed);
-                            } catch (Exception failure) {
-                                first.completeExceptionally(failure);
-                                throw new IllegalStateException("actual Target record verification failed", failure);
-                            }
-                        },
-                        new TargetPublishOutcomeMutationFactory(
-                                1, state.fixture().keys.getPrivate()),
-                        mutation -> {
-                            try {
-                                first.complete(state.applyOutcome(mutation, result.get()));
-                            } catch (Exception failure) {
-                                first.completeExceptionally(failure);
-                                throw new IllegalStateException("actual Source Outcome application failed", failure);
-                            }
-                        },
-                        io);
-                final var payload = state.message().inlinePayload();
-                final var submitted = sender.submit(PayloadForPublish.inline(payload), ResolvedPayload.of(payload));
-                final var appliedOutcome = first.get(60, TimeUnit.SECONDS);
-                // The handoff completes its original callback after recording the exact Source first.
-                io.submit(() -> {}).get(10, TimeUnit.SECONDS);
-                assertEquals(ApplyStatus.APPLIED, appliedOutcome.applyStatus());
-                assertEquals(StableCode.OK, appliedOutcome.stableCode());
-                assertTrue(submitted.handedOff());
-                assertNotNull(submitted.mutation().orElseThrow());
-                assertEquals(
-                        DestinationPublishResult.Disposition.PUBLISHED,
-                        submitted.result().orElseThrow().disposition());
-                assertTrue(submitted.failure().isEmpty());
-                state.assertPublished();
-                assertEquals(0, physical.workerSnapshot().activeRequests());
-                assertEquals(0, physical.workerSnapshot().activeBytes());
-                System.out.println("Target BASELINE real Source outcome APPLIED: Admission="
-                        + state.admissionSource().offset() + " Outcome="
-                        + state.outcomeSource().offset()
-                        + "; exact Message/attempt terminal and retained budget verified.");
-            } finally {
-                io.shutdown();
-                if (!io.awaitTermination(30, TimeUnit.SECONDS)) {
-                    throw new IllegalStateException("the original bounded completion executor has not exited");
-                }
+            TimeUnit.MILLISECONDS.sleep(wait);
+        }
+        final var applied = state.admit(System.currentTimeMillis());
+        assertEquals(4, applied.body().bodyVersion());
+        assertArrayEquals(
+                state.admissionSource().canonicalBytes(), applied.source().canonicalBytes());
+        final var io = new ThreadPoolExecutor(
+                1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4), new ThreadPoolExecutor.AbortPolicy());
+        final var physical = new DestinationPhysicalAdmission(1, 1 << 20);
+        physical.registerTargetCluster(broker.target().resource().kafka().authenticatedClusterId(), 1, 1 << 20);
+        physical.registerTargetChannel(new DestinationPhysicalAdmission.TargetChannelSpec(
+                state.channel(), broker.target(), 1, 1 << 20, 1, 1 << 20));
+        physical.openTargetReady(state.channel());
+        final var first = new CompletableFuture<SystemMutationResult>();
+        final var result = new AtomicReference<DestinationPublishResult>();
+        final var originalRequest = new AtomicReference<TargetOrdinaryPublishRequest>();
+        try (var bounded =
+                new BoundedDestinationPublishAdapter(broker.adapter(state.channel()), physical, workClasses(), io)) {
+            final var sender = new TargetOrdinaryPublishExecutor(
+                    bounded,
+                    state.artifacts(),
+                    state::currentApplied,
+                    request -> {
+                        state.requireCurrent(request);
+                        return null;
+                    },
+                    (request, observed) -> {
+                        try {
+                            broker.requirePublished(request, observed);
+                            originalRequest.set(request);
+                            result.set(observed);
+                            return state.outcomeContext(request, observed);
+                        } catch (Exception failure) {
+                            first.completeExceptionally(failure);
+                            throw new IllegalStateException("actual Target record verification failed", failure);
+                        }
+                    },
+                    new TargetPublishOutcomeMutationFactory(
+                            1, state.fixture().keys.getPrivate()),
+                    mutation -> {
+                        try {
+                            first.complete(state.applyOutcome(mutation, result.get()));
+                        } catch (Exception failure) {
+                            first.completeExceptionally(failure);
+                            throw new IllegalStateException("actual Source Outcome application failed", failure);
+                        }
+                    },
+                    io);
+            final var payload = state.message().inlinePayload();
+            final var submitted = sender.submit(PayloadForPublish.inline(payload), ResolvedPayload.of(payload));
+            final var appliedOutcome = first.get(60, TimeUnit.SECONDS);
+            // The handoff completes its original callback after recording the exact Source first.
+            io.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            assertEquals(ApplyStatus.APPLIED, appliedOutcome.applyStatus());
+            assertEquals(StableCode.OK, appliedOutcome.stableCode());
+            assertTrue(submitted.handedOff());
+            assertNotNull(submitted.mutation().orElseThrow());
+            assertEquals(
+                    DestinationPublishResult.Disposition.PUBLISHED,
+                    submitted.result().orElseThrow().disposition());
+            assertTrue(submitted.failure().isEmpty());
+            state.assertPublished();
+            assertEquals(0, physical.workerSnapshot().activeRequests());
+            assertEquals(0, physical.workerSnapshot().activeBytes());
+            System.out.println("Target BASELINE real Source outcome APPLIED: Admission="
+                    + state.admissionSource().offset() + " Outcome="
+                    + state.outcomeSource().offset()
+                    + "; exact Message/attempt terminal and retained budget verified.");
+            return new Delivered(originalRequest.get(), result.get());
+        } finally {
+            io.shutdown();
+            if (!io.awaitTermination(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("the original bounded completion executor has not exited");
             }
         }
     }
 
-    private static String required(String key) {
+    static void requireSdk() throws Exception {
+        final byte[] sdk = Bytes.sha256(Files.readAllBytes(Path.of(required("kafkaClientJar"))));
+        TargetSdkArtifactIdentity.requireExact(GuardedProducer.class, sdk);
+        System.out.println("Target BASELINE guarded SDK: " + HexFormat.of().formatHex(sdk) + " from "
+                + GuardedProducer.class.getProtectionDomain().getCodeSource().getLocation());
+    }
+
+    static ArtifactGenerationSet artifacts() {
+        return ArtifactGenerationSet.current(
+                1, PulsarSourceLock.digest(), Bytes.sha256(Bytes.utf8("target-baseline-component-schema-fixture")));
+    }
+
+    static String required(String key) {
         final String value = System.getProperty("nereus.delay." + key);
         if (value == null || value.isBlank()) {
             throw new IllegalStateException("missing real-service property " + key);

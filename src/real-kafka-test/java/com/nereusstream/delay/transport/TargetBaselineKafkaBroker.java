@@ -58,6 +58,7 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
     private final KafkaProducer<byte[], byte[]> sourceProducer;
     private final KafkaClientArtifactShardLogMutationAppender mutations;
     private long sourceRecords;
+    private volatile boolean closeStarted;
 
     public TargetBaselineKafkaBroker(String bootstrap, String sourceTopic, String targetTopic, ShardId shard)
             throws Exception {
@@ -105,6 +106,41 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
     public CanonicalTargetPartition target() {
         return new CanonicalTargetPartition(
                 BrokerResourceIdentity.kafka(new KafkaBrokerResourceIdentity(cluster, targetId)), 0);
+    }
+
+    /** Local lifecycle only; original Source producer ownership stays here until its actual native exit. */
+    public void requireOpen() {
+        if (closeStarted || sourceProducer.guardedResourcesTerminated()) {
+            throw new IllegalStateException("original Broker fixture Source resources are not open");
+        }
+    }
+
+    /** Rechecks the exact original signed frame against a fresh guarded READ, including its canonical position. */
+    public void requireOriginal(SystemMutation mutation, KafkaSourcePosition expected) throws Exception {
+        requireOpen();
+        assertEquals(shard, mutation.shardId());
+        requireSource(expected);
+        final var original = read(sourceTopic, sourceId, shard.partition(), expected.offset());
+        assertArrayEquals(mutation.encodeFrame(), original.value());
+        assertArrayEquals(expected.canonicalBytes(), sourcePosition(original).canonicalBytes());
+        requireOpen();
+    }
+
+    /** The original business frame receives the same independent Source-history check as signed controls. */
+    public void requireOriginal(PreparedCommand command, KafkaSourcePosition expected) throws Exception {
+        requireOpen();
+        assertEquals(shard, command.shardId());
+        requireSource(expected);
+        final var original = read(sourceTopic, sourceId, shard.partition(), expected.offset());
+        assertArrayEquals(CommandCodec.encodeFrame(command), original.value());
+        assertArrayEquals(expected.canonicalBytes(), sourcePosition(original).canonicalBytes());
+        requireOpen();
+    }
+
+    private void requireSource(KafkaSourcePosition expected) {
+        assertEquals(shard, expected.shardId());
+        assertEquals(cluster, expected.authenticatedClusterId());
+        assertEquals(sourceId, expected.nativeTopicUuid());
     }
 
     public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
@@ -285,6 +321,7 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
 
     @Override
     public void close() {
+        closeStarted = true;
         try {
             mutations.close();
         } finally {

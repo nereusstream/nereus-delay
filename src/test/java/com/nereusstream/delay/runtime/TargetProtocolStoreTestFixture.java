@@ -6,6 +6,7 @@ import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CapacityVector;
 import com.nereusstream.delay.protocol.ControlAuthor;
 import com.nereusstream.delay.protocol.ControlAuthorizationContext;
+import com.nereusstream.delay.protocol.ControlOperationAuthorization;
 import com.nereusstream.delay.protocol.ControlRef;
 import com.nereusstream.delay.protocol.ControlRole;
 import com.nereusstream.delay.protocol.ControlRoleSet;
@@ -50,8 +51,11 @@ final class TargetProtocolStoreTestFixture {
     final Signed operation;
     final Signed rootOperation;
     final TargetQuotaGrantControlVerifier.Authority rootAuthority;
+    final ControlOperationAuthorization.TargetScopeProof rootScopeProof;
     final long registrationRetryUntil;
     final long sourceRetryUntil;
+    private TargetControlSnapshotInput appliedInitialSnapshot;
+    private TargetStoreBootstrap.InitialControlAuthority appliedInitialAuthority;
 
     TargetProtocolStoreTestFixture() throws Exception {
         this(400, 500);
@@ -84,6 +88,10 @@ final class TargetProtocolStoreTestFixture {
         snapshotKeys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         actor = new ControlAuthorizationContext(
                 bytes(32, 0xa1), ControlRoleSet.of(ControlRole.PLATFORM_OPERATOR), bytes(32, 0xa2));
+        rootScopeProof = prepared -> prepared.request().equals(rootRequest.operationRequest())
+                && prepared.targets().size() == 1
+                && new ShardSubject(scope.shard())
+                        .equals(prepared.targets().getFirst().shard());
         operation = signed(request, bytes(32, 0x72), actor, keys, registrationRetryUntil, sourceRetryUntil);
         rootOperation = signed(rootRequest, bytes(32, 0x70), actor, keys, registrationRetryUntil, sourceRetryUntil);
         registrations.register(operation.control());
@@ -128,13 +136,38 @@ final class TargetProtocolStoreTestFixture {
 
     TargetStoreBootstrap.Initialized bootstrap(
             ShardStore store, TargetStoreBackend.WriteLimits limits, KafkaSourcePosition actualRootSource) {
+        return bootstrap(store, limits, actualRootSource, rootScopeProof);
+    }
+
+    TargetStoreBootstrap.Initialized bootstrap(
+            ShardStore store,
+            TargetStoreBackend.WriteLimits limits,
+            KafkaSourcePosition actualRootSource,
+            ControlOperationAuthorization.TargetScopeProof originalScope) {
         final var initial = snapshot(actualRootSource);
-        final var actualAuthority =
+        final var grants =
                 authority(registrations, keys, actor, actualRootSource, rootRequest, (body, view, at, allocation) -> {
                     if (!rootRequest.equals(body.request()) || !actualRootSource.equals(at) || allocation != null) {
                         throw new IllegalStateException("Root fixture changed its exact first Source/grant");
                     }
                 });
+        final var actualAuthority = new TargetQuotaGrantControlVerifier.Authority(
+                grants.registrations(),
+                grants.keys(),
+                grants.routes(),
+                grants.capacity(),
+                grants.actor(),
+                originalScope);
+        appliedInitialSnapshot = initial;
+        appliedInitialAuthority = (input, control, mutation, at) -> {
+            if (!Arrays.equals(initial.canonicalBytes(), input.canonicalBytes())
+                    || !actualRootSource.equals(at)
+                    || !Arrays.equals(rootOperation.mutation().canonicalEnvelope(), mutation.canonicalEnvelope())
+                    || !Arrays.equals(rootOperation.control().canonicalBytes(), control.canonicalBytes())) {
+                throw new IllegalStateException("Root fixture snapshot changed its signed input");
+            }
+            return snapshotKeys.getPublic();
+        };
         return TargetStoreBootstrap.commit(
                 TargetStoreBootstrap.prepareWithControlSnapshot(
                         store,
@@ -158,18 +191,16 @@ final class TargetProtocolStoreTestFixture {
                             }
                         },
                         initial,
-                        (input, control, mutation, at) -> {
-                            if (!initial.equals(input)
-                                    || !actualRootSource.equals(at)
-                                    || !Arrays.equals(
-                                            rootOperation.mutation().canonicalEnvelope(), mutation.canonicalEnvelope())
-                                    || !Arrays.equals(
-                                            rootOperation.control().canonicalBytes(), control.canonicalBytes())) {
-                                throw new IllegalStateException("Root fixture snapshot changed its signed input");
-                            }
-                            return snapshotKeys.getPublic();
-                        }),
+                        appliedInitialAuthority),
                 (a, b, c) -> guard());
+    }
+
+    TargetControlSnapshotInput appliedInitialSnapshot() {
+        return java.util.Objects.requireNonNull(appliedInitialSnapshot, "original applied initial snapshot");
+    }
+
+    TargetStoreBootstrap.InitialControlAuthority appliedInitialAuthority() {
+        return java.util.Objects.requireNonNull(appliedInitialAuthority, "original applied initial authority");
     }
 
     static TargetQuotaGrantControlVerifier.Authority authority(

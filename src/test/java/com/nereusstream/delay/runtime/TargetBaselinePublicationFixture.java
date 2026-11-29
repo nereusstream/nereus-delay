@@ -25,6 +25,7 @@ import com.nereusstream.delay.protocol.ChannelKind;
 import com.nereusstream.delay.protocol.ControlAuthor;
 import com.nereusstream.delay.protocol.ControlAuthorizationContext;
 import com.nereusstream.delay.protocol.ControlOperationAuthorization;
+import com.nereusstream.delay.protocol.ControlOperationRequest;
 import com.nereusstream.delay.protocol.ControlRef;
 import com.nereusstream.delay.protocol.ControlRole;
 import com.nereusstream.delay.protocol.ControlRoleSet;
@@ -44,6 +45,7 @@ import com.nereusstream.delay.protocol.OrderingMode;
 import com.nereusstream.delay.protocol.OwnerIdentity;
 import com.nereusstream.delay.protocol.PreparedCommand;
 import com.nereusstream.delay.protocol.PreparedControlOperation;
+import com.nereusstream.delay.protocol.ProfileAcceptance;
 import com.nereusstream.delay.protocol.ProfileBindingControlState;
 import com.nereusstream.delay.protocol.ProfileKind;
 import com.nereusstream.delay.protocol.ProfileRef;
@@ -54,7 +56,9 @@ import com.nereusstream.delay.protocol.PublishOutcomeBody;
 import com.nereusstream.delay.protocol.RetryJitter;
 import com.nereusstream.delay.protocol.RetryPolicyRef;
 import com.nereusstream.delay.protocol.RetryPolicySemantic;
+import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
+import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
@@ -62,6 +66,7 @@ import com.nereusstream.delay.protocol.TargetChannelControlRequest;
 import com.nereusstream.delay.protocol.TargetChannelIdentity;
 import com.nereusstream.delay.protocol.TargetChannelSlot;
 import com.nereusstream.delay.protocol.TargetControlScope;
+import com.nereusstream.delay.protocol.TargetControlSnapshotInput;
 import com.nereusstream.delay.protocol.TargetDispatchCompatibility;
 import com.nereusstream.delay.protocol.TargetMembershipControlBody;
 import com.nereusstream.delay.protocol.TargetMembershipControlRequest;
@@ -82,11 +87,15 @@ import com.nereusstream.delay.store.ColumnFamily;
 import com.nereusstream.delay.store.ShardStore;
 import com.nereusstream.delay.store.ShardStoreConfig;
 import com.nereusstream.delay.store.SharedRocksDbResources;
+import com.nereusstream.delay.store.TargetCheckpointControlAuthority;
+import com.nereusstream.delay.store.TargetCheckpointDependencies;
+import com.nereusstream.delay.store.TargetCheckpointSemanticSnapshot;
 import com.nereusstream.delay.store.TargetKeyCodec;
 import com.nereusstream.delay.store.TargetStoreBackend;
 import com.nereusstream.delay.store.TargetValueEnvelope;
 import com.nereusstream.delay.store.WorkerRuntimeTestSupport;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
@@ -97,6 +106,23 @@ import java.util.UUID;
 
 /** Shared signed BASELINE Store fixture; all deployment authorities remain explicit test inputs. */
 final class TargetBaselinePublicationFixture implements AutoCloseable {
+    record OriginalControl(
+            TargetCheckpointDependencies.ControlImage input,
+            PreparedControlOperation registration,
+            TargetCheckpointControlAuthority.Authorization authorization) {}
+
+    record OriginalProfileUse(
+            ProfileSemanticEnvelope profile, SourcePosition source, ProfileBindingControlState visibility) {
+        OriginalProfileUse {
+            if (visibility.firstBindingAcceptance(profile.ref(), source)
+                    != ProfileAcceptance.ACTIVE_FOR_FIRST_BINDING) {
+                throw new IllegalArgumentException("fixture Profile was not visible at this original use");
+            }
+        }
+    }
+
+    record OriginalRetryUse(RetryPolicyRef reference, SourcePosition source) {}
+
     interface Source {
         KafkaSourcePosition append(SystemMutation mutation) throws Exception;
 
@@ -121,6 +147,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     private final TargetChannelIdentity channel;
     private final Queue queue;
     private final KafkaSourcePosition rootSource;
+    private final List<OriginalControl> originalControls = new ArrayList<>();
+    private final List<OriginalProfileUse> originalProfileUses = new ArrayList<>();
     private final RetryPolicySemantic retryPolicy = new RetryPolicySemantic(
             Bytes.utf8("baseline-publication-retry"),
             1,
@@ -143,6 +171,10 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     private KafkaSourcePosition outcomeSource;
     private DestinationPublishResult authenticatedResult;
     private WorkerPublishOutcomeMutationFactory.OutcomeContext authenticatedContext;
+    private TargetCheckpointDependencies.AdmissionImage admissionInput;
+    private TargetPublishAdmissionVerifier.Authorization admissionAuthorization;
+    private TargetCheckpointDependencies.OutcomeImage outcomeInput;
+    private TargetPublishOutcomeVerifier.Authorization outcomeAuthorization;
 
     static TargetBaselinePublicationFixture open(
             Path root, CanonicalTargetPartition physical, ArtifactGenerationSet artifacts, Source source)
@@ -228,8 +260,15 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 ControlRoleSet.of(ControlRole.TENANT_POLICY_ADMINISTRATOR, ControlRole.PLATFORM_OPERATOR),
                 fixture.actor.tenantResourceScopeHash());
         owner = new OwnerIdentity(bytes(16, 0xd1), bytes(16, 0xd2), 1, bytes(32, 0xd3));
+        final var rootAuthorization =
+                controlAuthorization(fixture.rootOperation.control(), fixture.actor, fixture.rootScopeProof);
         rootSource = source.append(fixture.rootOperation.mutation());
-        backend = fixture.bootstrap(store, new TargetStoreBackend.WriteLimits(128, 4 << 20), rootSource)
+        originalControls.add(new OriginalControl(
+                new TargetCheckpointDependencies.ControlImage(rootSource, fixture.rootOperation.mutation()),
+                fixture.rootOperation.control(),
+                rootAuthorization));
+        backend = fixture.bootstrap(
+                        store, new TargetStoreBackend.WriteLimits(128, 4 << 20), rootSource, rootAuthorization.scope())
                 .backend();
         queue = createQueue(
                 fixture,
@@ -248,6 +287,9 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 1000,
                 WINDOW_MS,
                 retryPolicy.ref());
+        originalControls.add(queue.targetControl());
+        originalControls.add(queue.membershipControl());
+        originalProfileUses.addAll(queue.profileUses());
         final var templateChannel = channel(fixture, destination, dispatch, controls, queue.allocation(), 1);
         final var oldLease = templateChannel.credentialLease();
         channel = new TargetChannelIdentity(
@@ -262,19 +304,41 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                         clock(System.currentTimeMillis()),
                         fixture.sourceRetryUntil,
                         oldLease.protectionRevision()));
-        final var created = prepare(
-                new TargetChannelControlMutationFactory(1, fixture.keys.getPrivate(), 1, 1 << 20),
-                fixture,
-                actor,
-                TargetChannelControlRequest.create(channel, owner),
-                0x91);
+        final var createRequest = TargetChannelControlRequest.create(channel, owner);
+        final var createScope = controlScope(createRequest.operationRequest(), fixture.scope.shard());
+        final var created = new TargetChannelControlMutationFactory(1, fixture.keys.getPrivate(), 1, 1 << 20)
+                .prepare(
+                        bytes(32, 0x91),
+                        createRequest,
+                        actor,
+                        createScope,
+                        fixture.registrationRetryUntil,
+                        fixture.sourceRetryUntil);
+        fixture.registrations.register(created.control());
+        final var channelAuthorization = controlAuthorization(created.control(), actor, createScope);
         final var at = source.append(created.mutation());
+        originalProfileUses.add(new OriginalProfileUse(destination, at, queue.profiles()));
+        originalProfileUses.add(new OriginalProfileUse(capability, at, queue.profiles()));
+        originalControls.add(new OriginalControl(
+                new TargetCheckpointDependencies.ControlImage(at, created.mutation()),
+                created.control(),
+                channelAuthorization));
+        final var channelInputs =
+                channelAuthority(fixture, actor, owner, physical, dispatch, controls, destination, rootSource, channel);
+        final var channelAuthority = new TargetChannelControlVerifier.Authority(
+                channelInputs.registrations(),
+                channelInputs.keys(),
+                actor,
+                channelAuthorization.scope(),
+                channelInputs.materialization(),
+                channelInputs.activatedChannelSlots(),
+                owner);
         apply(
                 new TargetChannelControlStore(backend, fixture.scope, fixture.lineage, 16, 1),
                 store,
                 created,
                 at,
-                channelAuthority(fixture, actor, owner, physical, dispatch, controls, destination, rootSource, channel),
+                channelAuthority,
                 owner,
                 StableCode.OK,
                 5);
@@ -283,6 +347,10 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
 
     ShardStore store() {
         return store;
+    }
+
+    SharedRocksDbResources resources() {
+        return resources;
     }
 
     TargetStoreBackend backend() {
@@ -327,6 +395,200 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
 
     KafkaSourcePosition outcomeSource() {
         return outcomeSource;
+    }
+
+    List<OriginalControl> controls() {
+        return List.copyOf(originalControls);
+    }
+
+    List<TargetCheckpointDependencies.ControlImage> controlInputs() {
+        return originalControls.stream().map(OriginalControl::input).toList();
+    }
+
+    List<TargetCheckpointDependencies.AdmissionImage> admissionInputs() {
+        return List.of(java.util.Objects.requireNonNull(admissionInput, "original Admission input"));
+    }
+
+    List<TargetCheckpointDependencies.OutcomeImage> outcomeInputs() {
+        return List.of(java.util.Objects.requireNonNull(outcomeInput, "original Outcome input"));
+    }
+
+    ProfileBindingControlState profileBindings() {
+        return queue.profiles();
+    }
+
+    List<OriginalProfileUse> profileUses() {
+        return List.copyOf(originalProfileUses);
+    }
+
+    PreparedCommand schedule() {
+        return queue.command();
+    }
+
+    KafkaSourcePosition scheduleSource() {
+        return queue.source();
+    }
+
+    KafkaSourcePosition membershipSource() {
+        return queue.membershipSource();
+    }
+
+    ProfileSemanticEnvelope destination() {
+        return destination;
+    }
+
+    ProfileSemanticEnvelope capability() {
+        return capability;
+    }
+
+    RetryPolicySemantic retryPolicy() {
+        return retryPolicy;
+    }
+
+    TargetControlSnapshotInput initialSnapshot() {
+        return fixture.appliedInitialSnapshot();
+    }
+
+    TargetPublishAdmissionVerifier.Authorization admissionAuthorization() {
+        return java.util.Objects.requireNonNull(admissionAuthorization, "original Admission authority");
+    }
+
+    TargetPublishOutcomeVerifier.Authorization outcomeAuthorization() {
+        return java.util.Objects.requireNonNull(outcomeAuthorization, "original Outcome authority");
+    }
+
+    TargetCheckpointControlAuthority.SourceAuthority originalControlAuthority(Runnable protection) {
+        final var originals = controls();
+        return (registered, input) -> {
+            protection.run();
+            final var original = originals.stream()
+                    .filter(value -> Arrays.equals(value.input().canonicalBytes(), input.canonicalBytes()))
+                    .findFirst()
+                    .orElseThrow(() -> new IllegalStateException("Control has no original fixture Source authority"));
+            assertArrayEquals(original.registration().canonicalBytes(), registered.canonicalBytes());
+            ControlOperationAuthorization.authorize(
+                    registered,
+                    original.authorization().actor(),
+                    original.authorization().scope());
+            protection.run();
+            return original.authorization();
+        };
+    }
+
+    TargetQuotaGrantControlVerifier.KeyAuthority originalControlKeys(Runnable protection) {
+        final var originals = controls();
+        return (version, at) -> {
+            protection.run();
+            if (originals.stream()
+                    .noneMatch(value -> value.input().source().equals(at)
+                            && value.input().image().signingKeyVersion() == version)) {
+                throw new IllegalStateException("Control key is not captured at this original Source");
+            }
+            protection.run();
+            return fixture.keys.getPublic();
+        };
+    }
+
+    TargetPublishAdmissionVerifier.Authority originalAdmissionAuthority(Runnable protection) {
+        final var input = java.util.Objects.requireNonNull(admissionInput, "original Admission input");
+        final var authorization =
+                java.util.Objects.requireNonNull(admissionAuthorization, "original Admission authority");
+        return (scope, writer, image, at) -> {
+            protection.run();
+            requireWriter(scope, writer, image, input.image(), at, (KafkaSourcePosition) input.source());
+            protection.run();
+            return authorization;
+        };
+    }
+
+    TargetPublishOutcomeVerifier.Authority originalOutcomeAuthority(Runnable protection) {
+        final var input = java.util.Objects.requireNonNull(outcomeInput, "original Outcome input");
+        final var authorization = java.util.Objects.requireNonNull(outcomeAuthorization, "original Outcome authority");
+        return (scope, writer, image, at) -> {
+            protection.run();
+            requireWriter(scope, writer, image, input.image(), at, (KafkaSourcePosition) input.source());
+            protection.run();
+            return authorization;
+        };
+    }
+
+    TargetStoreBootstrap.InitialControlAuthority initialControlAuthority(Runnable protection) {
+        final var original = fixture.appliedInitialAuthority();
+        return (input, control, mutation, at) -> {
+            protection.run();
+            final var key = original.authenticate(input, control, mutation, at);
+            protection.run();
+            return key;
+        };
+    }
+
+    ProfileCatalog profileCatalog(Runnable protection) {
+        final var original = queue.profileCatalog();
+        return new ProfileCatalog() {
+            @Override
+            public ProfileSemanticEnvelope resolve(ProfileRef ref) {
+                protection.run();
+                final var value = original.resolve(ref);
+                if (value == null) {
+                    throw new IllegalStateException("Profile is outside the original fixture catalog");
+                }
+                protection.run();
+                return value;
+            }
+
+            @Override
+            public CredentialBinding resolveBinding(ProfileRef ref, long generation) {
+                throw new AssertionError("checkpoint semantics cannot obtain private fixture credentials");
+            }
+
+            @Override
+            public CredentialBindingHead resolveHead(ProfileRef ref) {
+                throw new AssertionError("checkpoint semantics cannot obtain a current credential head");
+            }
+
+            @Override
+            public CredentialBindingProtection resolveProtection(ProfileRef ref, long generation) {
+                throw new AssertionError("checkpoint semantics cannot mint credential protection");
+            }
+        };
+    }
+
+    TargetCheckpointSemanticSnapshot.ProfileAuthority profileAuthority(Runnable protection) {
+        final var uses = profileUses();
+        return (reference, at) -> {
+            protection.run();
+            final var original = uses.stream()
+                    .filter(use -> use.profile().ref().equals(reference)
+                            && use.source().equals(at))
+                    .findFirst()
+                    .orElseThrow(() -> new IllegalStateException("Profile lacks original permission: "
+                            + HexFormat.of().formatHex(reference.canonicalBytes()) + " at " + at));
+            if (original.visibility().firstBindingAcceptance(reference, at)
+                    != ProfileAcceptance.ACTIVE_FOR_FIRST_BINDING) {
+                throw new IllegalStateException("Profile is not visible at its original use");
+            }
+            protection.run();
+            return original.profile();
+        };
+    }
+
+    RetryPolicyCatalog retryPolicies(Runnable protection) {
+        final var use = queue.retryUse();
+        return (reference, at) -> {
+            protection.run();
+            if (!use.reference().equals(reference) || !use.source().equals(at) || !reference.matches(retryPolicy)) {
+                throw new IllegalStateException("Retry Policy lacks permission at this original Schedule Source");
+            }
+            protection.run();
+            return retryPolicy;
+        };
+    }
+
+    PayloadProofTrustSetControlCatalog trustSets(Runnable protection) {
+        return reference -> {
+            protection.run();
+            throw new AssertionError("inline BASELINE fixture has no original Trust Set");
+        };
     }
 
     @Override
@@ -382,25 +644,29 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 (a, b) -> guard());
         admission = new TargetPublishAdmissionMutationFactory(1, fixture.keys.getPrivate(), 1 << 20).sign(body);
         admissionSource = source.append(admission);
+        admissionInput = new TargetCheckpointDependencies.AdmissionImage(admissionSource, admission);
+        originalProfileUses.add(new OriginalProfileUse(destination, admissionSource, queue.profiles()));
+        originalProfileUses.add(new OriginalProfileUse(capability, admissionSource, queue.profiles()));
+        final var originalSource = admissionSource;
+        admissionAuthorization = new TargetPublishAdmissionVerifier.Authorization(
+                fixture.keys.getPublic(),
+                ProtocolTuple.targetMaterializedPublishAdmission(),
+                1,
+                CLOCK_DIVERGENCE_MS,
+                ENQUEUE_AGE_MS,
+                (s, w, p, evidence) -> time.equals(evidence) && originalSource.equals(p),
+                (actual, p) -> {
+                    assertArrayEquals(body.canonicalBytes(), actual.canonicalBytes());
+                    assertEquals(originalSource, p);
+                    actual.channel().requireExactFrozenIdentity(channel);
+                    assertArrayEquals(
+                            artifacts.setDigest(), actual.publication().artifactGenerationSetDigest());
+                    assertEquals(physical, actual.publication().physical());
+                });
         final var result = admissions.commit(
                 admissions.prepareFirst(budget(), admission, admissionSource, (scope, writer, image, at) -> {
                     requireWriter(scope, writer, image, admission, at, admissionSource);
-                    return new TargetPublishAdmissionVerifier.Authorization(
-                            fixture.keys.getPublic(),
-                            ProtocolTuple.targetMaterializedPublishAdmission(),
-                            1,
-                            CLOCK_DIVERGENCE_MS,
-                            ENQUEUE_AGE_MS,
-                            (s, w, p, evidence) -> time.equals(evidence) && admissionSource.equals(p),
-                            (actual, p) -> {
-                                assertArrayEquals(body.canonicalBytes(), actual.canonicalBytes());
-                                assertEquals(admissionSource, p);
-                                actual.channel().requireExactFrozenIdentity(channel);
-                                assertArrayEquals(
-                                        artifacts.setDigest(),
-                                        actual.publication().artifactGenerationSetDigest());
-                                assertEquals(physical, actual.publication().physical());
-                            });
+                    return admissionAuthorization;
                 }),
                 (a, b, c) -> guard());
         assertEquals(
@@ -480,29 +746,34 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         assertArrayEquals(currentApplied().body().publishAttemptId(), body.publishAttemptId());
         outcome = signed;
         outcomeSource = source.append(signed);
+        outcomeInput = new TargetCheckpointDependencies.OutcomeImage(outcomeSource, signed);
+        final var originalOutcomeSource = outcomeSource;
+        final var originalAdmissionSource = admissionSource;
+        final var originalAdmission = admission;
+        final var originalPublication = currentPublication();
+        final var originalObservation = authenticatedContext.observedAt();
+        outcomeAuthorization = new TargetPublishOutcomeVerifier.Authorization(
+                fixture.keys.getPublic(),
+                ProtocolTuple.currentSystemMutation(),
+                owner,
+                1,
+                CLOCK_DIVERGENCE_MS,
+                ENQUEUE_AGE_MS,
+                (s, w, p, evidence) -> originalObservation.equals(evidence) && originalOutcomeSource.equals(p),
+                new TargetPublishOutcomeVerifier.RetryContext(originalAdmission, originalAdmission, retryPolicy),
+                new TargetPublishOutcomeVerifier.EvidenceContext(
+                        originalAdmission, (publication, evidence, admissionAt, outcomeAt) -> {
+                            assertArrayEquals(originalPublication.canonicalBytes(), publication.canonicalBytes());
+                            assertArrayEquals(actualResult.evidence(), evidence.canonicalBytes());
+                            assertEquals(originalAdmissionSource, admissionAt);
+                            assertEquals(originalOutcomeSource, outcomeAt);
+                            evidence.requireOrdinaryTargetPublishedBinding(publication);
+                        }));
         final var outcomes = new TargetPublishOutcomeStore(backend, fixture.scope, fixture.lineage, 16, 1, 1);
         final var result = outcomes.commit(
                 outcomes.prepareFirst(budget(), signed, outcomeSource, (scope, writer, image, at) -> {
                     requireWriter(scope, writer, image, signed, at, outcomeSource);
-                    return new TargetPublishOutcomeVerifier.Authorization(
-                            fixture.keys.getPublic(),
-                            ProtocolTuple.currentSystemMutation(),
-                            owner,
-                            1,
-                            CLOCK_DIVERGENCE_MS,
-                            ENQUEUE_AGE_MS,
-                            (s, w, p, evidence) ->
-                                    authenticatedContext.observedAt().equals(evidence) && outcomeSource.equals(p),
-                            new TargetPublishOutcomeVerifier.RetryContext(admission, admission, retryPolicy),
-                            new TargetPublishOutcomeVerifier.EvidenceContext(
-                                    admission, (publication, evidence, admissionAt, outcomeAt) -> {
-                                        assertArrayEquals(
-                                                currentPublication().canonicalBytes(), publication.canonicalBytes());
-                                        assertArrayEquals(actualResult.evidence(), evidence.canonicalBytes());
-                                        assertEquals(admissionSource, admissionAt);
-                                        assertEquals(outcomeSource, outcomeAt);
-                                        evidence.requireOrdinaryTargetPublishedBinding(publication);
-                                    }));
+                    return outcomeAuthorization;
                 }),
                 (a, b, c) -> guard());
         assertEquals(ApplyStatus.APPLIED, result.applyStatus());
@@ -592,6 +863,21 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         assertArrayEquals(source.canonicalBytes(), actual.appliedSourcePosition());
     }
 
+    private static TargetCheckpointControlAuthority.Authorization controlAuthorization(
+            PreparedControlOperation original,
+            ControlAuthorizationContext actor,
+            ControlOperationAuthorization.TargetScopeProof scope) {
+        ControlOperationAuthorization.authorize(original, actor, scope);
+        return new TargetCheckpointControlAuthority.Authorization(actor, scope);
+    }
+
+    private static ControlOperationAuthorization.TargetScopeProof controlScope(
+            ControlOperationRequest request, ShardId shard) {
+        return prepared -> prepared.request().equals(request)
+                && prepared.targets().size() == 1
+                && new ShardSubject(shard).equals(prepared.targets().getFirst().shard());
+    }
+
     static byte[] createQueue(
             TargetProtocolStoreTestFixture fixture,
             TargetStoreBackend backend,
@@ -636,7 +922,27 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 .allocation();
     }
 
-    record Queue(byte[] allocation, PreparedCommand command, KafkaSourcePosition source) {}
+    record Queue(
+            byte[] allocation,
+            PreparedCommand command,
+            KafkaSourcePosition source,
+            OriginalControl targetControl,
+            OriginalControl membershipControl,
+            ProfileBindingControlState profiles,
+            List<OriginalProfileUse> profileUses,
+            OriginalRetryUse retryUse,
+            KafkaSourcePosition membershipSource,
+            ProfileCatalog profileCatalog) {
+        Queue {
+            allocation = Bytes.copy(allocation);
+            profileUses = List.copyOf(profileUses);
+        }
+
+        @Override
+        public byte[] allocation() {
+            return Bytes.copy(allocation);
+        }
+    }
 
     static Queue createQueue(
             TargetProtocolStoreTestFixture fixture,
@@ -669,18 +975,31 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                         fixture.rootRequest.next().tenantPolicyHash()),
                 null,
                 null);
+        final var targetScope = controlScope(target.operationRequest(), fixture.scope.shard());
         final var signedTarget = TargetProtocolStoreTestFixture.signed(
                 target, bytes(32, 0x82), actor, fixture.keys, fixture.registrationRetryUntil, fixture.sourceRetryUntil);
         fixture.registrations.register(signedTarget.control());
+        final var targetAuthorization = controlAuthorization(signedTarget.control(), actor, targetScope);
         final var targetAt = source.append(signedTarget.mutation());
+        final var targetControl = new OriginalControl(
+                new TargetCheckpointDependencies.ControlImage(targetAt, signedTarget.mutation()),
+                signedTarget.control(),
+                targetAuthorization);
         final var grants = new TargetQuotaGrantStore(backend, fixture.scope, fixture.lineage, 16, 1);
-        final var grantAuthority = TargetProtocolStoreTestFixture.authority(
+        final var grantInputs = TargetProtocolStoreTestFixture.authority(
                 fixture.registrations, fixture.keys, actor, targetAt, target, (body, view, at, allocation) -> {
                     assertEquals(target, body.request());
                     assertEquals(targetAt, at);
                     assertNotNull(allocation);
                     assertEquals(physical.id(), allocation.identity().target());
                 });
+        final var grantAuthority = new TargetQuotaGrantControlVerifier.Authority(
+                grantInputs.registrations(),
+                grantInputs.keys(),
+                grantInputs.routes(),
+                grantInputs.capacity(),
+                actor,
+                targetAuthorization.scope());
         assertEquals(
                 StableCode.OK,
                 grants.commit(
@@ -709,9 +1028,22 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 policy.digest(),
                 operation);
         final var request = TargetMembershipControlRequest.issue(policy, registration);
+        final var memberScope = controlScope(request.operationRequest(), fixture.scope.shard());
         final var signed = signMembership(fixture, request, operation, actor);
         fixture.registrations.register(signed.control());
+        final var membershipAuthorization = controlAuthorization(signed.control(), actor, memberScope);
         final var memberAt = source.append(signed.mutation());
+        final var membershipControl = new OriginalControl(
+                new TargetCheckpointDependencies.ControlImage(memberAt, signed.mutation()),
+                signed.control(),
+                membershipAuthorization);
+        final var profiles = ProfileBindingControlState.empty()
+                .activate(destination.ref(), rootAt)
+                .activate(capability.ref(), memberAt);
+        final var profileUses = new ArrayList<OriginalProfileUse>();
+        profileUses.add(new OriginalProfileUse(destination, memberAt, profiles));
+        profileUses.add(new OriginalProfileUse(capability, memberAt, profiles));
+        final var originalProfiles = profiles(destination, capability);
         final var memberships = new TargetMembershipControlStore(backend, fixture.scope, fixture.lineage, 16, 1);
         final var authority = new TargetMembershipControlVerifier.Authority(
                 fixture.registrations,
@@ -722,9 +1054,9 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                     return policy;
                 },
                 (version, at) -> version == 1 && memberAt.equals(at) ? fixture.keys.getPublic() : null,
-                profiles(destination, capability),
+                originalProfiles,
                 actor,
-                prepared -> request.operationRequest().equals(prepared.request()));
+                membershipAuthorization.scope());
         assertEquals(
                 StableCode.OK,
                 memberships
@@ -742,9 +1074,6 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                         store.get(ColumnFamily.META, activationKey), TargetQuotaGrantActivation.VALUE_TYPE)
                 .payload());
         final byte[] allocation = activation.allocation().identity().accountingIncarnation();
-        final var profiles = ProfileBindingControlState.empty()
-                .activate(destination.ref(), rootAt)
-                .activate(capability.ref(), memberAt);
         final var sample = TargetScheduleBinding.decode(vector("target-binding-channel", "binding.best"))
                 .intent();
         final var intent = CanonicalScheduleIntent.create(
@@ -768,6 +1097,9 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 intent,
                 time + commandWindow);
         final var scheduleAt = source.append(command);
+        profileUses.add(new OriginalProfileUse(destination, scheduleAt, profiles));
+        profileUses.add(new OriginalProfileUse(capability, scheduleAt, profiles));
+        final var retryUse = new OriginalRetryUse(intent.retryPolicy(), scheduleAt);
         final var commands = new TargetCommandStore(backend, fixture.scope, fixture.lineage, 16, 1);
         final var commandPolicy = new TargetCommandStore.Policy(
                 fixture.scope,
@@ -822,7 +1154,17 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                         .stableCode());
         assertEquals(scheduleAt, store.appliedShardLogPosition());
         assertEquals(4, store.shardMutationSequence());
-        return new Queue(allocation, command, scheduleAt);
+        return new Queue(
+                allocation,
+                command,
+                scheduleAt,
+                targetControl,
+                membershipControl,
+                profiles,
+                profileUses,
+                retryUse,
+                memberAt,
+                originalProfiles);
     }
 
     static TargetProtocolStoreTestFixture.Signed signMembership(

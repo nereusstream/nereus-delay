@@ -36,6 +36,7 @@ k2_failover_only="${NEREUS_DELAY_KAFKA_K2_FAILOVER_ONLY:-0}"
 k2_response_loss="${NEREUS_DELAY_KAFKA_K2_RESPONSE_LOSS:-0}"
 k2_response_loss_only="${NEREUS_DELAY_KAFKA_K2_RESPONSE_LOSS_ONLY:-0}"
 target_baseline_publication_only="${NEREUS_DELAY_KAFKA_TARGET_BASELINE_PUBLICATION_ONLY:-0}"
+target_baseline_checkpoint_only="${NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT_ONLY:-0}"
 worker_destination_response_loss="${NEREUS_DELAY_KAFKA_WORKER_DESTINATION_RESPONSE_LOSS:-0}"
 worker_destination_response_loss_only="${NEREUS_DELAY_KAFKA_WORKER_DESTINATION_RESPONSE_LOSS_ONLY:-0}"
 source_ack_response_loss="${NEREUS_DELAY_KAFKA_SOURCE_ACK_RESPONSE_LOSS:-0}"
@@ -117,6 +118,10 @@ if [[ "${k2_response_loss_only}" != "0" && "${k2_response_loss_only}" != "1" ]];
 fi
 if [[ "${target_baseline_publication_only}" != "0" && "${target_baseline_publication_only}" != "1" ]]; then
   echo "NEREUS_DELAY_KAFKA_TARGET_BASELINE_PUBLICATION_ONLY must be 0 or 1" >&2
+  exit 1
+fi
+if [[ "${target_baseline_checkpoint_only}" != "0" && "${target_baseline_checkpoint_only}" != "1" ]]; then
+  echo "NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT_ONLY must be 0 or 1" >&2
   exit 1
 fi
 if [[ "${worker_destination_response_loss}" != "0" && "${worker_destination_response_loss}" != "1" ]]; then
@@ -445,6 +450,23 @@ fi
 if [[ "${source_ack_network_loss_only}" == "1" && "${source_ack_process_crash_only}" == "1" ]]; then
   echo "Kafka Target source ACK network-loss and process-crash-only modes are mutually exclusive" >&2
   exit 1
+fi
+if [[ "${target_baseline_checkpoint_only}" == "1" ]]; then
+  for focused_mode in "${target_baseline_publication_only}" "${route_failover}" "${route_failover_only}" \
+    "${multi_shard_only}" "${k2_failover}" "${k2_failover_only}" "${k2_response_loss}" \
+    "${k2_response_loss_only}" "${worker_destination_response_loss}" \
+    "${worker_destination_response_loss_only}" "${source_ack_response_loss}" \
+    "${source_ack_response_loss_only}" "${target_worker_source_only}" "${b6_legacy_replay_only}" \
+    "${source_ack_network_loss_only}" "${source_ack_process_crash_only}" "${fetch_response_loss_only}" \
+    "${fetch_response_loss_process_crash_only}" "${retention_floor_only}" \
+    "${retention_floor_process_crash_only}" "${process_crash_only}" "${worker_process_crash_only}" \
+    "${worker_ack_process_crash_only}" "${broker_process_crash_only}" "${leader_placement_only}" \
+    "${broker_network_partition_only}" "${broker_tcp_cut_only}" "${half_open_only}"; do
+    if [[ "${focused_mode}" != "0" ]]; then
+      echo "Target BASELINE checkpoint-only mode is exclusive with other focused Kafka modes" >&2
+      exit 1
+    fi
+  done
 fi
 
 if [[ "${worker_destination_response_loss}" == "1" ]]; then
@@ -1056,9 +1078,23 @@ wait_for_broker kafka-1
 wait_for_broker kafka-2
 wait_for_broker kafka-3
 
+if [[ "${target_baseline_checkpoint_only}" == "1" ]]; then
+  env NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT_ONLY=1 \
+    "NEREUS_DELAY_KAFKA_BOOTSTRAP=${bootstrap_all}" \
+    "NEREUS_DELAY_KAFKA_SOURCE_TOPIC=${source_topic}-target-baseline-checkpoint-source" \
+    "NEREUS_DELAY_KAFKA_TARGET_TOPIC=${source_topic}-target-baseline-checkpoint-target" \
+    "NEREUS_DELAY_KAFKA_CLIENT_JAR=${client_jar}" \
+    "NEREUS_DELAY_OXIA_CHECKOUT=${NEREUS_DELAY_OXIA_CHECKOUT:-${oxia_checkout}}" \
+    "NEREUS_DELAY_E2E_GRADLE_USER_HOME=${NEREUS_DELAY_E2E_GRADLE_USER_HOME:-${gradle_user_home}}" \
+    "${script_dir}/run-oxia-minio-checkpoint-e2e.sh"
+  echo "Target BASELINE checkpoint E2E passed against the locked three-Broker Kafka, Oxia and MinIO fixtures."
+  exit 0
+fi
+
 if [[ "${target_baseline_publication_only}" == "1" ]]; then
   GRADLE_USER_HOME="${gradle_user_home}" ./gradlew \
     --init-script "${script_dir}/target-baseline-publication.gradle" testRealKafkaTargetPublication \
+    --tests com.nereusstream.delay.runtime.TargetBaselinePublicationRealKafkaTest \
     "-PkafkaClientJar=${client_jar}" "-PkafkaBootstrap=${bootstrap_all}" \
     "-PkafkaSourceTopic=${source_topic}-target-baseline-source" \
     "-PkafkaTargetTopic=${source_topic}-target-baseline-target" \

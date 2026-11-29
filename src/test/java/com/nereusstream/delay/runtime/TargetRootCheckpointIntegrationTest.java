@@ -61,13 +61,13 @@ import org.junit.jupiter.api.io.TempDir;
 
 /** Storage-only prestate from a signed Root; its source, capacity and management grants are test inputs. */
 class TargetRootCheckpointIntegrationTest {
-    private static final CheckpointManifestLimits PHYSICAL =
+    static final CheckpointManifestLimits PHYSICAL =
             new CheckpointManifestLimits(128, 64L << 20, 16L << 20, 4096, 1 << 20, 128, 4096);
-    private static final TargetCheckpointRootVerifier.QuotaAuditLimits QUOTA =
+    static final TargetCheckpointRootVerifier.QuotaAuditLimits QUOTA =
             new TargetCheckpointRootVerifier.QuotaAuditLimits(8192, 32L << 20);
-    private static final TargetCheckpointRootVerifier.LedgerAuditLimits LEDGER =
+    static final TargetCheckpointRootVerifier.LedgerAuditLimits LEDGER =
             new TargetCheckpointRootVerifier.LedgerAuditLimits(8192, 32L << 20, 8192, 32L << 20);
-    private static final TargetCheckpointSemanticSnapshot.Limits SEMANTIC =
+    static final TargetCheckpointSemanticSnapshot.Limits SEMANTIC =
             new TargetCheckpointSemanticSnapshot.Limits(128, 4 << 20, 4 << 20);
 
     @TempDir
@@ -326,7 +326,7 @@ class TargetRootCheckpointIntegrationTest {
         }
     }
 
-    private static ProfileSemanticEnvelope minioProfile() {
+    static ProfileSemanticEnvelope minioProfile() {
         final URI endpoint = URI.create(required("NEREUS_DELAY_MINIO_ENDPOINT"));
         final String bucket = required("NEREUS_DELAY_MINIO_BUCKET");
         final String access = required("NEREUS_DELAY_MINIO_ACCESS_KEY");
@@ -351,18 +351,18 @@ class TargetRootCheckpointIntegrationTest {
                         bytes(32, 31)));
     }
 
-    private static String region() {
+    static String region() {
         final String configured = System.getenv("NEREUS_DELAY_MINIO_REGION");
         return configured == null || configured.isBlank() ? "us-east-1" : configured;
     }
 
-    private static String required(String name) {
+    static String required(String name) {
         final String value = System.getenv(name);
         Assumptions.assumeTrue(value != null && !value.isBlank(), name + " is required");
         return value;
     }
 
-    private static WorkClassExecutionRegistry workClasses() {
+    static WorkClassExecutionRegistry workClasses() {
         final var policies = new EnumMap<WorkClass, WorkClassPolicy>(WorkClass.class);
         for (var work : WorkClass.values()) {
             final boolean protectedClass = work != WorkClass.QUERY && work != WorkClass.CHECKPOINT;

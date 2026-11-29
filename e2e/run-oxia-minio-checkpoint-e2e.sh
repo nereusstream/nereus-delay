@@ -20,6 +20,7 @@ minio_fault_mode=${NEREUS_DELAY_CHECKPOINT_MINIO_FAULT_MODE:-NONE}
 minio_request_timeout_ms=${NEREUS_DELAY_CHECKPOINT_MINIO_REQUEST_TIMEOUT_MS:-60000}
 fresh_process_authority=${NEREUS_DELAY_FRESH_PROCESS_AUTHORITY:-0}
 fresh_process_reaping=${NEREUS_DELAY_CHECKPOINT_REAPING_FRESH_PROCESS:-0}
+target_baseline_checkpoint_only=${NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT_ONLY:-0}
 reaping_state_dir=${NEREUS_DELAY_CHECKPOINT_REAPING_STATE_DUMP_DIR:-}
 reaping_prefix=${NEREUS_DELAY_CHECKPOINT_REAPING_PREFIX:-nereus-delay-real-reaping-fresh-process/$(date +%s)-$$}
 minio_fault_proxy_port=${NEREUS_DELAY_CHECKPOINT_MINIO_FAULT_PROXY_PORT:-$((minio_port + 100))}
@@ -29,6 +30,23 @@ fault_proxy_seed="${fault_proxy_log%.log}"
 fault_proxy_pid=""
 minio_started=0
 oxia_image="${compose_project}-oxia"
+
+if [[ "${target_baseline_checkpoint_only}" != "0" && "${target_baseline_checkpoint_only}" != "1" ]]; then
+    echo "NEREUS_DELAY_KAFKA_TARGET_BASELINE_CHECKPOINT_ONLY must be 0 or 1" >&2
+    exit 1
+fi
+if [[ "${target_baseline_checkpoint_only}" == "1" ]]; then
+    if [[ "${fresh_process_authority}" != "0" || "${fresh_process_reaping}" != "0" \
+        || "${minio_fault_mode}" != "NONE" ]]; then
+        echo "Target BASELINE checkpoint-only mode requires no other checkpoint/fault mode" >&2
+        exit 1
+    fi
+    if [[ -z "${NEREUS_DELAY_KAFKA_BOOTSTRAP:-}" || -z "${NEREUS_DELAY_KAFKA_SOURCE_TOPIC:-}" \
+        || -z "${NEREUS_DELAY_KAFKA_TARGET_TOPIC:-}" || ! -s "${NEREUS_DELAY_KAFKA_CLIENT_JAR:-}" ]]; then
+        echo "Target BASELINE checkpoint-only mode requires the Kafka bootstrap, Source/Target topics and client JAR" >&2
+        exit 1
+    fi
+fi
 
 if ! command -v docker >/dev/null 2>&1; then
     echo "docker is required" >&2
@@ -280,6 +298,19 @@ run_fresh_process_reaping() {
         --tests com.nereusstream.delay.store.OxiaRealCheckpointReapingSmokeTest.realOxiaOwnerAbandonmentReapsExactMinioCheckpointPrefix \
         --rerun-tasks --no-daemon --console=plain
 }
+
+if [[ "${target_baseline_checkpoint_only}" == "1" ]]; then
+    env "${smoke_environment[@]}" "$delay_root/gradlew" --project-dir "$delay_root" \
+        --init-script "$e2e_root/target-baseline-publication.gradle" testRealKafkaTargetPublication \
+        --tests com.nereusstream.delay.runtime.TargetBaselineCheckpointRealKafkaTest \
+        "-PkafkaClientJar=${NEREUS_DELAY_KAFKA_CLIENT_JAR}" \
+        "-PkafkaBootstrap=${NEREUS_DELAY_KAFKA_BOOTSTRAP}" \
+        "-PkafkaSourceTopic=${NEREUS_DELAY_KAFKA_SOURCE_TOPIC}" \
+        "-PkafkaTargetTopic=${NEREUS_DELAY_KAFKA_TARGET_TOPIC}" \
+        --no-daemon --console=plain --max-workers=1
+    echo "Target BASELINE checkpoint-only E2E passed with real Kafka, Oxia and MinIO."
+    exit 0
+fi
 
 if [[ "${minio_fault_mode}" == "NONE" ]]; then
     fresh_process_prefix="${NEREUS_DELAY_FRESH_PROCESS_AUTHORITY_PREFIX:-nereus-delay-real-fresh-process/$(date +%s)-$$}"
