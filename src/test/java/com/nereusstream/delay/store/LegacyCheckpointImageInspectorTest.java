@@ -10,6 +10,7 @@ import com.nereusstream.delay.ownership.ControlTargetRegistrationAuthority;
 import com.nereusstream.delay.ownership.InMemoryControlTargetRegistrationAuthority;
 import com.nereusstream.delay.ownership.LegacyCheckpointTailReplayer;
 import com.nereusstream.delay.ownership.MigrationMinioObjects;
+import com.nereusstream.delay.ownership.MigrationOxiaAdoption;
 import com.nereusstream.delay.ownership.ReplayTurnBudget;
 import com.nereusstream.delay.ownership.SourceAssignment;
 import com.nereusstream.delay.ownership.SourceRecordConsumer;
@@ -29,6 +30,8 @@ import com.nereusstream.delay.protocol.CanonicalScheduleIntent;
 import com.nereusstream.delay.protocol.CapacityDimension;
 import com.nereusstream.delay.protocol.CapacityVector;
 import com.nereusstream.delay.protocol.CheckpointResource;
+import com.nereusstream.delay.protocol.CheckpointUploadIntent;
+import com.nereusstream.delay.protocol.CheckpointUploadState;
 import com.nereusstream.delay.protocol.CommandCodec;
 import com.nereusstream.delay.protocol.CommittedPayloadDescriptor;
 import com.nereusstream.delay.protocol.CompatibleControlSnapshot;
@@ -38,11 +41,15 @@ import com.nereusstream.delay.protocol.ControlReasonKind;
 import com.nereusstream.delay.protocol.ControlRef;
 import com.nereusstream.delay.protocol.ControlRole;
 import com.nereusstream.delay.protocol.ControlRoleSet;
+import com.nereusstream.delay.protocol.CredentialBinding;
+import com.nereusstream.delay.protocol.CredentialBindingHead;
+import com.nereusstream.delay.protocol.CredentialBindingProtection;
 import com.nereusstream.delay.protocol.DelayMessageId;
 import com.nereusstream.delay.protocol.DeliveryCapabilitySemantic;
 import com.nereusstream.delay.protocol.DeliveryMode;
 import com.nereusstream.delay.protocol.DestinationLaneId;
 import com.nereusstream.delay.protocol.DestinationProfileSemantic;
+import com.nereusstream.delay.protocol.DlqExportMode;
 import com.nereusstream.delay.protocol.KafkaActivationBarrier;
 import com.nereusstream.delay.protocol.KafkaBrokerResourceIdentity;
 import com.nereusstream.delay.protocol.KafkaMetadata;
@@ -51,6 +58,8 @@ import com.nereusstream.delay.protocol.LaneControlTarget;
 import com.nereusstream.delay.protocol.LaneQuotaUsageMap;
 import com.nereusstream.delay.protocol.LaneRecordEnvelope;
 import com.nereusstream.delay.protocol.NativeDeliveryPolicy;
+import com.nereusstream.delay.protocol.ObjectStoreProfileSemantic;
+import com.nereusstream.delay.protocol.ObjectStoreProviderKind;
 import com.nereusstream.delay.protocol.OrderingMode;
 import com.nereusstream.delay.protocol.OutcomeCapability;
 import com.nereusstream.delay.protocol.OwnerIdentity;
@@ -67,7 +76,7 @@ import com.nereusstream.delay.protocol.ProtocolTuple;
 import com.nereusstream.delay.protocol.PublishAdmissionBody;
 import com.nereusstream.delay.protocol.PublishAdmissionBodyTest;
 import com.nereusstream.delay.protocol.QuotaGrantRef;
-import com.nereusstream.delay.protocol.RetryPolicyRef;
+import com.nereusstream.delay.protocol.RetryPolicySemantic;
 import com.nereusstream.delay.protocol.RouteIncarnation;
 import com.nereusstream.delay.protocol.ScheduleBinding;
 import com.nereusstream.delay.protocol.ShardId;
@@ -105,6 +114,7 @@ import com.nereusstream.delay.protocol.TargetScheduleBinding;
 import com.nereusstream.delay.protocol.TargetTimeFenceBody;
 import com.nereusstream.delay.protocol.TimingCapability;
 import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
+import com.nereusstream.delay.protocol.UncertainPolicy;
 import com.nereusstream.delay.runtime.AdmissionGate;
 import com.nereusstream.delay.runtime.ApplyStatus;
 import com.nereusstream.delay.runtime.DelayShard;
@@ -114,8 +124,10 @@ import com.nereusstream.delay.runtime.GenerationRuntimeIndex;
 import com.nereusstream.delay.runtime.MessageRecord;
 import com.nereusstream.delay.runtime.MessageStatus;
 import com.nereusstream.delay.runtime.PayloadReservation;
+import com.nereusstream.delay.runtime.ProfileCatalog;
 import com.nereusstream.delay.runtime.PublishAttemptLedger;
 import com.nereusstream.delay.runtime.RetiredMessageIdentityRecord;
+import com.nereusstream.delay.runtime.RetryPolicyCatalog;
 import com.nereusstream.delay.runtime.ScheduleResolver;
 import com.nereusstream.delay.runtime.SystemMutationResult;
 import com.nereusstream.delay.runtime.TargetExpiryRef;
@@ -519,17 +531,31 @@ class LegacyCheckpointImageInspectorTest {
 
     @Test
     void resumesPreparedScheduleAndActivatesAfterDurableIntentAndLegacyPrefix() throws Exception {
-        migrateSchedule(tempDir, false, null);
+        migrateSchedule(tempDir, Service.LOCAL, null);
     }
 
     @Test
     @org.junit.jupiter.api.Tag("real-service")
     @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "NEREUS_DELAY_MINIO_ENDPOINT", matches = ".+")
     void storesBaselineAndPrefixInOneVersionedMinioBucket() throws Exception {
-        migrateSchedule(tempDir, true, null);
+        migrateSchedule(tempDir, Service.MINIO, null);
     }
 
-    private static void migrateSchedule(Path tempDir, boolean minio, MigrationLog log) throws Exception {
+    @Test
+    @org.junit.jupiter.api.Tag("real-service")
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "NEREUS_DELAY_OXIA_ENDPOINT", matches = ".+")
+    void recoversMigrationAssignmentAfterCatalogAdoption() throws Exception {
+        migrateSchedule(tempDir, Service.OXIA, null);
+    }
+
+    private enum Service {
+        LOCAL,
+        MINIO,
+        OXIA
+    }
+
+    private static void migrateSchedule(Path tempDir, Service serviceKind, MigrationLog log) throws Exception {
+        final boolean minio = serviceKind == Service.MINIO;
         final var f = objectSchedule(tempDir, log);
         final var pending = f.pending();
         final var originalFiles = CheckpointFileInventory.collect(pending.image());
@@ -541,7 +567,9 @@ class LegacyCheckpointImageInspectorTest {
         final var limits =
                 new TargetMigrationImporter.Limits(new TargetStoreBackend.WriteLimits(128, 1 << 20), 8, 1, 1, 1024);
         try (var held = new ScheduleHold(pending, f.mapping(), f.spec(), f.external(), bounds.maxRetainedBytes());
-                var resources = new SharedRocksDbResources(config)) {
+                var resources = serviceKind == Service.OXIA
+                        ? WorkerRuntimeTestSupport.openWithSyntheticObservation(config)
+                        : new SharedRocksDbResources(config)) {
             final var material = LegacyMigrationBundle.prepare(pending.view(), held, bounds);
             final var writer = new LocalCompanionObjects(objects, pending.view().manifest());
             final var service = minio
@@ -665,6 +693,8 @@ class LegacyCheckpointImageInspectorTest {
                         keys,
                         bounds,
                         log,
+                        resources,
+                        serviceKind,
                         minio
                                 ? service
                                 : new LocalCompanionObjects(
@@ -702,7 +732,7 @@ class LegacyCheckpointImageInspectorTest {
     }
 
     static void recoverActivatedMigration(Path directory, MigrationLog log) throws Exception {
-        migrateSchedule(directory, false, log);
+        migrateSchedule(directory, Service.LOCAL, log);
     }
 
     private static void recoverShadow(
@@ -877,6 +907,16 @@ class LegacyCheckpointImageInspectorTest {
                             expires);
         }
 
+        void requireIssuer(TargetMigrationRootIssuerAuthorization statement, TargetMigrationPlan plan) {
+            assertEquals(1, statement.schemaVersion());
+            assertEquals(1, statement.issuerKeyVersion());
+            assertArrayEquals(deployment, statement.deploymentAuthority());
+            assertArrayEquals(issuer, statement.issuerId());
+            assertEquals(purposes, statement.allowedTuples());
+            assertArrayEquals(history, statement.originalAuthorityHistory());
+            assertArrayEquals(Bytes.sha256(history), plan.managementAuthorityDigest());
+        }
+
         TargetMigrationStore.Authority authority(
                 PreparedImport check, SourcePosition at, java.security.PublicKey pinnedIssuer) {
             final var plan = check.plan;
@@ -891,13 +931,7 @@ class LegacyCheckpointImageInspectorTest {
                     (statement, exact, prepared, mutation, source) -> {
                         assertEquals(plan, exact);
                         assertEquals(at, source);
-                        assertEquals(1, statement.schemaVersion());
-                        assertEquals(1, statement.issuerKeyVersion());
-                        assertArrayEquals(deployment, statement.deploymentAuthority());
-                        assertArrayEquals(issuer, statement.issuerId());
-                        assertEquals(purposes, statement.allowedTuples());
-                        assertArrayEquals(history, statement.originalAuthorityHistory());
-                        assertArrayEquals(Bytes.sha256(history), plan.managementAuthorityDigest());
+                        requireIssuer(statement, plan);
                         return pinnedIssuer;
                     });
             return new TargetMigrationStore.Authority(
@@ -954,6 +988,8 @@ class LegacyCheckpointImageInspectorTest {
             LocalActivation keys,
             LegacyMigrationBundle.Limits bounds,
             MigrationLog log,
+            SharedRocksDbResources resources,
+            Service serviceKind,
             LegacyMigrationBundle.ImmutableObjects objects)
             throws Exception {
         final var plan = check.plan;
@@ -1081,7 +1117,7 @@ class LegacyCheckpointImageInspectorTest {
             assertNull(copy.store().get(ColumnFamily.META, TargetMigrationShadowProgress.keyFor(store.shardId())));
             return;
         }
-        requireActivatedLedger(activated, check, prefix, bounds, objects);
+        final var dependencies = requireActivatedLedger(activated, check, prefix, bounds, objects);
         synchronizeShadow(
                 activated,
                 check,
@@ -1090,6 +1126,276 @@ class LegacyCheckpointImageInspectorTest {
                 copy,
                 new SourceReplayMutation(exact.mutation(), actualA, null, null),
                 at);
+        if (serviceKind != Service.MINIO) {
+            final var history = new OriginalMigration(
+                    activated,
+                    check,
+                    keys,
+                    prefix,
+                    new TargetMigrationPayloadMaterials(check.sealed.material(), check.held, bounds, objects));
+            formalCheckpoint(dependencies, history, resources, serviceKind);
+        }
+    }
+
+    private record HeldProfiles(LegacyMigrationBundle.Conversion spec) implements ProfileCatalog {
+        public ProfileSemanticEnvelope resolve(ProfileRef ref) {
+            return List.of(spec.destination(), spec.capability(), LocalCompanionObjects.OBJECT).stream()
+                    .filter(value -> value.ref().equals(ref))
+                    .findFirst()
+                    .orElseThrow();
+        }
+
+        public CredentialBinding resolveBinding(ProfileRef ref, long generation) {
+            throw new AssertionError("migration must use original semantics");
+        }
+
+        public CredentialBindingHead resolveHead(ProfileRef ref) {
+            throw new AssertionError("migration must not follow a mutable head");
+        }
+
+        public CredentialBindingProtection resolveProtection(ProfileRef ref, long generation) {
+            throw new AssertionError("migration already has held protection");
+        }
+    }
+
+    private record OriginalMigration(
+            TargetMigrationStore.Activated activated,
+            PreparedImport check,
+            LocalActivation keys,
+            TargetMigrationPrefixRecord prefix,
+            TargetMigrationPayloadMaterials payloadMaterials)
+            implements TargetCheckpointControlAuthority.MigrationMaterials {
+        public void requireCurrent() {
+            check.requireLocalCurrent();
+            activated.requireCurrent();
+        }
+
+        public java.security.PublicKey authenticateRootIssuerAuthorization(
+                TargetMigrationRootIssuerAuthorization statement,
+                TargetMigrationPlan plan,
+                TargetMigrationActivationAttempt attempt,
+                SourcePosition actualA) {
+            assertEquals(check.plan, plan);
+            assertEquals(check.intent, attempt);
+            assertEquals(activated.migration().activatedAt().source(), actualA);
+            keys.requireIssuer(statement, plan);
+            return keys.management.getPublic();
+        }
+
+        public void requireHistorical(
+                TargetCheckpointDependencies.ControlImage input,
+                TargetResultRecord first,
+                TargetMigrationRoot root,
+                List<TargetMigrationOrigin> origins,
+                List<TargetMigrationCustodyGuard> guards,
+                List<TargetMigrationPrefixRecord> originalPrefix,
+                TargetMigrationActivationAttempt attempt) {
+            assertEquals(activated.migration(), root);
+            assertEquals(check.intent, attempt);
+            assertEquals(check.origins.size(), origins.size());
+            for (var origin : origins) {
+                assertEquals(check.origins.get(Bytes.hex(origin.key())), origin);
+            }
+            assertTrue(guards.isEmpty());
+            assertEquals(List.of(prefix), originalPrefix);
+            check.requireImage(attempt.candidate());
+        }
+
+        TargetCheckpointControlAuthority controls() {
+            final var at = activated.migration().activatedAt();
+            return new TargetCheckpointControlAuthority(
+                            keys.registry,
+                            (version, source) -> {
+                                assertEquals(1, version);
+                                assertEquals(at.source(), source);
+                                return keys.control.getPublic();
+                            },
+                            (input, first) -> {
+                                assertEquals(at.source(), input.source());
+                                assertArrayEquals(
+                                        check.exact.mutation().encodeFrame(),
+                                        input.image().encodeFrame());
+                                assertEquals(at, first.mutation());
+                                assertArrayEquals(activated.result().encode(), first.typedPayload());
+                            },
+                            (registered, input) -> {
+                                check.requireActivationAttempt(check.plan, registered, input.image());
+                                assertEquals(at.source(), input.source());
+                                return new TargetCheckpointControlAuthority.Authorization(keys.actor, op -> op.request()
+                                        .equals(check.exact.control().request()));
+                            },
+                            importBudget(),
+                            check::requireLocalCurrent)
+                    .withMigrationMaterials(this);
+        }
+    }
+
+    private static void formalCheckpoint(
+            TargetCheckpointDependencies dependencies,
+            OriginalMigration history,
+            SharedRocksDbResources resources,
+            Service serviceKind)
+            throws Exception {
+        final var check = history.check();
+        final var activated = history.activated();
+        final var store = activated.candidate().store();
+        final var at = activated.migration().activatedAt();
+        final var controls = history.controls();
+        final var semantic = new TargetCheckpointSemanticSnapshot.Limits(128, 1 << 20, 1 << 20);
+        final var profiles = new HeldProfiles(check.held.spec);
+        final var cut = check.held.pending.cut();
+        final RetryPolicyCatalog retries = (ref, source) -> {
+            assertEquals(cut, source);
+            assertEquals(RETRY.ref(), ref);
+            return RETRY;
+        };
+        final var collected = TargetCheckpointSemanticSnapshot.collect(
+                dependencies,
+                List.of(),
+                profiles,
+                retries,
+                ref -> {
+                    throw new AssertionError("no Trust Set in this Schedule");
+                },
+                importBudget(),
+                semantic,
+                check::requireLocalCurrent);
+        assertEquals(
+                "migration checkpoint requires original Source A/settlement Control images",
+                assertThrows(IllegalStateException.class, () -> collected.validateAgainst(dependencies, semantic))
+                        .getMessage());
+        assertEquals(
+                "Target control closure requires finite bytes and every first result",
+                assertThrows(
+                                IllegalArgumentException.class,
+                                () -> collected.withControlInputs(
+                                        dependencies,
+                                        List.of(),
+                                        importBudget(),
+                                        semantic,
+                                        controls,
+                                        check::requireLocalCurrent))
+                        .getMessage());
+        final var snapshot = collected.withControlInputs(
+                dependencies,
+                List.of(new TargetCheckpointDependencies.ControlImage(at.source(), check.exact.mutation())),
+                importBudget(),
+                semantic,
+                controls,
+                check::requireLocalCurrent);
+        assertEquals(2, snapshot.schemaVersion());
+        final var plan = check.plan;
+        final var token = Bytes.sha256(
+                Bytes.utf8("nereus-delay-migration-formal-checkpoint\0"), plan.migrationId(), at.canonicalBytes());
+        final long now = System.currentTimeMillis();
+        final var owner = new OwnerIdentity(history.keys().deployment, bytes(16, 81), 1, bytes(32, 82));
+        final var pending = new CheckpointUploadIntent(
+                new ShardSubject(store.shardId()),
+                plan.newLineage(),
+                Arrays.copyOf(token, 16),
+                owner,
+                plan.newStore(),
+                token,
+                1,
+                null,
+                null,
+                LocalCompanionObjects.PROFILE,
+                new TrustedUtcIntervalEvidence(
+                        now,
+                        now,
+                        TrustedUtcIntervalEvidence.Source.CERTIFIED_HOST_CLOCK,
+                        Bytes.utf8("fixture-clock"),
+                        1,
+                        2,
+                        2,
+                        bytes(32, 83),
+                        0,
+                        null),
+                now + 60_000,
+                CheckpointUploadState.PENDING_UPLOAD,
+                1,
+                null,
+                null);
+        final var physical = finiteLimits();
+        final var quota = PreparedImport.QUOTA;
+        final var ledger = PreparedImport.LEDGER;
+        history.requireCurrent();
+        store.recordOpenedOwnerEpoch(owner.ownerEpoch());
+        final var image = store.createTargetSemanticCheckpointCandidate(
+                check.image.resolveSibling("formal-a"),
+                pending.checkpointId(),
+                plan.newLineage(),
+                physical,
+                quota,
+                ledger,
+                snapshot,
+                semantic);
+        final var files = new ArrayList<CheckpointManifest.FileEntry>();
+        for (var file : CheckpointFileInventory.collect(image, physical)) {
+            files.add(new CheckpointManifest.FileEntry(
+                    file.name(),
+                    file.length(),
+                    file.checksum(),
+                    Bytes.utf8("fixture/" + Bytes.hex(pending.checkpointId()) + "/" + file.name()),
+                    file.checksum(),
+                    null));
+        }
+        final var authority = TargetCheckpointRootVerifier.withOriginalControlAuthority(
+                (manifest, proof, actual) -> {
+                    final var d = proof.dependencies();
+                    actual.requireCut(store.metadata(), at.source(), at.sequence(), plan.newLineage());
+                    assertArrayEquals(pending.checkpointId(), manifest.checkpointId());
+                    assertArrayEquals(snapshot.snapshotDigest(), actual.snapshotDigest());
+                    assertTrue(actual.trustSets().isEmpty());
+                    assertTrue(actual.admissions().isEmpty());
+                    assertTrue(actual.outcomes().isEmpty());
+                    assertEquals(3, actual.profiles().size());
+                    actual.authenticateProfiles(
+                            d,
+                            semantic,
+                            importBudget(),
+                            (ref, source) -> {
+                                assertEquals(cut, source);
+                                return profiles.resolve(ref);
+                            },
+                            check::requireLocalCurrent);
+                    final var original = d.resolveRetryPolicies(retries, importBudget(), check::requireLocalCurrent);
+                    assertEquals(1, original.size());
+                    assertArrayEquals(
+                            original.getFirst().canonicalBytes(),
+                            actual.retryPolicies().getFirst().canonicalBytes());
+                },
+                controls,
+                LegacyCheckpointImageInspectorTest::importBudget,
+                semantic,
+                check::requireLocalCurrent);
+        final var authenticated =
+                TargetCheckpointRootVerifier.authenticateCandidate(new TargetCheckpointRootVerifier.CandidateImage(
+                        image,
+                        pending,
+                        0,
+                        files,
+                        physical,
+                        quota,
+                        ledger,
+                        semantic,
+                        authority,
+                        history::requireCurrent));
+        assertEquals(at.source(), authenticated.manifest().appliedShardLogPosition());
+        assertEquals(at.sequence(), authenticated.manifest().shardMutationSequence());
+        if (serviceKind == Service.OXIA) {
+            MigrationOxiaAdoption.verify(
+                    resources,
+                    activated,
+                    pending,
+                    authenticated,
+                    physical,
+                    image.resolveSibling("published"),
+                    (copy, manifest) -> TargetCheckpointRootVerifier.authenticateImage(
+                            copy, manifest, physical, quota, ledger, semantic, authority, history::requireCurrent));
+        }
+        check.requireSchedule(store);
+        check.requireImage(check.candidate);
     }
 
     private static void synchronizeShadow(
@@ -1140,7 +1446,7 @@ class LegacyCheckpointImageInspectorTest {
         check.requireSchedule(store);
     }
 
-    private static void requireActivatedLedger(
+    private static TargetCheckpointDependencies requireActivatedLedger(
             TargetMigrationStore.Activated activated,
             PreparedImport check,
             TargetMigrationPrefixRecord prefix,
@@ -1178,6 +1484,7 @@ class LegacyCheckpointImageInspectorTest {
                         .originalBytes());
         materials.requireActual(
                 dependencies, binding, null, TargetMigrationPayloadHistory.decode(history.canonicalBytes()));
+        return dependencies;
     }
 
     private static BoundedReadBudget importBudget() {
@@ -2067,7 +2374,7 @@ class LegacyCheckpointImageInspectorTest {
         final long now = System.currentTimeMillis();
         final var intent = CanonicalScheduleIntent.create(
                 destination,
-                new RetryPolicyRef(Bytes.utf8("pending-retry"), 1, bytes(32, 24)),
+                RETRY.ref(),
                 now + 1_000,
                 now + 10_000,
                 DeliveryMode.MANAGED,
@@ -2249,9 +2556,43 @@ class LegacyCheckpointImageInspectorTest {
     }
 
     /** Fixed objects on disk; a reopened reader has no writer's maps or bytes. */
+    private static final RetryPolicySemantic RETRY = new RetryPolicySemantic(
+            Bytes.utf8("pending-retry"),
+            1,
+            10,
+            100,
+            3,
+            60_000,
+            UncertainPolicy.HOLD_FOR_EVIDENCE,
+            0,
+            DlqExportMode.NOT_CONFIGURED,
+            0,
+            0,
+            0,
+            0,
+            false,
+            bytes(32, 24));
+
     private static final class LocalCompanionObjects implements LegacyMigrationBundle.ImmutableObjects {
-        private static final ProfileRef PROFILE =
-                new ProfileRef(Bytes.utf8("companion-fixture"), 1, bytes(32, 35), ProfileKind.OBJECT_STORE);
+        private static final ProfileSemanticEnvelope OBJECT = new ProfileSemanticEnvelope(
+                ProfileKind.OBJECT_STORE,
+                Bytes.utf8("companion-fixture"),
+                1,
+                new ObjectStoreProfileSemantic(
+                        ObjectStoreProviderKind.S3_COMPATIBLE,
+                        bytes(32, 35),
+                        bytes(32, 36),
+                        1,
+                        true,
+                        true,
+                        true,
+                        true,
+                        bytes(32, 37),
+                        1 << 20,
+                        ObjectStoreProfileSemantic.SINGLE_PUT,
+                        1,
+                        bytes(32, 38)));
+        private static final ProfileRef PROFILE = OBJECT.ref();
         private final Path root;
         private final CheckpointManifest legacy;
         private final List<CheckpointResource> reads = new ArrayList<>();

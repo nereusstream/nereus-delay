@@ -16,6 +16,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /** Test-only access to the package-local physical candidate primitive from real Worker fixtures. */
 public final class TargetCheckpointCandidateTestBridge {
@@ -248,12 +249,33 @@ public final class TargetCheckpointCandidateTestBridge {
             ProfileRef profile,
             Consumer<ManagedFloor> inspect)
             throws Exception {
+        withManagedClient(resources, image::requireCurrent, session -> {
+            publishTargetFixture(
+                    resources,
+                    registry,
+                    image,
+                    limits,
+                    objectRoot,
+                    null,
+                    profile,
+                    new FilesystemCheckpointUploadAdapter(objectRoot, "fixture", limits),
+                    new FilesystemCheckpointDownloadAdapter(objectRoot, limits),
+                    session,
+                    java.util.Objects.requireNonNull(inspect));
+            return null;
+        });
+    }
+
+    /** Release the original SDK and its native reservation before a subsequent opening. */
+    public static <T> T withManagedClient(
+            SharedRocksDbResources resources, Runnable current, Function<OxiaSyncOwnerLeaseBackend.ClientHandle, T> use)
+            throws Exception {
         final String endpoint = System.getenv("NEREUS_DELAY_OXIA_ENDPOINT");
         if (endpoint == null || endpoint.isBlank()) {
-            throw new IllegalStateException("managed Target Floor requires an actual Oxia endpoint");
+            throw new IllegalStateException("managed Target publication requires an actual Oxia endpoint");
         }
         final String namespace = System.getenv().getOrDefault("NEREUS_DELAY_OXIA_NAMESPACE", "default");
-        final String opening = "target-reclaim-" + UUID.randomUUID();
+        final String opening = "target-publication-" + UUID.randomUUID();
         final Duration timeout = Duration.ofSeconds(15);
         final var before = resources.nativeResourceLedger().snapshot();
         try (var io = new ThreadPoolExecutor(
@@ -271,25 +293,13 @@ public final class TargetCheckpointCandidateTestBridge {
                         opening,
                         1 << 20,
                         timeout,
-                        image::requireCurrent);
+                        current);
                 owner.clientReady().get(30, TimeUnit.SECONDS);
                 awaitManagedClient(owner::readyForUse, "ready");
                 org.junit.jupiter.api.Assertions.assertEquals(
                         before.activeAllocations() + 1,
                         resources.nativeResourceLedger().snapshot().activeAllocations());
-                final var session = OxiaSyncOwnerLeaseBackend.fromOwnedClient(owner, opening);
-                publishTargetFixture(
-                        resources,
-                        registry,
-                        image,
-                        limits,
-                        objectRoot,
-                        null,
-                        profile,
-                        new FilesystemCheckpointUploadAdapter(objectRoot, "fixture", limits),
-                        new FilesystemCheckpointDownloadAdapter(objectRoot, limits),
-                        session,
-                        java.util.Objects.requireNonNull(inspect));
+                return use.apply(OxiaSyncOwnerLeaseBackend.fromOwnedClient(owner, opening));
             } catch (TargetWorkerOxiaClientOwner.OpenFailure failure) {
                 owner = failure.owner();
                 throw failure;
@@ -408,7 +418,7 @@ public final class TargetCheckpointCandidateTestBridge {
                     null);
             intents.create(pending);
             final var initializationAuthority =
-                    readerInitializationFixture(authority, pending, image, nativeSession, prefix);
+                    readerInitializationFixture(authority, pending, image, nativeSession, prefix, true);
             final var initialization = authority.initializeTargetCatalog(pending, image, initializationAuthority);
             org.junit.jupiter.api.Assertions.assertEquals(1, initialization.catalogGeneration());
             org.junit.jupiter.api.Assertions.assertEquals(
@@ -629,12 +639,13 @@ public final class TargetCheckpointCandidateTestBridge {
     }
 
     /** Real capability rows in native mode; eligibility/pin/namespace trust remains a named test fixture. */
-    private static CatalogInitializationAuthority readerInitializationFixture(
+    public static CatalogInitializationAuthority readerInitializationFixture(
             RecoveryCatalogAuthority catalog,
             com.nereusstream.delay.protocol.CheckpointUploadIntent pending,
             TargetCheckpointRootVerifier.AuthenticatedImage image,
             com.nereusstream.delay.ownership.OxiaSyncOwnerLeaseBackend.ClientHandle session,
-            String prefix) {
+            String prefix,
+            boolean checkInitialRejections) {
         final com.nereusstream.delay.ownership.ProtocolCapabilityAuthority capabilities;
         if (session != null) {
             capabilities = new com.nereusstream.delay.ownership.OxiaSyncProtocolCapabilityBackend(
@@ -669,22 +680,11 @@ public final class TargetCheckpointCandidateTestBridge {
                 1,
                 com.nereusstream.delay.protocol.PulsarSourceLock.digest(),
                 image.manifest().manifestSha256());
-        final byte[] oldSchema = image.manifest().manifestSha256();
-        oldSchema[0] ^= 1;
-        final var oldArtifacts = com.nereusstream.delay.protocol.ArtifactGenerationSet.current(
-                1, com.nereusstream.delay.protocol.PulsarSourceLock.digest(), oldSchema);
-        final var reader = "catalog-initialization-reader";
         final var sessionId = session == null ? image.manifest().manifestSha256() : session.sessionIdentity();
+        final var reader = checkInitialRejections
+                ? "catalog-initialization-reader"
+                : "migration-reader-" + com.nereusstream.delay.protocol.Bytes.hex(sessionId);
         final var tuple = com.nereusstream.delay.protocol.ProtocolTuple.currentSystemMutation();
-        final var old = capabilities.publish(
-                new com.nereusstream.delay.protocol.ProtocolCapabilityDeclaration(
-                        reader,
-                        image.manifest().manifestSha256(),
-                        java.util.List.of(tuple),
-                        oldArtifacts,
-                        1,
-                        sessionId),
-                0);
         final var current = new java.util.concurrent.atomic.AtomicBoolean(true);
         final var closed = new java.util.concurrent.atomic.AtomicInteger();
         final var coordinator =
@@ -702,21 +702,40 @@ public final class TargetCheckpointCandidateTestBridge {
                             closed::incrementAndGet);
                 };
         final var compatible = new com.nereusstream.delay.ownership.ProtocolCompatibleCatalogInitializationAuthority(
-                coordinator,
-                artifacts,
-                java.util.List.of(reader),
-                pins,
-                (initialization, authenticated) -> fixtureGuard());
+                coordinator, artifacts, java.util.List.of(reader), pins, (initialization, authenticated) -> {
+                    org.junit.jupiter.api.Assertions.assertSame(image, authenticated);
+                    org.junit.jupiter.api.Assertions.assertArrayEquals(
+                            CatalogInitialization.from(pending, image.manifest())
+                                    .canonicalBytes(),
+                            initialization.canonicalBytes());
+                    return fixtureGuard(image::requireCurrent, () -> {});
+                });
+        final var supported = new com.nereusstream.delay.protocol.ProtocolCapabilityDeclaration(
+                reader, image.manifest().manifestSha256(), java.util.List.of(tuple), artifacts, 2, sessionId);
+        if (!checkInitialRejections) {
+            capabilities.publish(supported, 0);
+            return compatible;
+        }
+        final byte[] oldSchema = image.manifest().manifestSha256();
+        oldSchema[0] ^= 1;
+        final var oldArtifacts = com.nereusstream.delay.protocol.ArtifactGenerationSet.current(
+                1, com.nereusstream.delay.protocol.PulsarSourceLock.digest(), oldSchema);
+        final var old = capabilities.publish(
+                new com.nereusstream.delay.protocol.ProtocolCapabilityDeclaration(
+                        reader,
+                        image.manifest().manifestSha256(),
+                        java.util.List.of(tuple),
+                        oldArtifacts,
+                        1,
+                        sessionId),
+                0);
         org.junit.jupiter.api.Assertions.assertTrue(org.junit.jupiter.api.Assertions.assertThrows(
                         IllegalStateException.class, () -> catalog.initializeTargetCatalog(pending, image, compatible))
                 .getMessage()
                 .contains("ArtifactGenerationSet"));
         org.junit.jupiter.api.Assertions.assertTrue(
                 catalog.currentInitialization().isEmpty());
-        capabilities.publish(
-                new com.nereusstream.delay.protocol.ProtocolCapabilityDeclaration(
-                        reader, image.manifest().manifestSha256(), java.util.List.of(tuple), artifacts, 2, sessionId),
-                old.revision());
+        capabilities.publish(supported, old.revision());
         final var missing = new com.nereusstream.delay.ownership.ProtocolCompatibleCatalogInitializationAuthority(
                 coordinator,
                 artifacts,

@@ -452,7 +452,7 @@ public final class TargetCheckpointSemanticSnapshot {
                 List.of(),
                 List.of(),
                 limits);
-        snapshot.validateAgainst(dependencies, limits);
+        snapshot.validateCollectedAgainst(dependencies, limits);
         protectionGuard.run();
         return snapshot;
     }
@@ -469,7 +469,7 @@ public final class TargetCheckpointSemanticSnapshot {
             Limits limits,
             TargetCheckpointDependencies.ControlImageAuthority authority,
             Runnable protectionGuard) {
-        validateAgainst(dependencies, limits);
+        validateCollectedAgainst(dependencies, limits);
         final var checked =
                 dependencies.requireControlImages(inputs, limits.maximumBytes(), budget, authority, protectionGuard);
         final var result = new TargetCheckpointSemanticSnapshot(
@@ -962,6 +962,12 @@ public final class TargetCheckpointSemanticSnapshot {
             throw new IllegalStateException(
                     "migration checkpoint requires original Source A/settlement Control images");
         }
+        validateCollectedAgainst(dependencies, limits);
+    }
+
+    // Collection precedes attachment of the original migration Controls. Validate the cut and all
+    // values already present here, then require those Controls on the completed snapshot.
+    private void validateCollectedAgainst(TargetCheckpointDependencies dependencies, Limits limits) {
         if (Objects.requireNonNull(dependencies).hasLifecycleInputs() && version < 6) {
             throw new IllegalStateException("Target activation/retirement requires complete schema6 companion");
         }
