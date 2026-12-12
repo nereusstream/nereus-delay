@@ -276,11 +276,31 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
     }
 
     public KafkaSourcePosition append(PreparedCommand command) throws Exception {
+        return append(command, sourceProducer);
+    }
+
+    /** An independently guarded command after the original Source writer has actually exited. */
+    public KafkaSourcePosition appendRecovery(PreparedCommand command, Runnable requireCurrentOwner) throws Exception {
+        if (closeStarted || !sourceProducer.guardedResourcesTerminated()) {
+            throw new IllegalStateException("successor Command requires old writer exit");
+        }
+        final var writer = producer("target-successor-command");
+        try {
+            requireCurrentOwner.run();
+            final var at = append(command, writer);
+            requireCurrentOwner.run();
+            return at;
+        } finally {
+            KafkaClientArtifactProducerCleanup.close(writer, Duration.ofSeconds(10));
+        }
+    }
+
+    private KafkaSourcePosition append(PreparedCommand command, KafkaProducer<byte[], byte[]> writer) throws Exception {
         assertEquals(shard, command.shardId());
         final byte[] frame = CommandCodec.encodeFrame(command);
         final var guard = new ProducerResourceGuard(cluster, sourceTopic, kafkaUuid(sourceId), shard.partition());
-        final var sent = sourceProducer
-                .sendGuarded(new ProducerRecord<byte[], byte[]>(sourceTopic, shard.partition(), null, frame), guard)
+        final var sent = writer.sendGuarded(
+                        new ProducerRecord<byte[], byte[]>(sourceTopic, shard.partition(), null, frame), guard)
                 .get(10, TimeUnit.SECONDS);
         assertNotNull(sent.responseEvidence());
         assertEquals(cluster, sent.responseEvidence().authenticatedClusterId());

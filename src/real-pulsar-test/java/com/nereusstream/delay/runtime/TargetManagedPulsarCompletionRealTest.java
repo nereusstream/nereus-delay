@@ -172,8 +172,22 @@ class TargetManagedPulsarCompletionRealTest {
             TimeUnit.MILLISECONDS.sleep(delay);
         }
         final var admitted = state.admit(System.currentTimeMillis());
-        assertEquals(4, admitted.body().bodyVersion());
         assertEquals(5, state.admissionSource().offset());
+        return publishAdmitted(state, source, target, resource, artifacts, outcomeAppends, sends, retry, admitted);
+    }
+
+    static PulsarAttemptJournal.Mapping publishAdmitted(
+            TargetBaselinePublicationFixture state,
+            TargetBaselineKafkaBroker source,
+            TargetBaselinePulsarBroker target,
+            TargetManagedPulsarJournal resource,
+            ArtifactGenerationSet artifacts,
+            AtomicInteger outcomeAppends,
+            AtomicInteger sends,
+            boolean retry,
+            TargetPublishAdmissionStore.Applied admitted)
+            throws Exception {
+        assertEquals(4, admitted.body().bodyVersion());
         final byte[] budgetKey = Bytes.concat(
                 new byte[] {TargetKeyCodec.QUOTA_ATTEMPT_BUDGET_TAG, TargetKeyCodec.KEY_FORMAT},
                 admitted.body().publishAttemptId());

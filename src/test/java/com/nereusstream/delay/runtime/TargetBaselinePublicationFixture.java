@@ -275,10 +275,9 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             OwnerOpening owner,
             ChannelOpening channelOpening)
             throws Exception {
-        final long deadline = Math.addExact(System.currentTimeMillis(), WINDOW_MS);
         return open(
                 root,
-                new TargetProtocolStoreTestFixture(deadline, deadline),
+                freshFixture(),
                 physical,
                 artifacts,
                 source,
@@ -286,6 +285,11 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 nativePolicy,
                 owner,
                 channelOpening);
+    }
+
+    static TargetProtocolStoreTestFixture freshFixture() throws Exception {
+        final long deadline = Math.addExact(System.currentTimeMillis(), WINDOW_MS);
+        return new TargetProtocolStoreTestFixture(deadline, deadline);
     }
 
     static TargetBaselinePublicationFixture open(
@@ -298,6 +302,31 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             TargetNativePublicationTestPolicy nativePolicy,
             OwnerOpening owner,
             ChannelOpening channelOpening)
+            throws Exception {
+        return open(
+                root,
+                fixture,
+                physical,
+                artifacts,
+                source,
+                managedCapability,
+                nativePolicy,
+                owner,
+                channelOpening,
+                null);
+    }
+
+    static TargetBaselinePublicationFixture open(
+            Path root,
+            TargetProtocolStoreTestFixture fixture,
+            CanonicalTargetPartition physical,
+            ArtifactGenerationSet artifacts,
+            Source source,
+            DeliveryCapabilitySemantic managedCapability,
+            TargetNativePublicationTestPolicy nativePolicy,
+            OwnerOpening owner,
+            ChannelOpening channelOpening,
+            String firstOrderingKey)
             throws Exception {
         final var config = ShardStoreConfig.defaults(root);
         final var resources = WorkerRuntimeTestSupport.openWithSyntheticObservation(config);
@@ -316,7 +345,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                     managedCapability,
                     nativePolicy,
                     channelOpening,
-                    defaultQueueSeed(fixture),
+                    defaultQueueSeed(fixture, firstOrderingKey),
                     "member",
                     0x91);
         } catch (Exception | Error failure) {
@@ -604,6 +633,10 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
 
     List<OriginalProfileUse> profileUses() {
         return List.copyOf(originalProfileUses);
+    }
+
+    Queue queue() {
+        return queue;
     }
 
     PreparedCommand schedule() {
@@ -1509,6 +1542,10 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     }
 
     static QueueSeed defaultQueueSeed(TargetProtocolStoreTestFixture fixture) {
+        return defaultQueueSeed(fixture, null);
+    }
+
+    private static QueueSeed defaultQueueSeed(TargetProtocolStoreTestFixture fixture, String firstOrderingKey) {
         final var amounts = fixture.rootRequest.next().limit().resources().amounts();
         Arrays.fill(amounts, 50, 55, 0);
         return new QueueSeed(
@@ -1516,7 +1553,10 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 bytes(32, 0x81),
                 bytes(32, 0x82),
                 bytes(32, 0x83),
-                1);
+                1,
+                1,
+                null,
+                firstOrderingKey);
     }
 
     record QueueSeed(
@@ -1526,7 +1566,19 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             byte[] membershipOperation,
             long messageSuffix,
             int maximumDomains,
-            TargetBaselinePublicationFixture previous) {
+            TargetBaselinePublicationFixture previous,
+            String firstOrderingKey) {
+        QueueSeed(
+                TargetQuotaUsage limit,
+                byte[] grantId,
+                byte[] grantOperation,
+                byte[] membershipOperation,
+                long messageSuffix,
+                int maximumDomains,
+                TargetBaselinePublicationFixture previous) {
+            this(limit, grantId, grantOperation, membershipOperation, messageSuffix, maximumDomains, previous, null);
+        }
+
         QueueSeed(
                 TargetQuotaUsage limit,
                 byte[] grantId,
@@ -1673,6 +1725,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                         fixture, backend, store, actor, source, physical, allocation, dispatch, controls, membership);
         final var sample = TargetScheduleBinding.decode(vector("target-binding-channel", "binding.best"))
                 .intent();
+        final byte[] strictKey = seed.firstOrderingKey() == null ? null : Bytes.utf8(seed.firstOrderingKey());
         final var metadata =
                 switch (dispatch.capability().adapterKind()) {
                     case KAFKA -> AdapterMetadata.kafka(new KafkaMetadata(null, List.of()));
@@ -1680,7 +1733,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                         AdapterMetadata.pulsar(new PulsarMetadata(
                                 null,
                                 null,
-                                null,
+                                strictKey,
                                 List.of(new PulsarMetadata.Property("application", "baseline-component"))));
                 };
         final var intent = CanonicalScheduleIntent.create(
@@ -1689,8 +1742,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 time + deliverDelay,
                 time + lifetime,
                 sample.deliveryMode(),
-                OrderingMode.BEST_EFFORT,
-                sample.orderingKey(),
+                strictKey == null ? OrderingMode.BEST_EFFORT : OrderingMode.DELIVERY_TIME_FIFO,
+                strictKey == null ? sample.orderingKey() : strictKey,
                 bytes(4, 0x31),
                 null,
                 metadata,
@@ -1733,7 +1786,16 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                                 membership.controls().digest(),
                                 membership.digest(),
                                 nativeScope == null ? null : nativeScope.digest(),
-                                null),
+                                strictKey == null
+                                        ? null
+                                        : Bytes.sha256(
+                                                fixture.scope
+                                                        .forTarget(physical.id())
+                                                        .digest(),
+                                                membership.digest(),
+                                                ScheduleCommandBody.decode(incoming.canonicalBody())
+                                                        .intent()
+                                                        .orderingKey())),
                         physical,
                         destination,
                         capability,

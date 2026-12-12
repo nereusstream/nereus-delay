@@ -80,7 +80,7 @@ final class ManagedClaimTakeover {
                 resource.requireResolutionRetention(retention);
                 try (var journal = resource.open(() -> requireCurrent(leases, lease))) {
                     assertEquals(0, journal.replayedRecords());
-                    claim = claim(state, target, leases, lease);
+                    claim = claim(state, target, leases, lease, state.store(), state.backend(), state.owner(), 0x95);
                     claimed = state.message();
                     claim.requireCurrent(claimed);
                     assertNull(state.admission());
@@ -272,15 +272,20 @@ final class ManagedClaimTakeover {
         return queue.domains().get(channel.context().domain().slot()).ordinaryHead();
     }
 
-    private static TargetClaimRecord claim(
+    static TargetClaimRecord claim(
             TargetBaselinePublicationFixture state,
             TargetBaselinePulsarBroker target,
             OxiaOwnerLeaseStore leases,
-            OwnerLease owner)
+            OwnerLease owner,
+            ShardStore store,
+            TargetStoreBackend backend,
+            com.nereusstream.delay.protocol.OwnerIdentity claimant,
+            int operation)
             throws Exception {
-        final TargetStoreBackend.ReadAuthority reads = (m, s) -> leaseGuard(leases, owner, state.store(), true);
-        final var cost = new TargetHeadCostProbe(state.backend(), state.fixture().scope, 1)
-                .probe(budget(), head(state.backend(), state, reads), reads);
+        assertTrue(owner.matchesTargetPublishOwner(claimant));
+        final TargetStoreBackend.ReadAuthority reads = (m, s) -> leaseGuard(leases, owner, store, true);
+        final var cost = new TargetHeadCostProbe(backend, state.fixture().scope, 1)
+                .probe(budget(), head(backend, state, reads), reads);
         final long wait = cost.deliverAtEpochMs() - System.currentTimeMillis();
         assertTrue(wait <= 5000);
         if (wait > 0) {
@@ -295,9 +300,9 @@ final class ManagedClaimTakeover {
             final var admission = physical.tryAcquireTarget(state.channel(), cost.executionBytes());
             assertTrue(admission.granted());
             try (var permit = admission.reservation();
-                    var held = leaseGuard(leases, owner, state.store(), true)) {
+                    var held = leaseGuard(leases, owner, store, true)) {
                 final var claims = new TargetClaimStore(
-                        state.backend(), state.fixture().scope, state.fixture().lineage, 1, (kind, delta) -> {
+                        backend, state.fixture().scope, state.fixture().lineage, 1, (kind, delta) -> {
                             held.requireCurrent();
                             assertEquals(TargetQuotaDelta.LocalClaimKind.CLAIM, kind);
                         });
@@ -305,11 +310,11 @@ final class ManagedClaimTakeover {
                 final var prepared = claims.prepareClaim(
                         budget(),
                         cost.head(),
-                        state.owner(),
+                        claimant,
                         now,
                         now + 30_000,
                         cost.executionBytes(),
-                        bytes(32, 0x95));
+                        bytes(32, operation));
                 claims.commit(prepared, (m, s, mutation) -> new TargetStoreBackend.CommitGuard() {
                     public void requireCurrent() {
                         held.requireCurrent();

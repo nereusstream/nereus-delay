@@ -311,7 +311,8 @@ final class MigratedPulsarPublication extends TargetMigrationColdRecoveryRealKaf
                 hold,
                 capability.minimumEvidenceRetentionMs(),
                 sends,
-                true);
+                true,
+                hold.source());
         final var at = (KafkaSourcePosition) store.appliedShardLogPosition();
         final var resolution = settlement.mutation();
         shadow.accept(resolution, at);

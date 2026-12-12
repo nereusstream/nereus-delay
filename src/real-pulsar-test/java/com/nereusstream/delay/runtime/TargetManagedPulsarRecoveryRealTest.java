@@ -107,7 +107,14 @@ class TargetManagedPulsarRecoveryRealTest {
         successor(Scenario.CLAIM);
     }
 
+    @Test
+    @Tag("real-service")
+    void strictSuccessorKeepsFollowerBlockedUntilJournalSettlement() throws Exception {
+        successor(Scenario.STRICT);
+    }
+
     private enum Scenario {
+        STRICT,
         SETTLEMENT,
         HISTORY,
         CLAIM
@@ -149,6 +156,7 @@ class TargetManagedPulsarRecoveryRealTest {
                         config, source, target, journal, artifacts, capability, endpoint, namespace, prefix);
                 return;
             }
+            final var strict = scenario == Scenario.STRICT ? new StrictManagedPulsarRecovery(source, target) : null;
             final FirstOwner originalHistory;
             try (var original = connect(endpoint, namespace, "managed-original", prefix)) {
                 originalHistory = publishAndExit(
@@ -160,7 +168,8 @@ class TargetManagedPulsarRecoveryRealTest {
                         capability,
                         new OxiaOwnerLeaseStore(original.backend()),
                         original.sessionIdentity(),
-                        sends);
+                        sends,
+                        strict);
             }
             final var old = originalHistory.attempt();
             try (var successor = connect(endpoint, namespace, "managed-successor", prefix);
@@ -215,6 +224,11 @@ class TargetManagedPulsarRecoveryRealTest {
                                     budget(), old.prior().admission(), reads));
                     final var unknown = TargetNativeRecoveryRealKafkaTest.appendRecoveryUnknown(
                             source, store, reopened.backend(), old.prior(), leases, active);
+                    final var ordered = strict == null
+                            ? null
+                            : new StrictManagedPulsarRecovery.Active(
+                                    originalHistory.history(), store, reopened.backend(), leases, active);
+                    final var frontier = strict == null ? unknown.source() : strict.whileUnknown(ordered, unknown);
                     final var settlement = resolvePublished(
                             source,
                             journal,
@@ -229,7 +243,13 @@ class TargetManagedPulsarRecoveryRealTest {
                             unknown,
                             capability.minimumEvidenceRetentionMs(),
                             sends,
-                            false);
+                            strict != null,
+                            frontier);
+                    if (strict != null) {
+                        strict.afterSettlement(ordered, frontier);
+                        assertEquals(1, sends.get());
+                        return;
+                    }
                     final var runtime = historyOnly
                             ? new TargetSourceApplyRuntime(
                                     reopened,
@@ -277,6 +297,20 @@ class TargetManagedPulsarRecoveryRealTest {
             byte[] session,
             AtomicReference<OwnerLease> active)
             throws Exception {
+        return openOriginal(config, source, target, artifacts, capability, leases, session, active, null);
+    }
+
+    private static TargetBaselinePublicationFixture openOriginal(
+            ShardStoreConfig config,
+            TargetBaselineKafkaBroker source,
+            TargetBaselinePulsarBroker target,
+            ArtifactGenerationSet artifacts,
+            com.nereusstream.delay.protocol.DeliveryCapabilitySemantic capability,
+            OxiaOwnerLeaseStore leases,
+            byte[] session,
+            AtomicReference<OwnerLease> active,
+            String firstOrderingKey)
+            throws Exception {
         final var sourceInputs = new TargetBaselinePublicationFixture.Source() {
             @Override
             public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
@@ -297,6 +331,7 @@ class TargetManagedPulsarRecoveryRealTest {
         };
         return TargetBaselinePublicationFixture.open(
                 config.rootPath(),
+                TargetBaselinePublicationFixture.freshFixture(),
                 target.target(),
                 artifacts,
                 sourceInputs,
@@ -312,7 +347,8 @@ class TargetManagedPulsarRecoveryRealTest {
                             root, store, assignment, acquiring, leases, System::currentTimeMillis));
                     return identity(active.get(), 0xbc);
                 },
-                null);
+                null,
+                firstOrderingKey);
     }
 
     private static FirstOwner publishAndExit(
@@ -324,13 +360,35 @@ class TargetManagedPulsarRecoveryRealTest {
             com.nereusstream.delay.protocol.DeliveryCapabilitySemantic capability,
             OxiaOwnerLeaseStore leases,
             byte[] session,
-            AtomicInteger sends)
+            AtomicInteger sends,
+            StrictManagedPulsarRecovery strict)
             throws Exception {
         final var active = new AtomicReference<OwnerLease>();
         try {
-            try (var state = openOriginal(config, source, target, artifacts, capability, leases, session, active)) {
-                final var mapping = TargetManagedPulsarCompletionRealTest.publishBeforeHandoff(
-                        state, source, target, journal, artifacts, new AtomicInteger(), sends, false);
+            try (var state = openOriginal(
+                    config,
+                    source,
+                    target,
+                    artifacts,
+                    capability,
+                    leases,
+                    session,
+                    active,
+                    strict == null ? null : StrictManagedPulsarRecovery.KEY_A)) {
+                final var mapping = strict == null
+                        ? TargetManagedPulsarCompletionRealTest.publishBeforeHandoff(
+                                state, source, target, journal, artifacts, new AtomicInteger(), sends, false)
+                        : TargetManagedPulsarCompletionRealTest.publishAdmitted(
+                                state,
+                                source,
+                                target,
+                                journal,
+                                artifacts,
+                                new AtomicInteger(),
+                                sends,
+                                false,
+                                strict.admit(new StrictManagedPulsarRecovery.Active(
+                                        state, state.store(), state.backend(), leases, active.get())));
                 assertEquals(
                         TargetQuotaAttemptBudget.Phase.ADMITTED,
                         state.attemptBudget().phase());
@@ -374,8 +432,10 @@ class TargetManagedPulsarRecoveryRealTest {
             TargetNativeRecoveryRealKafkaTest.RecoveryHold hold,
             long minimumRetentionMs,
             AtomicInteger sends,
-            boolean migrated)
+            boolean direct,
+            KafkaSourcePosition frontier)
             throws Exception {
+        assertEquals(frontier, store.appliedShardLogPosition());
         final var prior = old.prior();
         final var scope = prior.scope();
         final var unknown = outcomes.readPulsarUnknown(budget(), prior.admission(), reads);
@@ -385,11 +445,11 @@ class TargetManagedPulsarRecoveryRealTest {
                 TargetPublishAdmissionBody.decode(unknown.admission().canonicalBody());
         final var publication = admission.publication();
         assertEquals(
-                hold.source().offset() + 1,
+                frontier.offset() + 1,
                 source.requireOriginalAndCaptureBarrier(prior.admission(), prior.source())
                         .exclusiveOffset());
         assertEquals(
-                hold.source().offset() + 1,
+                frontier.offset() + 1,
                 source.requireOriginalAndCaptureBarrier(hold.mutation(), hold.source())
                         .exclusiveOffset());
         resource.requireResolutionRetention(minimumRetentionMs);
@@ -506,7 +566,7 @@ class TargetManagedPulsarRecoveryRealTest {
 
             final SystemMutation resolved;
             final KafkaSourcePosition previous;
-            if (migrated) {
+            if (direct) {
                 // Losing the independent SERVICE permission cannot turn a real Journal ACK into a settlement.
                 final var denied = new IllegalStateException("independent SERVICE authorization unavailable");
                 assertEquals(
@@ -524,12 +584,12 @@ class TargetManagedPulsarRecoveryRealTest {
                 unknown.requireSame(outcomes.readPulsarUnknown(budget(), prior.admission(), reads));
                 assertEquals(beforeDiscovery, store.latestSequenceNumber());
                 assertEquals(1, signings.get());
-                previous = hold.source();
+                previous = frontier;
                 resolved = firstProposal;
             } else {
                 // The independent Source authorizer has not yet enabled the SERVICE writer for this handoff.
                 final var rejectedAt = source.appendRecovery(firstProposal, () -> requireCurrent(leases, active));
-                assertEquals(hold.source().offset() + 1, rejectedAt.offset());
+                assertEquals(frontier.offset() + 1, rejectedAt.offset());
                 assertEquals(
                         rejectedAt.offset() + 1,
                         source.requireOriginalAndCaptureBarrier(firstProposal, rejectedAt)
@@ -637,7 +697,7 @@ class TargetManagedPulsarRecoveryRealTest {
                     authorization,
                     GenerationAggregateState.PUBLISHED);
             assertEquals(1, sends.get());
-            if (!migrated) {
+            if (!direct) {
                 System.out.printf(
                         "Managed successor P1 bounded Store scan and owned I/O preparation: "
                                 + "SDK SEND=1, PUBLISHED journal sequence=%d, epoch %d→%d, "
