@@ -63,7 +63,7 @@ public final class TargetMigrationTargetApplied {
         Objects.requireNonNull(entry);
         final var guard = Objects.requireNonNull(originalDomainProtection);
         guard.run();
-        TargetMigrationStore.requireIdentity(target.metadata(), plan);
+        target.requireMigrationIdentity(plan);
         final var prior = Objects.requireNonNull(old.store().appliedShardLogPosition());
         final var read = target.readWithBudget(budget, () -> {
             guard.run();
@@ -75,6 +75,7 @@ public final class TargetMigrationTargetApplied {
                     || target.appliedShardLogPosition().compareTo(entry.position()) < 0) {
                 throw new IllegalStateException("shadow progression lacks actual same-plan Target A/frontier");
             }
+            target.requireMigrationIdentity(root);
             final byte[] positionKey = Bytes.concat(
                     new byte[] {TargetKeyCodec.RESULT_POSITION_TAG, TargetKeyCodec.KEY_FORMAT},
                     entry.position().canonicalBytes());

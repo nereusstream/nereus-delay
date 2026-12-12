@@ -106,6 +106,11 @@ public final class TargetMigrationAssignmentReceipt {
 
     public void requireNative(StoreMetadata metadata, TargetMigrationRoot actual) {
         TargetMigrationStore.requireIdentity(metadata, plan);
+        requireRoot(actual);
+    }
+
+    /** Compares the immutable Source A only. This does not authenticate a Store or a recovery installation. */
+    public void requireRoot(TargetMigrationRoot actual) {
         if (actual == null
                 || !actual.activated()
                 || !actual.plan().equals(plan)

@@ -38,6 +38,7 @@ public final class OxiaSyncWorkerAssignmentBackend implements WorkerAssignmentAu
     private final RecordClient client;
     private final String keyPrefix;
     private final Runnable sessionCheck;
+    private final OxiaSyncOwnerLeaseBackend.ClientHandle session;
 
     /** Creates an unsessioned backend for deterministic tests or an external controller. */
     public OxiaSyncWorkerAssignmentBackend(final SyncOxiaClient client, final String keyPrefix) {
@@ -50,7 +51,8 @@ public final class OxiaSyncWorkerAssignmentBackend implements WorkerAssignmentAu
         this(
                 new SyncRecordClient(Objects.requireNonNull(handle, "handle").client()),
                 keyPrefix,
-                handle.backend()::assertConnectedSession);
+                handle.backend()::assertConnectedSession,
+                handle);
     }
 
     /** Package-private constructor used by deterministic CAS tests. */
@@ -60,10 +62,19 @@ public final class OxiaSyncWorkerAssignmentBackend implements WorkerAssignmentAu
 
     /** Package-private constructor used to exercise the session fence. */
     OxiaSyncWorkerAssignmentBackend(final RecordClient client, final String keyPrefix, final Runnable sessionCheck) {
+        this(client, keyPrefix, sessionCheck, null);
+    }
+
+    private OxiaSyncWorkerAssignmentBackend(
+            RecordClient client,
+            String keyPrefix,
+            Runnable sessionCheck,
+            OxiaSyncOwnerLeaseBackend.ClientHandle session) {
         this.client = new SessionBoundRecordClient(
                 Objects.requireNonNull(client, "client"), Objects.requireNonNull(sessionCheck, "sessionCheck"));
         this.keyPrefix = canonicalKeyPrefix(keyPrefix);
         this.sessionCheck = sessionCheck;
+        this.session = session;
     }
 
     @Override
@@ -129,6 +140,23 @@ public final class OxiaSyncWorkerAssignmentBackend implements WorkerAssignmentAu
         requireSession();
         final Stored current = read(assignmentKey(shardId), shardId);
         return current == null ? Optional.empty() : Optional.of(current.publication());
+    }
+
+    /** Re-read the durable assignment using the very same managed SDK that owns the recovery Catalog. */
+    public Publication requireMigrationAssignment(OxiaSyncOwnerLeaseBackend owner, Publication expected) {
+        if (session == null || session.backend() != owner) {
+            throw new IllegalStateException("migration assignment requires the original Catalog SDK owner");
+        }
+        // ClientHandle is publicly constructible, so identity of its backend alone does not attest its client.
+        owner.requireOriginalStorageNamespaceBinding(session.client());
+        final var shard = expected.assignment().sourceAssignment().shardId();
+        final var actual = read(assignmentKey(shard), shard, true);
+        if (actual == null
+                || actual.publication().migration() == null
+                || !actual.publication().sameIdentity(expected)) {
+            throw new IllegalStateException("migration recovery lost its exact adopted Worker assignment");
+        }
+        return actual.publication();
     }
 
     @Override
@@ -250,6 +278,10 @@ public final class OxiaSyncWorkerAssignmentBackend implements WorkerAssignmentAu
     }
 
     private Stored read(final String key, final ShardId shardId) {
+        return read(key, shardId, false);
+    }
+
+    private Stored read(String key, ShardId shardId, boolean requirePersistent) {
         requireSession();
         final GetResult result = client.get(key);
         if (result == null) {
@@ -257,6 +289,12 @@ public final class OxiaSyncWorkerAssignmentBackend implements WorkerAssignmentAu
         }
         if (!key.equals(result.key()) || result.value() == null || result.version() == null) {
             throw new IllegalStateException("Oxia Worker assignment response has an invalid record identity");
+        }
+        if (requirePersistent
+                && (result.version().versionId() < 0
+                        || result.version().sessionId().isPresent()
+                        || result.version().clientIdentifier().isPresent())) {
+            throw new IllegalStateException("migration recovery requires a persistent Worker assignment");
         }
         final Decoded decoded;
         try {

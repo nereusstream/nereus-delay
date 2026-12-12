@@ -1,5 +1,8 @@
 package com.nereusstream.delay.store;
 
+import com.nereusstream.delay.ownership.OwnerLease;
+import com.nereusstream.delay.ownership.OxiaSyncWorkerAssignmentBackend;
+import com.nereusstream.delay.ownership.WorkerAssignmentAuthority;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CompatibleControlSnapshot;
 import com.nereusstream.delay.protocol.EvidenceCursor;
@@ -12,6 +15,10 @@ import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
 import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.SourcePositionCodec;
+import com.nereusstream.delay.protocol.TargetCheckpointInstallIntent;
+import com.nereusstream.delay.protocol.TargetMigrationPlan;
+import com.nereusstream.delay.protocol.TargetMigrationRoot;
+import com.nereusstream.delay.runtime.TargetMigrationStore;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -104,6 +111,9 @@ public final class ShardStore implements AutoCloseable {
     private volatile boolean closeStarted;
 
     private TargetShardInstall targetInstall;
+    private TargetCheckpointInstallIntent publishedInstall;
+    private MigrationRecovery migrationRecovery;
+    private boolean checkingMigrationRecovery;
     private boolean inspectionOnly;
 
     private boolean defaultColumnFamilyClosed;
@@ -277,14 +287,18 @@ public final class ShardStore implements AutoCloseable {
             if (Files.isSymbolicLink(root.resolve("install-intents"))) {
                 throw new IOException("Target install intent directory must not be a symbolic link");
             }
+            TargetCheckpointInstallIntent install = null;
             if (!fresh
                     && Files.exists(
                             root.resolve("install-intents").resolve(storeUuidFromPath(db) + ".intent"),
-                            LinkOption.NOFOLLOW_LINKS)
-                    && !exclusion.read(storeUuidFromPath(db)).published()) {
-                throw new IOException("Target ACTIVE publication still requires protected install completion");
+                            LinkOption.NOFOLLOW_LINKS)) {
+                install = exclusion.read(storeUuidFromPath(db));
+                if (!install.published()) {
+                    throw new IOException("Target ACTIVE publication still requires protected install completion");
+                }
             }
             opened = openAtPath(config, shardId, db, resources, null, true, true, 2);
+            opened.publishedInstall = install;
             if (!migration) {
                 com.nereusstream.delay.runtime.TargetMigrationStore.requireServiceable(opened);
             }
@@ -1196,6 +1210,7 @@ public final class ShardStore implements AutoCloseable {
                 target.protection().run();
                 validateRecoveryPin(shardId, manifest, catalog, pin);
                 targetExclusion.markPublished(installIntent);
+                installed.publishedInstall = installIntent.asPublished();
                 installed.targetInstall = targetExclusion;
                 targetExclusion = null;
             }
@@ -1509,6 +1524,7 @@ public final class ShardStore implements AutoCloseable {
             }
             guard.run();
             exclusion.markPublished(intent);
+            installed.publishedInstall = intent.asPublished();
             installed.targetInstall = exclusion;
             exclusion = null;
             return installed;
@@ -3386,6 +3402,157 @@ public final class ShardStore implements AutoCloseable {
         return recoveryMetadata;
     }
 
+    // Neither the local install intent nor mutable recovery metadata establishes a successor by itself.
+    // This identity belongs to one open Store and is never serialized.
+    private record MigrationRecovery(
+            WorkerAssignmentAuthority.Publication publication,
+            TargetMigrationRoot root,
+            RecoveryCandidateRef base,
+            long ownerEpoch) {}
+
+    /** Re-establishes identity only. The caller retains live Owner, replay, ledger and history obligations. */
+    public void bindMigrationRecovery(
+            OxiaSyncCheckpointPublicationBackend catalog,
+            OxiaSyncWorkerAssignmentBackend assignments,
+            WorkerAssignmentAuthority.Publication publication,
+            OwnerLease lease,
+            RecoveryPin pin,
+            LongSupplier clock,
+            Runnable protection,
+            BoundedReadBudget budget) {
+        if (Thread.holdsLock(this)) {
+            throw new IllegalStateException("migration recovery authorities must run outside the Store lock");
+        }
+        final ReadView view;
+        final TargetShardInstall exclusion;
+        final RecoveryCandidateRef base;
+        synchronized (this) {
+            if (checkingMigrationRecovery) {
+                throw new IllegalStateException("another migration recovery check is active");
+            }
+            migrationRecovery = null;
+            view = captureReadView();
+            exclusion = targetInstall;
+            base = recoveryMetadata.lineageBase();
+            if (exclusion == null || publishedInstall == null || base == null) {
+                throw new IllegalStateException("migration recovery requires an actual published Target installation");
+            }
+            checkingMigrationRecovery = true;
+        }
+        try {
+            protection.run();
+            final var receipt = Objects.requireNonNull(publication.migration(), "adopted migration assignment");
+            final var plan = receipt.plan();
+            requirePublishedInstall(exclusion);
+            final var cut = Objects.requireNonNull(
+                    TargetMigrationStore.readNativeCut(this, budget), "installed migration root");
+            final var root = cut.root();
+            receipt.requireRoot(root);
+            final long started = clock.getAsLong();
+            final var version = catalog.requireMigrationRecovery(
+                    publishedInstall, base, pin, assignments, publication, lease, started, cut.frontier());
+            final var attempt = TargetMigrationStore.readAttemptNative(this, plan, budget);
+            if (attempt == null
+                    || !Arrays.equals(
+                            attempt.input().encodeFrame(), root.activation().encodeFrame())) {
+                throw new IllegalStateException("installed migration lacks its original durable activation request");
+            }
+            requirePublishedInstall(exclusion);
+            if (!version.equals(catalog.requireMigrationRecovery(
+                    publishedInstall, base, pin, assignments, publication, lease, clock.getAsLong(), cut.frontier()))) {
+                throw new IllegalStateException("migration Catalog or Pin changed during Store recovery");
+            }
+            protection.run();
+            synchronized (this) {
+                requireReadView(view);
+                final var checked = new MigrationRecovery(publication, root, base, lease.ownerEpoch());
+                if (exclusion != targetInstall
+                        || !matchesInstallation(checked)
+                        || !Arrays.equals(metadata.dbIdentity(), plan.newDbIdentity())
+                        || metadata.storeFormatVersion() != plan.newFormat()
+                        || !metadata.shardId().equals(plan.scope().shard())
+                        || !Arrays.equals(publishedInstall.targetIncarnation(), metadata.storeIncarnation())
+                        || !Arrays.equals(publishedInstall.dbIdentity(), metadata.dbIdentity())
+                        || !publishedInstall.origin().shard().shardId().equals(shardId)
+                        || Arrays.equals(metadata.storeIncarnation(), plan.newStore())) {
+                    throw new IllegalStateException("migration installation differs from the current Store/base");
+                }
+                final long now = clock.getAsLong();
+                if (now < started || !lease.validAt(now)) {
+                    throw new IllegalStateException("migration recovery lost its local Owner deadline");
+                }
+                if (!budget.beforeTimedWork()) {
+                    throw budget.incomplete();
+                }
+                migrationRecovery = checked;
+            }
+        } finally {
+            synchronized (this) {
+                checkingMigrationRecovery = false;
+            }
+        }
+    }
+
+    private void requirePublishedInstall(TargetShardInstall exclusion) {
+        try {
+            if (!dbPath.equals(
+                            existingActiveDbPath(dbPath.getParent().getParent().getParent()))
+                    || !publishedInstall.published()
+                    || !Arrays.equals(
+                            publishedInstall.canonicalBytes(),
+                            exclusion.read(metadata.storeIncarnationUuid()).canonicalBytes())) {
+                throw new IllegalStateException("active Target installation changed");
+            }
+        } catch (IOException failure) {
+            throw new IllegalStateException("unable to verify active Target installation", failure);
+        }
+    }
+
+    private boolean matchesInstallation(MigrationRecovery checked) {
+        final var state = recoveryMetadata.installState();
+        final var base = checked.base();
+        return state != null
+                && (state.phase() == RecoveryInstallPhase.INSTALLED || state.phase() == RecoveryInstallPhase.OPEN)
+                && base.kind() == com.nereusstream.delay.protocol.RecoveryCandidateKind.LOCAL_STORE
+                && base.equals(recoveryMetadata.lineageBase())
+                && Arrays.equals(metadata.storeIncarnation(), base.storeIncarnation())
+                && Arrays.equals(state.storeIncarnation(), base.storeIncarnation())
+                && Arrays.equals(state.checkpointId(), base.checkpointId())
+                && Long.compareUnsigned(runtimeMetadata.lastOpenedOwnerEpoch(), checked.ownerEpoch()) <= 0;
+    }
+
+    /** Local comparison only. The original Store still has to match the exact signed migration plan. */
+    public synchronized void requireMigrationIdentity(TargetMigrationPlan plan) {
+        ensureOpen();
+        if (migrationRecovery == null) {
+            TargetMigrationStore.requireIdentity(metadata, plan);
+        } else if (!migrationRecovery.root().plan().equals(plan)) {
+            throw new IllegalArgumentException("installed Store belongs to another migration plan");
+        }
+    }
+
+    public synchronized void requireMigrationIdentity(TargetMigrationRoot root) {
+        ensureOpen();
+        if (migrationRecovery == null) {
+            TargetMigrationStore.requireIdentity(metadata, root.plan());
+        } else if (!migrationRecovery.root().equals(root)) {
+            throw new IllegalStateException("installed Store changed its adopted migration root");
+        }
+    }
+
+    /** Consumes only the binding obtained for this particular open Store and original publication. */
+    public synchronized void requireMigrationAdoption(
+            WorkerAssignmentAuthority.Publication publication, TargetMigrationRoot root) {
+        ensureOpen();
+        if (migrationRecovery == null) {
+            publication.requireMigration(metadata, root);
+        } else if (root == null || !migrationRecovery.publication().sameIdentity(publication)) {
+            throw new IllegalStateException("installed Store lost its original migration assignment");
+        } else {
+            requireMigrationIdentity(root);
+        }
+    }
+
     /** Returns the last complete compatible control snapshot persisted in this shard DB. */
     public synchronized CompatibleControlSnapshot controlSnapshot() {
         return controlSnapshot;
@@ -4072,6 +4239,12 @@ public final class ShardStore implements AutoCloseable {
             if (pending.recoveryMetadata != null) {
                 recoveryMetadata = pending.recoveryMetadata;
             }
+            if (migrationRecovery != null
+                    && (pending.changedMigrationIdentity
+                            || (ownerEpochChanged || pending.recoveryMetadata != null)
+                                    && !matchesInstallation(migrationRecovery))) {
+                migrationRecovery = null;
+            }
             if (pending.controlSnapshot != null) {
                 controlSnapshot = pending.controlSnapshot;
             }
@@ -4493,6 +4666,7 @@ public final class ShardStore implements AutoCloseable {
         if (closed.get()) {
             return;
         }
+        migrationRecovery = null;
         Throwable closeFailure = null;
         if (!cleanCloseAttempted) {
             cleanCloseAttempted = true;
@@ -4783,6 +4957,7 @@ public final class ShardStore implements AutoCloseable {
         private final CompatibleControlSnapshot currentControlSnapshot;
         private StoreRuntimeMetadata runtimeMetadata;
         private StoreRecoveryMetadata recoveryMetadata;
+        private boolean changedMigrationIdentity;
         private CompatibleControlSnapshot controlSnapshot;
         private long closedIngressDeadlineThrough;
 
@@ -4813,6 +4988,11 @@ public final class ShardStore implements AutoCloseable {
 
         public void put(final ColumnFamily family, final byte[] key, final byte[] value) throws RocksDBException {
             batch.put(handle(family), key, value);
+            changedMigrationIdentity |= owner.migrationRecovery != null
+                    && family == ColumnFamily.META
+                    && key.length > 0
+                    && (key[0] == TargetKeyCodec.MIGRATION_ROOT_TAG
+                            || key[0] == TargetKeyCodec.MIGRATION_ACTIVATION_ATTEMPT_TAG);
             if (family == ColumnFamily.META && key.length >= 2 && key[1] == 1) {
                 if (key[0] == 3) {
                     owner.quotaPreparedPutBytes += (long) key.length + value.length;
@@ -4964,6 +5144,11 @@ public final class ShardStore implements AutoCloseable {
 
         public void delete(final ColumnFamily family, final byte[] key) throws RocksDBException {
             batch.delete(handle(family), key);
+            changedMigrationIdentity |= owner.migrationRecovery != null
+                    && family == ColumnFamily.META
+                    && key.length > 0
+                    && (key[0] == TargetKeyCodec.MIGRATION_ROOT_TAG
+                            || key[0] == TargetKeyCodec.MIGRATION_ACTIVATION_ATTEMPT_TAG);
         }
 
         private ColumnFamilyHandle handle(final ColumnFamily family) {

@@ -351,7 +351,7 @@ public final class TargetMigrationProcessDriver {
             throw new IllegalStateException(
                     "normal migration recovery requires its exact actual activated Native root");
         }
-        TargetMigrationStore.requireIdentity(actual.metadata(), root.plan());
+        actual.requireMigrationIdentity(root);
         target = actual;
         recoveredRoot = root;
         plan = root.plan();

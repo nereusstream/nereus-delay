@@ -4043,6 +4043,26 @@ public final class TargetWorkerSourceStartup {
     /** Native A and its exact adopted assignment are both required on reopen, restore and successor-reader paths. */
     private void requireMigrationAdoption() {
         final var actual = Objects.requireNonNull(store, "original opened Source Store");
+        final var receipt = publication.migration();
+        if (receipt != null
+                && !Arrays.equals(receipt.plan().newStore(), actual.metadata().storeIncarnation())) {
+            if (!(checkpointCatalog
+                            instanceof com.nereusstream.delay.store.OxiaSyncCheckpointPublicationBackend catalog)
+                    || checkpointPin == null
+                    || checkpointPinReleased) {
+                throw new IllegalStateException(
+                        "restored migration requires its original managed Catalog and current recovery Pin");
+            }
+            actual.bindMigrationRecovery(
+                    catalog,
+                    graph.oxia().providers().assignments(),
+                    publication,
+                    lease,
+                    checkpointPin,
+                    owner.clock(),
+                    this::requireCurrent,
+                    graph.config().checkpoint().newReadBudget(nanos));
+        }
         final var budget = new com.nereusstream.delay.store.BoundedReadBudget(
                 2, content.maximumBytes(), content.lookupTimeout().toNanos(), nanos);
         actual.readWithBudget(budget, () -> {
@@ -4054,7 +4074,7 @@ public final class TargetWorkerSourceStartup {
                             com.nereusstream.delay.store.TargetValueEnvelope.decode(
                                             raw, com.nereusstream.delay.protocol.TargetMigrationRoot.VALUE_TYPE)
                                     .payload());
-            publication.requireMigration(actual.metadata(), root);
+            actual.requireMigrationAdoption(publication, root);
             process.bindMigrationRoot(this, actual, root);
             return Boolean.TRUE;
         });

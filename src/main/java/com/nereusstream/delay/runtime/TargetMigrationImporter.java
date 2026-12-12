@@ -429,10 +429,10 @@ public final class TargetMigrationImporter {
         return new TargetMigrationImporter(store, plan, root, limits, held);
     }
 
-    /** Reuses only the same exact partially built candidate after a crash; it does not infer completeness. */
+    /** Resumes the original build or its authenticated post-A recovery. Completeness is verified separately. */
     public static TargetMigrationImporter resume(
             ShardStore store, TargetMigrationPlan plan, Limits limits, Held held, BoundedReadBudget budget) {
-        TargetMigrationStore.requireIdentity(store.metadata(), plan);
+        store.requireMigrationIdentity(plan);
         held.requireExternalCurrent(plan, store.metadata());
         final var read = store.readWithBudget(budget, () -> {
             held.requireLocalCurrent();
@@ -444,6 +444,7 @@ public final class TargetMigrationImporter {
             if (!marker.plan().equals(plan)) {
                 throw new IllegalStateException("resume changed original plan");
             }
+            store.requireMigrationIdentity(marker);
             return marker.owner();
         });
         return new TargetMigrationImporter(store, plan, read.value(), limits, held);

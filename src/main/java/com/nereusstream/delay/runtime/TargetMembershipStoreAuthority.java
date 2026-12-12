@@ -53,9 +53,8 @@ public final class TargetMembershipStoreAuthority {
         final var root = TargetMigrationStore.requireActivated(
                 view, List.of(), shardScope, lineage, reader.aggregate().mutation());
         final var plan = root.plan();
-        if (!Arrays.equals(binding.migrationPlanDigest(), plan.digest())
-                || !Arrays.equals(reader.metadata().storeIncarnation(), plan.newStore())
-                || !Arrays.equals(reader.metadata().dbIdentity(), plan.newDbIdentity())) {
+        reader.requireMigrationIdentity(root);
+        if (!Arrays.equals(binding.migrationPlanDigest(), plan.digest())) {
             throw new IllegalStateException("imported binding changed actual activated Store/plan identity");
         }
         final byte[] bindingKey = binding.encodedKey();

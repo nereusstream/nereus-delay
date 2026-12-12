@@ -741,12 +741,12 @@ public final class TargetMigrationArchiveStore {
     public static TargetMigrationArchiveState peekTakeover(
             ShardStore store, TargetMigrationPlan plan, BoundedReadBudget budget) {
         final var image = store.readWithBudget(budget, () -> {
-            TargetMigrationStore.requireIdentity(store.metadata(), plan);
             final var root = Objects.requireNonNull(TargetMigrationStore.decodeRoot(store.get(
                     ColumnFamily.META, TargetMigrationRoot.keyFor(plan.scope().shard()))));
             if (!root.plan().equals(plan)) {
                 throw new IllegalStateException("takeover preview changed original root");
             }
+            store.requireMigrationIdentity(root);
             final var head =
                     decodeState(store.get(ColumnFamily.META, TargetMigrationArchiveState.headKey(plan.migrationId())));
             if (head == null || !head.taken()) {

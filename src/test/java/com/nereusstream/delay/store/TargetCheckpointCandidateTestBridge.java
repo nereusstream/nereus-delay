@@ -1,6 +1,9 @@
 package com.nereusstream.delay.store;
 
+import com.nereusstream.delay.ownership.OwnerLease;
+import com.nereusstream.delay.ownership.OxiaOwnerLeaseStore;
 import com.nereusstream.delay.ownership.OxiaSyncOwnerLeaseBackend;
+import com.nereusstream.delay.ownership.SourceAssignment;
 import com.nereusstream.delay.ownership.TargetWorkerOxiaClientOwner;
 import com.nereusstream.delay.protocol.ProfileRef;
 import com.nereusstream.delay.protocol.RecoveryPin;
@@ -270,6 +273,15 @@ public final class TargetCheckpointCandidateTestBridge {
     public static <T> T withManagedClient(
             SharedRocksDbResources resources, Runnable current, Function<OxiaSyncOwnerLeaseBackend.ClientHandle, T> use)
             throws Exception {
+        return withManagedClient(resources, "target-lease-" + UUID.randomUUID(), current, use);
+    }
+
+    public static <T> T withManagedClient(
+            SharedRocksDbResources resources,
+            String leasePrefix,
+            Runnable current,
+            Function<OxiaSyncOwnerLeaseBackend.ClientHandle, T> use)
+            throws Exception {
         final String endpoint = System.getenv("NEREUS_DELAY_OXIA_ENDPOINT");
         if (endpoint == null || endpoint.isBlank()) {
             throw new IllegalStateException("managed Target publication requires an actual Oxia endpoint");
@@ -299,7 +311,7 @@ public final class TargetCheckpointCandidateTestBridge {
                 org.junit.jupiter.api.Assertions.assertEquals(
                         before.activeAllocations() + 1,
                         resources.nativeResourceLedger().snapshot().activeAllocations());
-                return use.apply(OxiaSyncOwnerLeaseBackend.fromOwnedClient(owner, opening));
+                return use.apply(OxiaSyncOwnerLeaseBackend.fromOwnedClient(owner, leasePrefix));
             } catch (TargetWorkerOxiaClientOwner.OpenFailure failure) {
                 owner = failure.owner();
                 throw failure;
@@ -497,22 +509,8 @@ public final class TargetCheckpointCandidateTestBridge {
                     : new com.nereusstream.delay.ownership.OxiaOwnerLeaseStore(nativeSession.backend());
             final byte[] recoverySession =
                     nativeSession == null ? manifest.manifestSha256() : nativeSession.sessionIdentity();
-            com.nereusstream.delay.ownership.OwnerLease acquiring;
-            do {
-                acquiring = leases.acquire(
-                                assignment,
-                                "published-target-recovery",
-                                recoverySession,
-                                System.currentTimeMillis(),
-                                60_000)
-                        .orElseThrow();
-                if (Long.compareUnsigned(
-                                acquiring.ownerEpoch(), manifest.createdBy().ownerEpoch())
-                        > 0) {
-                    break;
-                }
-                org.junit.jupiter.api.Assertions.assertTrue(leases.release(acquiring));
-            } while (true);
+            final var acquiring = acquireRestoreLease(
+                    leases, assignment, recoverySession, manifest.createdBy().ownerEpoch());
             // This is a test-authorized Floor, not authority to release any UNKNOWN reserve or production protection.
             final var floor = authority.advanceFloor(manifest.checkpointId(), 2, manifest.evidenceCursors());
             final var candidate = new com.nereusstream.delay.protocol.RecoveryCandidateRef(
@@ -574,20 +572,13 @@ public final class TargetCheckpointCandidateTestBridge {
                 final var restoreRegistry = restorationWorkClasses();
                 final var restore = new CheckpointRestoreCoordinator(
                         restoreConfig, manifest.shardId(), restoreResources, downloader, authority, limits);
-                final var handoff = new CheckpointRestoreWorkClassExecutor(restoreRegistry, restore);
-                final var attempt = handoff.submit(new CheckpointRestoreWorkClassExecutor.RestoreRequest(
+                try (var installed = installTarget(
+                        restoreRegistry,
+                        restore,
                         new CheckpointDownloadRequest(
                                 manifest, published.uploadIntent().publishedManifest()),
                         pin,
-                        image.restoreAuthentication(
-                                new BoundedReadBudget(8192, 64L << 20, 60_000_000_000L, System::nanoTime))));
-                restoreRegistry.runTurn(new com.nereusstream.delay.scheduler.SchedulerBudget(
-                        1, attempt.task().bytes(), 1_000_000));
-                final var result = attempt.outcome().orElseThrow();
-                if (result.failure() != null) {
-                    throw new AssertionError("published Target restore failed", result.failure());
-                }
-                try (var installed = result.restored()) {
+                        image)) {
                     org.junit.jupiter.api.Assertions.assertNotEquals(
                             manifest.sourceStoreIncarnation(),
                             installed.metadata().storeIncarnationUuid());
@@ -788,7 +779,45 @@ public final class TargetCheckpointCandidateTestBridge {
             com.nereusstream.delay.ownership.SourceAssignment assignment,
             com.nereusstream.delay.scheduler.WorkClassExecutionRegistry workClasses) {}
 
-    private static com.nereusstream.delay.scheduler.WorkClassExecutionRegistry restorationWorkClasses() {
+    public static OwnerLease acquireRestoreLease(
+            OxiaOwnerLeaseStore leases, SourceAssignment assignment, byte[] recoverySession, long previousEpoch) {
+        while (true) {
+            final var acquiring = leases.acquire(
+                            assignment,
+                            "published-target-recovery",
+                            recoverySession,
+                            System.currentTimeMillis(),
+                            60_000)
+                    .orElseThrow();
+            if (Long.compareUnsigned(acquiring.ownerEpoch(), previousEpoch) > 0) {
+                return acquiring;
+            }
+            org.junit.jupiter.api.Assertions.assertTrue(leases.release(acquiring));
+        }
+    }
+
+    public static ShardStore installTarget(
+            WorkClassExecutionRegistry registry,
+            CheckpointRestoreCoordinator restore,
+            CheckpointDownloadRequest request,
+            RecoveryPin pin,
+            TargetCheckpointRootVerifier.AuthenticatedImage image) {
+        final var handoff = new CheckpointRestoreWorkClassExecutor(registry, restore);
+        final var attempt = handoff.submit(new CheckpointRestoreWorkClassExecutor.RestoreRequest(
+                request,
+                pin,
+                image.restoreAuthentication(
+                        new BoundedReadBudget(8192, 64L << 20, 60_000_000_000L, System::nanoTime))));
+        registry.runTurn(new com.nereusstream.delay.scheduler.SchedulerBudget(
+                1, attempt.task().bytes(), 1_000_000));
+        final var result = attempt.outcome().orElseThrow();
+        if (result.failure() != null) {
+            throw new AssertionError("published Target restore failed", result.failure());
+        }
+        return result.restored();
+    }
+
+    public static WorkClassExecutionRegistry restorationWorkClasses() {
         final var policies = new java.util.EnumMap<
                 com.nereusstream.delay.scheduler.WorkClass, com.nereusstream.delay.scheduler.WorkClassPolicy>(
                 com.nereusstream.delay.scheduler.WorkClass.class);

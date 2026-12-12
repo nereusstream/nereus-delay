@@ -1,17 +1,23 @@
 package com.nereusstream.delay.store;
 
+import com.nereusstream.delay.ownership.OwnerLease;
 import com.nereusstream.delay.ownership.OxiaSyncOwnerLeaseBackend;
+import com.nereusstream.delay.ownership.OxiaSyncWorkerAssignmentBackend;
+import com.nereusstream.delay.ownership.ShardLifecycleState;
+import com.nereusstream.delay.ownership.WorkerAssignmentAuthority;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalProtobuf;
 import com.nereusstream.delay.protocol.CheckpointResource;
 import com.nereusstream.delay.protocol.CheckpointUploadIntent;
 import com.nereusstream.delay.protocol.CheckpointUploadState;
 import com.nereusstream.delay.protocol.EvidenceCursor;
+import com.nereusstream.delay.protocol.RecoveryCandidateRef;
 import com.nereusstream.delay.protocol.RecoveryFloorRef;
 import com.nereusstream.delay.protocol.RecoveryPin;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
 import com.nereusstream.delay.protocol.SourcePosition;
+import com.nereusstream.delay.protocol.TargetCheckpointInstallIntent;
 import com.nereusstream.delay.protocol.TargetMigrationCatalogBarrierReceipt;
 import com.nereusstream.delay.protocol.TargetMigrationRetirementInventory;
 import com.nereusstream.delay.protocol.TargetMigrationRoot;
@@ -644,6 +650,61 @@ public final class OxiaSyncCheckpointPublicationBackend implements CheckpointAto
             throw new IllegalStateException("migration adopted Manifest changed");
         }
         catalog.validatePublishedRestoreCandidate(actual);
+    }
+
+    record MigrationVersions(long catalog, long pin) {}
+
+    /** The durable Catalog and the ephemeral Pin can change independently, including same-value Pin recreation. */
+    MigrationVersions requireMigrationRecovery(
+            TargetCheckpointInstallIntent install,
+            RecoveryCandidateRef base,
+            RecoveryPin pin,
+            OxiaSyncWorkerAssignmentBackend assignments,
+            WorkerAssignmentAuthority.Publication expected,
+            OwnerLease lease,
+            long now,
+            com.nereusstream.delay.protocol.TargetQuotaMutation frontier) {
+        final var namespace = migrationNamespace();
+        final var current = assignments.requireMigrationAssignment(originalManagedOwner, expected);
+        final var receipt = current.migration();
+        final var source = current.assignment().sourceAssignment();
+        source.activationBarrier().validatePosition(receipt.activation().source());
+        final var stored = readPersistentState();
+        final var state = stored.state();
+        if (!Arrays.equals(namespace, receipt.catalogNamespace())
+                || state.migration() == null
+                || !Arrays.equals(state.migration().canonicalBytes(), receipt.canonicalBytes())) {
+            throw new IllegalStateException("migration recovery lost its exact original Catalog adoption");
+        }
+        requirePinAdmission(state, pin);
+        requireDomainOpen(state, base.recoveryLineageId(), install.targetIncarnation());
+        final var retired = new HashSet<String>();
+        for (var retirement : state.retirements()) {
+            retired.add(Bytes.hex(retirement.store()));
+        }
+        RecoveryCatalog.fromSnapshot(state.catalog())
+                .requireMigrationRecovery(receipt, install, base, pin, frontier, retired);
+
+        final var observed = originalManagedOwner
+                .current(source.shardId())
+                .orElseThrow(() -> new IllegalStateException("migration recovery lost the original Owner Lease"));
+        final var active = pinStore.currentRecord();
+        if (!observed.sameIdentity(lease)
+                || !observed.validAt(now)
+                || observed.state() == ShardLifecycleState.UNASSIGNED
+                || observed.state() == ShardLifecycleState.FENCED
+                || observed.state() == ShardLifecycleState.FAILED
+                || !Arrays.equals(source.assignmentId(), observed.sourceAssignmentId())
+                || source.assignmentEpoch() != observed.sourceAssignmentEpoch()
+                || !observed.matchesTargetPublishOwner(pin.owner())
+                || !Arrays.equals(observed.sessionIdentity(), originalManagedOwner.connectedSessionIdentity())
+                || !Arrays.equals(observed.sessionIdentity(), pin.oxiaSessionIdentityDigest())
+                || active == null
+                || active.version().versionId() < 0
+                || !pin.equals(active.pin())) {
+            throw new IllegalStateException("migration recovery lost its Owner, assignment, session or active Pin");
+        }
+        return new MigrationVersions(stored.versionId(), active.version().versionId());
     }
 
     /** Reads the exact already-published immutable pair; it creates no Pin or restoration authority. */
@@ -1990,6 +2051,10 @@ public final class OxiaSyncCheckpointPublicationBackend implements CheckpointAto
         if (!reads.beforeRead() || !reads.tryCharge(Bytes.utf8(recordKey).length, MAX_STATE_BYTES)) {
             throw reads.incomplete();
         }
+        return readPersistentState();
+    }
+
+    private StoredState readPersistentState() {
         final var result = client.get(recordKey);
         if (result == null
                 || !recordKey.equals(result.key())

@@ -382,10 +382,7 @@ public final class TargetMigrationCompatibilityRuntime {
         }
         process.requireMigrationCompatibility(root, actual, actualStore);
         requireInputsCurrent(actualStore.metadata());
-        if (!Arrays.equals(actualStore.metadata().storeIncarnation(), plan.newStore())
-                || !Arrays.equals(actualStore.metadata().dbIdentity(), plan.newDbIdentity())) {
-            throw new IllegalArgumentException("compatibility runtime changed actual new Store identity");
-        }
+        actualStore.requireMigrationIdentity(plan);
         target = actualStore;
         targetMetadata = actualStore.metadata();
         runtime = Objects.requireNonNull(actual);
@@ -1104,9 +1101,12 @@ public final class TargetMigrationCompatibilityRuntime {
 
     /** Reuses original content protections while the live Source supplies its own new Owner admission. */
     private final class CompatibilityHeld implements TargetMigrationImporter.Held {
+        private final ShardStore bound = target;
+
         @Override
         public void requireExternalCurrent(TargetMigrationPlan exact, StoreMetadata metadata) {
-            if (!plan.equals(exact) || !Arrays.equals(metadata.storeIncarnation(), plan.newStore())) {
+            requireLocalCurrent();
+            if (!plan.equals(exact) || metadata != bound.metadata()) {
                 throw new IllegalStateException("compatibility import changed original plan/Store");
             }
             requireInputsCurrent(metadata);
@@ -1115,6 +1115,10 @@ public final class TargetMigrationCompatibilityRuntime {
         @Override
         public void requireLocalCurrent() {
             TargetMigrationCompatibilityRuntime.this.requireLocalCurrent();
+            if (bound != target) {
+                throw new IllegalStateException("compatibility import changed its opened Store");
+            }
+            bound.requireMigrationIdentity(plan);
         }
 
         @Override
@@ -1173,7 +1177,7 @@ public final class TargetMigrationCompatibilityRuntime {
                     || !Arrays.equals(
                             command.canonicalFrameDigest(), original.command().canonicalFrameDigest())
                     || !Arrays.equals(at.canonicalBytes(), original.position().canonicalBytes())
-                    || !Arrays.equals(reader.metadata().storeIncarnation(), owner.plan.newStore())
+                    || reader.metadata() != owner.targetMetadata
                     || (owner.takeover == null
                             ? owner.shadow.store().get(ColumnFamily.DEDUPE, KeyCodec.dedupeCommand(command.commandId()))
                                     != null
@@ -1194,6 +1198,7 @@ public final class TargetMigrationCompatibilityRuntime {
             if (!actual.plan().equals(owner.plan)) {
                 throw new IllegalStateException("Native old command changed actual migration root");
             }
+            reader.requireMigrationIdentity(actual);
             if (reader.get(ColumnFamily.META, TargetMigrationCustodyGuard.keyFor(command.delayMessageId())) != null
                     || !owner.converted.contains(command.delayMessageId())
                             && reader.get(ColumnFamily.ID, TargetKeyCodec.message(command.delayMessageId())) == null

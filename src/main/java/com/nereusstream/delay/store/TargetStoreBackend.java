@@ -462,6 +462,11 @@ public final class TargetStoreBackend {
             return store.metadata();
         }
 
+        public void requireMigrationIdentity(com.nereusstream.delay.protocol.TargetMigrationRoot root) {
+            requireActive();
+            store.requireMigrationIdentity(root);
+        }
+
         /** Complete bounded emptiness proof for first initialization, including unknown keys and the default CF. */
         public void requireUninitialized() {
             requireActive();

@@ -487,6 +487,14 @@ public final class TargetMigrationStore {
 
     /** Local Native fact only. The existing process/read root must retain Owner/Pin/history authority around it. */
     public static TargetMigrationRoot readNative(ShardStore store, BoundedReadBudget budget) {
+        final var cut = readNativeCut(store, budget);
+        return cut == null ? null : cut.root();
+    }
+
+    /** The exact live accounting frontier includes local changes at an otherwise unchanged Source position. */
+    public record NativeCut(TargetMigrationRoot root, TargetQuotaMutation frontier) {}
+
+    public static NativeCut readNativeCut(ShardStore store, BoundedReadBudget budget) {
         final var read = store.readWithBudget(budget, () -> {
             final var root = decodeRoot(store.get(ColumnFamily.META, TargetMigrationRoot.keyFor(store.shardId())));
             if (root == null) {
@@ -526,8 +534,10 @@ public final class TargetMigrationStore {
                 throw new IllegalStateException(
                         "migration Native root disagrees with actual Source accounting frontier");
             }
-            return requireActivated(
-                    view, List.of(), root.plan().scope(), root.plan().newLineage(), aggregate.mutation());
+            return new NativeCut(
+                    requireActivated(
+                            view, List.of(), root.plan().scope(), root.plan().newLineage(), aggregate.mutation()),
+                    aggregate.mutation());
         });
         return store.withReadView(read.view(), read::value);
     }
@@ -843,7 +853,6 @@ public final class TargetMigrationStore {
     public static TargetMigrationRoot requireMaintenance(
             ShardStore store, TargetMigrationPlan plan, TargetMigrationImporter.PreparedCandidate candidate) {
         candidate.requireStore(store);
-        requireIdentity(store.metadata(), plan);
         final var root = Objects.requireNonNull(
                 decodeRoot(store.get(
                         ColumnFamily.META,
@@ -852,6 +861,7 @@ public final class TargetMigrationStore {
         if (!root.plan().equals(plan) || !candidate.plan().equals(plan)) {
             throw new IllegalStateException("maintenance candidate changed exact original migration");
         }
+        store.requireMigrationIdentity(root);
         return root;
     }
 

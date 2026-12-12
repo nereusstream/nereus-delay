@@ -1,5 +1,6 @@
 package com.nereusstream.delay.store;
 
+import com.nereusstream.delay.ownership.TargetMigrationAssignmentReceipt;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CheckpointResource;
 import com.nereusstream.delay.protocol.CheckpointUploadIntent;
@@ -12,15 +13,18 @@ import com.nereusstream.delay.protocol.RecoveryPin;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
 import com.nereusstream.delay.protocol.SourcePosition;
+import com.nereusstream.delay.protocol.TargetCheckpointInstallIntent;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Deterministic local model of the checkpoint catalog. Production wiring
@@ -676,6 +680,98 @@ public final class RecoveryCatalog implements RecoveryCatalogAuthority {
         final int index = indexOf(ancestry, ancestor.checkpointId());
         if (index < 0 || !Bytes.constantTimeEquals(ancestry.get(index).manifestSha256(), ancestor.manifestSha256())) {
             throw new IllegalStateException("declared reclaim Floor is outside actual published ancestry");
+        }
+    }
+
+    /** Only the current base must still be restorable. Genesis and the original install may precede the Floor. */
+    synchronized void requireMigrationRecovery(
+            TargetMigrationAssignmentReceipt receipt,
+            TargetCheckpointInstallIntent install,
+            RecoveryCandidateRef base,
+            RecoveryPin pin,
+            com.nereusstream.delay.protocol.TargetQuotaMutation frontier,
+            Set<String> retiredStores) {
+        final var pinned = pin.candidate();
+        if (!install.published()
+                || base.kind() != RecoveryCandidateKind.LOCAL_STORE
+                || !Arrays.equals(base.storeIncarnation(), install.targetIncarnation())
+                || !Arrays.equals(pinned.recoveryLineageId(), base.recoveryLineageId())
+                || !Arrays.equals(pinned.checkpointId(), base.checkpointId())
+                || !Arrays.equals(pinned.manifestSha256(), base.manifestSha256())
+                || pinned.kind() == RecoveryCandidateKind.LOCAL_STORE && !pinned.equals(base)) {
+            throw new IllegalStateException("migration recovery lost its installed Store/base or exact current Pin");
+        }
+        // Validate the historical pin as a projection only. Its current successor is checked against the SDK.
+        if (!pin.equals(install.origin())) {
+            validatePinProjection(install.origin());
+        }
+        validatePinProjection(pin);
+        final var chain = fullAncestry(base.checkpointId());
+        if (typedFloorRef == null
+                || Long.compareUnsigned(pin.observedCatalogGeneration(), typedFloorRef.catalogGeneration()) > 0
+                || indexOf(chain, typedFloorRef.checkpointId()) < 0) {
+            throw new IllegalStateException("migration base is outside the current typed Recovery Floor");
+        }
+        final var genesis = chain.getFirst();
+        receipt.requireManifest(genesis);
+        if (initialization == null
+                || !Arrays.equals(
+                        initialization.canonicalBytes(),
+                        CatalogInitialization.from(initialization.pending(), genesis)
+                                .canonicalBytes())
+                || !coversPosition(
+                        genesis.appliedShardLogPosition(), receipt.activation().source())) {
+            throw new IllegalStateException("migration recovery changed its original Catalog genesis or Source A");
+        }
+        final var origin = install.origin().candidate();
+        final int installedAt = indexOf(chain, origin.checkpointId());
+        if (installedAt < 0) {
+            throw new IllegalStateException("migration recovery base does not descend from the installed image");
+        }
+        final var image = chain.get(installedAt);
+        final var checkpoint = chain.getLast();
+        final var samePosition = frontier.source().equals(checkpoint.appliedShardLogPosition());
+        if (!Arrays.equals(install.sourceIncarnation(), uuidBytes(image.sourceStoreIncarnation()))
+                || !Arrays.equals(install.dbIdentity(), image.dbIdentity())
+                || !Arrays.equals(
+                        install.source().canonicalBytes(),
+                        image.appliedShardLogPosition().canonicalBytes())
+                || !coversPosition(frontier.source(), checkpoint.appliedShardLogPosition())
+                || (samePosition
+                        ? frontier.sequence() != checkpoint.shardMutationSequence()
+                                || checkpoint.targetLocalOrdinal() == null
+                                || Long.compareUnsigned(frontier.localOrdinal(), checkpoint.targetLocalOrdinal()) < 0
+                        : Long.compareUnsigned(frontier.sequence(), checkpoint.shardMutationSequence()) <= 0)) {
+            throw new IllegalStateException("migration install identity or live Store frontier changed");
+        }
+        // installSnapshot validated every parent hash, lineage generation, Source and mutation edge.
+        // A later local base must itself have been published by this installation from an already proven base.
+        final var local = new HashSet<String>();
+        local.add(key(origin.checkpointId()));
+        for (int i = 0; i < chain.size(); i++) {
+            final var manifest = chain.get(i);
+            final var id = key(manifest.checkpointId());
+            final var store = uuidBytes(manifest.sourceStoreIncarnation());
+            final var resource = manifestResources.get(id);
+            if (manifest.storeFormatVersion() != 2
+                    || !manifest.shardId().equals(genesis.shardId())
+                    || !Arrays.equals(manifest.dbIdentity(), install.dbIdentity())
+                    || !Arrays.equals(manifest.recoveryLineageId(), base.recoveryLineageId())
+                    || resource == null
+                    || resource.manifestLength() != manifest.canonicalJsonBytes().length
+                    || retiredStores.contains(Bytes.hex(store))) {
+                throw new IllegalStateException("migration recovery changed the published Target Store lineage");
+            }
+            if (Arrays.equals(store, install.targetIncarnation())) {
+                final var previous = manifest.restoredFromCheckpointId();
+                if (i <= installedAt || previous == null || !local.contains(key(previous))) {
+                    throw new IllegalStateException("migration successor checkpoint lost its original install base");
+                }
+                local.add(id);
+            }
+        }
+        if (!local.contains(key(base.checkpointId()))) {
+            throw new IllegalStateException("migration recovery base was published by a different Store");
         }
     }
 
