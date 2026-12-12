@@ -96,6 +96,7 @@ import com.nereusstream.delay.protocol.SelfRoutingId;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
 import com.nereusstream.delay.protocol.SourcePosition;
+import com.nereusstream.delay.protocol.SourcePositionCodec;
 import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
@@ -487,7 +488,9 @@ class LegacyCheckpointImageInspectorTest {
                                 bytes(32, 45),
                                 0,
                                 0));
-        final var physical = log instanceof OrdinaryLog ordinary ? ordinary.target() : null;
+        final var physical = log instanceof OrdinaryLog ordinary
+                ? ordinary.target()
+                : log instanceof SettlementLog retained ? retained.target() : null;
         final var destination = new ProfileSemanticEnvelope(
                 ProfileKind.DESTINATION,
                 Bytes.utf8("destination"),
@@ -546,9 +549,11 @@ class LegacyCheckpointImageInspectorTest {
             final var image = tempDir.resolve("pending-checkpoint");
             final var checkpointId = bytes(16, 21);
             final LegacyLargeSchedule large;
+            final LegacyCustodySettlement settlement;
             final CheckpointManifest manifest;
             try (var resources = new SharedRocksDbResources(config);
                     var store = ShardStore.open(config, shard, resources)) {
+                settlement = service == Service.RETAINED ? new LegacyCustodySettlement(store) : null;
                 large = LegacyLargeSchedule.prepare(
                         tempDir,
                         store,
@@ -567,7 +572,7 @@ class LegacyCheckpointImageInspectorTest {
                 large.requirePrepared(store);
                 if (committed) {
                     final var old = large.reopen(store);
-                    final var commitAt = nextPosition(original);
+                    final var commitAt = log == null ? nextPosition(original) : log.append(large.commit());
                     requireLegacyCommit(large, old, store, commitAt);
                     if (service == Service.OLD_RETRY) {
                         cut = commitAt;
@@ -582,12 +587,15 @@ class LegacyCheckpointImageInspectorTest {
                         publishing = LegacyPendingPublish.freeze(tempDir, large, store, old);
                         cut = publishing.at();
                     } else {
-                        cut = nextPosition(commitAt);
-                        canceled = cancelAt(cut, large.prepare().delayMessageId());
+                        canceled = cancelAt(
+                                log == null ? nextPosition(commitAt) : commitAt,
+                                large.prepare().delayMessageId());
+                        cut = log == null ? nextPosition(commitAt) : log.append(canceled);
                         final var result = old.apply(canceled, cut);
                         assertEquals(ApplyStatus.APPLIED, result.applyStatus());
                         assertEquals(StableCode.CANCELED, result.stableCode());
                         large.requireCanceled(store, canceled, cut);
+                        settlement.freeze(store, old, large, canceled, cut, (SettlementLog) log);
                         Files.write(
                                 image.resolveSibling("legacy-cancel.frame"),
                                 CommandCodec.encodeFrame(canceled),
@@ -619,7 +627,8 @@ class LegacyCheckpointImageInspectorTest {
                             large,
                             canceled,
                             publishing,
-                            drained),
+                            drained,
+                            settlement),
                     destination,
                     capability);
         }
@@ -705,7 +714,7 @@ class LegacyCheckpointImageInspectorTest {
                 external.add(new LegacyMigrationBundle.ExternalRecord(
                         "SOURCE",
                         large.commit().commandId().bytes(),
-                        pending.retainedAtC() ? nextPosition(pending.bindingSource()) : pending.cut(),
+                        pending.retainedAtC() ? pending.originalCommit() : pending.cut(),
                         CommandCodec.encodeFrame(large.commit())));
             }
             if (pending.canceled() != null) {
@@ -971,7 +980,10 @@ class LegacyCheckpointImageInspectorTest {
                         f.target().recoveryLineage(),
                         writer,
                         target.metadata(),
-                        Bytes.sha256(keys.history));
+                        Bytes.sha256(keys.history),
+                        pending.settlement() == null
+                                ? null
+                                : pending.settlement().closedDomain());
                 check = new PreparedImport(plan, recovered, held, f.target(), tempDir.resolve("prepared-c"));
                 final var importer = TargetMigrationImporter.begin(
                         target, plan, f.target().accounting(), limits, check, importBudget());
@@ -1076,7 +1088,7 @@ class LegacyCheckpointImageInspectorTest {
         }
         if (log != null || pending.large() != null) {
             // Only the protected inputs survive. Reconstruct C, its held accounting and the actual A from storage.
-            if (log != null) {
+            if (log != null && pending.settlement() == null) {
                 log.closeWriter();
             }
             recoverShadow(
@@ -1092,6 +1104,7 @@ class LegacyCheckpointImageInspectorTest {
                     pending.large(),
                     pending.publishing(),
                     pending.drained(),
+                    pending.settlement(),
                     serviceKind);
         }
         assertFileInventoriesEqual(originalFiles, CheckpointFileInventory.collect(pending.image()));
@@ -1108,6 +1121,18 @@ class LegacyCheckpointImageInspectorTest {
         void closeWriter();
 
         SourceReplayEntry fetch(long offset) throws Exception;
+    }
+
+    interface SettlementLog extends MigrationLog {
+        CanonicalTargetPartition target();
+
+        void requireUnusedTarget() throws Exception;
+
+        KafkaSourcePosition appendManagement(SystemMutation mutation, Runnable current) throws Exception;
+    }
+
+    static void settleRetained(Path directory, SettlementLog log) throws Exception {
+        migrateSchedule(directory, Service.RETAINED, log);
     }
 
     interface OrdinaryLog extends MigrationLog {
@@ -1163,6 +1188,7 @@ class LegacyCheckpointImageInspectorTest {
             LegacyLargeSchedule large,
             LegacyPendingPublish frozen,
             LegacyPendingPublish.Claimed drained,
+            LegacyCustodySettlement settlement,
             Service service)
             throws Exception {
         final var shard = large == null ? log.shard() : large.prepare().shardId();
@@ -1213,7 +1239,7 @@ class LegacyCheckpointImageInspectorTest {
                         Bytes.sha256(publishing.admission().canonicalEnvelope()),
                         plan.baseline().mutationDigest());
             } else if (canceled != null) {
-                assertEquals(nextPosition(nextPosition(schedule.position())), cut);
+                settlement.requireOriginal(large, canceled, cut, (SettlementLog) log);
                 assertArrayEquals(
                         canceled.canonicalFrameDigest(), plan.baseline().mutationDigest());
             } else if (committed) {
@@ -1241,7 +1267,8 @@ class LegacyCheckpointImageInspectorTest {
                     large,
                     canceled,
                     publishing,
-                    drained);
+                    drained,
+                    settlement);
             final var f = mappedSchedule(
                     pending, ProfileSemanticEnvelope.decode(destination), ProfileSemanticEnvelope.decode(capability));
             try (var held = new ScheduleHold(pending, f.mapping(), f.spec(), f.external(), bounds.maxRetainedBytes())) {
@@ -1334,18 +1361,28 @@ class LegacyCheckpointImageInspectorTest {
                         } else if (large != null) {
                             large.requirePrepared(copy.store());
                         }
-                        final var fence = large != null
-                                ? new SourceReplayMutation(
-                                        SystemMutation.decodeFrame(
-                                                Files.readAllBytes(image.resolveSibling("strict-prefix.frame"))),
-                                        nextPosition(cut),
-                                        null,
-                                        null)
-                                : (SourceReplayMutation) log.fetch(1);
+                        final var fence = settlement != null && log != null
+                                ? (SourceReplayMutation) log.fetch(4)
+                                : large != null
+                                        ? new SourceReplayMutation(
+                                                SystemMutation.decodeFrame(Files.readAllBytes(
+                                                        image.resolveSibling("strict-prefix.frame"))),
+                                                nextPosition(cut),
+                                                null,
+                                                null)
+                                        : (SourceReplayMutation) log.fetch(1);
                         entry = fence;
-                        activation = large != null
-                                ? new SourceReplayMutation(attempt.input(), nextPosition(entry.position()), null, null)
-                                : (SourceReplayMutation) log.fetch(2);
+                        activation = settlement != null && log != null
+                                ? (SourceReplayMutation) log.fetch(5)
+                                : large != null
+                                        ? new SourceReplayMutation(
+                                                attempt.input(), nextPosition(entry.position()), null, null)
+                                        : (SourceReplayMutation) log.fetch(2);
+                        if (settlement != null) {
+                            assertArrayEquals(
+                                    Files.readAllBytes(image.resolveSibling("strict-prefix.frame")),
+                                    fence.mutation().encodeFrame());
+                        }
                         final var outcome =
                                 old.applySystemMutation(fence.mutation(), fence.position(), keys.fence.getPublic());
                         assertEquals(StableCode.OK, outcome.stableCode());
@@ -1367,7 +1404,7 @@ class LegacyCheckpointImageInspectorTest {
                     assertArrayEquals(
                             attempt.input().encodeFrame(), activation.mutation().encodeFrame());
                     assertEquals(root.activatedAt().source(), activation.position());
-                    requireActivatedLedger(activated, check, prefix, bounds, files);
+                    final var atActivation = requireActivatedLedger(activated, check, prefix, bounds, files);
                     synchronizeShadow(activated, check, store, old, copy, activation, entry.position());
                     assertEquals(sequence, store.latestSequenceNumber());
                     System.out.println((log != null ? "Recovered K1" : "Recovered local large-payload")
@@ -1417,6 +1454,20 @@ class LegacyCheckpointImageInspectorTest {
                         assertEquals(
                                 MessageStatus.CANCELED,
                                 old.getMessage(command.delayMessageId()).status());
+                        settleCanceledGeneration(
+                                config,
+                                resources,
+                                store,
+                                copy,
+                                old,
+                                check,
+                                keys,
+                                activated,
+                                atActivation,
+                                (SettlementLog) log,
+                                limits,
+                                bounds,
+                                new LocalCompanionObjects(objects, manifest, "SETTLE"));
                     } else if (drained != null) {
                         drained.requireOwner(ShardLifecycleState.FENCED);
                         assertEquals(3, old.getMessage(command.delayMessageId()).stateVersion());
@@ -1438,6 +1489,314 @@ class LegacyCheckpointImageInspectorTest {
                 }
             }
         }
+    }
+
+    private static void settleCanceledGeneration(
+            ShardStoreConfig config,
+            SharedRocksDbResources resources,
+            ShardStore store,
+            ShardStore.LegacyCheckpointReplayCopy copy,
+            DelayShard old,
+            PreparedImport check,
+            LocalActivation keys,
+            TargetMigrationStore.Activated activated,
+            TargetCheckpointDependencies before,
+            SettlementLog log,
+            TargetMigrationImporter.Limits limits,
+            LegacyMigrationBundle.Limits bounds,
+            LocalCompanionObjects files)
+            throws Exception {
+        final var plan = check.plan;
+        final var pending = check.held.pending;
+        final var writer = pending.settlement();
+        final var prior = before.migrationGuard(pending.command().delayMessageId());
+        assertEquals(check.retained, prior);
+        if (log != null) {
+            log.requireUnusedTarget();
+        }
+        final var evidence = writer.seal(
+                plan,
+                prior,
+                check.sealed,
+                check.held,
+                bounds,
+                files,
+                pending.large(),
+                pending.canceled(),
+                copy.store());
+        final var request = evidence.proof().request();
+        final var atA = before.migrationRoot().activatedAt();
+        final long deadline = atA.source().brokerPersistenceTimeEpochMs() + 30_000;
+        final var issued = new TargetMigrationControlMutationFactory(1, keys.control.getPrivate(), 1, 1 << 20)
+                .prepare(
+                        Bytes.sha256(Bytes.utf8("settle-retained"), prior.digest()),
+                        request,
+                        keys.actor,
+                        op -> op.request().equals(request.operationRequest()),
+                        deadline,
+                        deadline);
+        assertEquals(
+                ControlTargetRegistrationAuthority.RegistrationResult.RECORDED,
+                keys.registry.register(issued.control()));
+        final var file = issued.mutation().encodeFrame();
+        final var registration = issued.control().canonicalBytes();
+        files.requireReserved(Math.addExact(file.length, registration.length), 2);
+        final var controlRef = new TargetMigrationObjectReference(
+                files.put(LegacyMigrationBundle.Section.CUSTODY, 1, false, registration));
+        final var frameRef =
+                new TargetMigrationObjectReference(files.put(LegacyMigrationBundle.Section.CUSTODY, 2, false, file));
+        final Runnable authenticate = () -> {
+            assertFalse(Thread.holdsLock(store));
+            writer.authenticate(
+                    evidence,
+                    plan,
+                    check.sealed,
+                    check.held,
+                    bounds,
+                    files,
+                    pending.large(),
+                    pending.canceled(),
+                    copy.store());
+            final var saved = restoreSettlement(keys, controlRef, frameRef, files, bounds);
+            assertArrayEquals(registration, saved.control().canonicalBytes());
+            assertArrayEquals(file, saved.mutation().encodeFrame());
+        };
+        authenticate.run();
+        final var exact = restoreSettlement(keys, controlRef, frameRef, files, bounds);
+        final var at = log == null
+                ? nextPosition(atA.source())
+                : log.appendManagement(exact.mutation(), check::requireLocalCurrent);
+        SourceReplaySuccessor.strictKafka().validate(atA.source(), at);
+        final var entry = log == null
+                ? new SourceReplayMutation(exact.mutation(), at, null, null)
+                : (SourceReplayMutation) log.fetch(6);
+        assertEquals(at, entry.position());
+        assertArrayEquals(file, entry.mutation().encodeFrame());
+        final var stamp = new TargetQuotaMutation(
+                TargetQuotaMutation.increment(atA.sequence()),
+                at,
+                Bytes.sha256(entry.mutation().canonicalEnvelope()));
+        final var authority = new TargetMigrationStore.Authority(
+                keys.registry,
+                (version, source) -> {
+                    assertEquals(1, version);
+                    assertEquals(at, source);
+                    return keys.control.getPublic();
+                },
+                keys.actor,
+                op -> op.request().equals(request.operationRequest()),
+                (prepared, input, source, original) -> {
+                    assertEquals(at, source);
+                    assertArrayEquals(registration, prepared.canonicalBytes());
+                    assertArrayEquals(file, input.encodeFrame());
+                    assertArrayEquals(request.canonicalBytes(), original.canonicalBytes());
+                    authenticate.run();
+                    return check::requireLocalCurrent;
+                });
+        final TargetMigrationCustodyGuard.SettlementAuthority terminal = (actual, proposed, charged) -> {
+            check.requireLocalCurrent();
+            assertEquals(stamp, charged);
+            evidence.requireLocal(actual, proposed, charged);
+        };
+        final var backend = activated.backend();
+        final long initial = store.latestSequenceNumber();
+        final long shadow = copy.store().latestSequenceNumber();
+        final var proof = files.root.resolve(
+                new String(request.noFutureProof().resource().objectKey(), java.nio.charset.StandardCharsets.UTF_8));
+        final var withheld = proof.resolveSibling("withheld");
+        Files.move(proof, withheld);
+        try {
+            final var failure = assertThrows(
+                    UncheckedIOException.class,
+                    () -> TargetMigrationStore.prepareSettlement(
+                            backend,
+                            plan.scope(),
+                            plan.newLineage(),
+                            limits,
+                            importBudget(),
+                            exact.control(),
+                            entry.mutation(),
+                            at,
+                            authority,
+                            terminal));
+            assertTrue(failure.getCause() instanceof java.nio.file.NoSuchFileException);
+            assertEquals(proof.toString(), ((java.nio.file.NoSuchFileException) failure.getCause()).getFile());
+        } finally {
+            Files.move(withheld, proof);
+        }
+        assertEquals(initial, store.latestSequenceNumber());
+        assertEquals(shadow, copy.store().latestSequenceNumber());
+        check.requireRetained(store);
+        assertEquals(atA.source(), store.appliedShardLogPosition());
+        final var prepared = TargetMigrationStore.prepareSettlement(
+                backend,
+                plan.scope(),
+                plan.newLineage(),
+                limits,
+                importBudget(),
+                exact.control(),
+                entry.mutation(),
+                at,
+                authority,
+                terminal);
+        final var result = TargetMigrationStore.commitSettlement(prepared, check.commits());
+        assertEquals(ApplyStatus.APPLIED, result.applyStatus());
+        assertEquals(StableCode.OK, result.stableCode());
+        final var applied =
+                TargetMigrationTargetApplied.read(copy, store, plan, entry, importBudget(), check::requireLocalCurrent);
+        assertArrayEquals(
+                result.encode(), applied.outcome().systemMutationResult().encode());
+        assertEquals(atA.source(), applied.progress().prior());
+        assertEquals(stamp, applied.progress().appliedAt());
+        old.applyMigrationTargetPosition(applied);
+        final var expected = prior.settle(entry.mutation(), stamp, terminal);
+        final var after = requireSettlement(store, check, backend, before, expected, entry, old, copy, result);
+        store.close();
+        try (var reopened = ShardStore.openTarget(config, plan.scope().shard(), resources)) {
+            final var current = TargetStoreBootstrap.reopen(
+                    reopened,
+                    plan.scope(),
+                    new TargetStoreBackend.WriteLimits(128, 1 << 20),
+                    importBudget(),
+                    check::guard,
+                    PreparedImport.LEDGER);
+            authenticate.run();
+            final var restored = restoreSettlement(keys, controlRef, frameRef, files, bounds);
+            final var loaded = log == null
+                    ? new SourceReplayMutation(restored.mutation(), at, null, null)
+                    : (SourceReplayMutation) log.fetch(6);
+            assertEquals(at, loaded.position());
+            assertArrayEquals(
+                    restored.mutation().encodeFrame(), loaded.mutation().encodeFrame());
+            final var audited =
+                    requireSettlement(reopened, check, current.backend(), before, expected, loaded, old, copy, result);
+            assertArrayEquals(
+                    after.root().aggregate().canonicalBytes(),
+                    audited.root().aggregate().canonicalBytes());
+            if (log != null) {
+                log.requireUnusedTarget();
+            }
+            System.out.println("Recovered exact settlement " + at
+                    + ", generation 0 remains blocked, Target and shadow replay zero writes");
+        }
+    }
+
+    private static TargetMigrationControlMutationFactory.Prepared restoreSettlement(
+            LocalActivation keys,
+            TargetMigrationObjectReference control,
+            TargetMigrationObjectReference frame,
+            LocalCompanionObjects files,
+            LegacyMigrationBundle.Limits bounds) {
+        final var raw = files.readExact(control.resource(), bounds.maxChunkBytes());
+        final var wire = files.readExact(frame.resource(), bounds.maxChunkBytes());
+        control.requireContent(raw);
+        frame.requireContent(wire);
+        final var prepared = PreparedControlOperation.decode(raw);
+        final var restored = TargetMigrationControlMutationFactory.Prepared.restore(
+                prepared, SystemMutation.decodeTargetFrame(wire));
+        assertTrue(prepared.verifySignature(keys.control.getPublic()));
+        assertTrue(restored.mutation().verifySignature(keys.control.getPublic()));
+        assertArrayEquals(
+                raw, keys.registry.find(prepared.operationId()).orElseThrow().canonicalBytes());
+        keys.registry.validateMutation(prepared, prepared.targets().getFirst(), restored.mutation());
+        return restored;
+    }
+
+    private static TargetCheckpointDependencies requireSettlement(
+            ShardStore store,
+            PreparedImport check,
+            TargetStoreBackend backend,
+            TargetCheckpointDependencies before,
+            TargetMigrationCustodyGuard expected,
+            SourceReplayMutation entry,
+            DelayShard old,
+            ShardStore.LegacyCheckpointReplayCopy copy,
+            SystemMutationResult result) {
+        final long sequence = store.latestSequenceNumber();
+        final long shadow = copy.store().latestSequenceNumber();
+        final var plan = check.plan;
+        assertEquals(entry.position(), store.appliedShardLogPosition());
+        assertEquals(entry.position(), copy.store().appliedShardLogPosition());
+        assertEquals(expected.settledAt().sequence(), store.shardMutationSequence());
+        assertEquals(store.shardMutationSequence(), copy.store().shardMutationSequence());
+        final var replay = new TargetSystemReplayStore(backend, plan.scope(), plan.newLineage(), 8, 1);
+        final var same = replay.prepareIfPresent(importBudget(), entry.mutation(), entry.position())
+                .orElseThrow();
+        assertArrayEquals(
+                result.encode(),
+                replay.commit(same, check.commits(), check::guard).encode());
+        old.applyMigrationTargetPosition(TargetMigrationTargetApplied.read(
+                copy, store, plan, entry, importBudget(), check::requireLocalCurrent));
+        final var after = backend.guardedRead(
+                importBudget(),
+                reader -> {
+                    TargetMigrationStore.requireApplied(
+                            reader,
+                            List.of(),
+                            expected.owner(),
+                            entry.mutation(),
+                            expected.settledAt(),
+                            reader.aggregate().mutation());
+                    assertEquals(
+                            "original legacy custody/terminal generation prohibits Target send",
+                            assertThrows(
+                                            IllegalStateException.class,
+                                            () -> TargetMigrationStore.requireSendAllowed(
+                                                    reader, expected.messageId(), expected.originalGeneration()))
+                                    .getMessage());
+                    return reader.auditLedger(PreparedImport.LEDGER);
+                },
+                check::guard);
+        assertEquals(before.migrationRoot(), after.migrationRoot());
+        assertEquals(before.migrationAttempt(), after.migrationAttempt());
+        assertEquals(before.migrationPrefixes(), after.migrationPrefixes());
+        assertEquals(List.of(expected), after.migrationGuards());
+        assertTrue(after.migrationOrigins().isEmpty());
+        assertTrue(after.messageStates().isEmpty());
+        assertTrue(after.payloadOwners().isEmpty());
+        assertTrue(after.admissions().isEmpty());
+        assertNull(store.get(
+                ColumnFamily.META, TargetKeyCodec.state(check.target.identity().target())));
+        assertEquals(4, after.resultRecords().size());
+        for (var row : before.resultRecords()) {
+            assertArrayEquals(
+                    row.canonicalBytes(), after.resultRecord(row.key()).canonicalBytes());
+        }
+        final var first = after.resultRecord(Bytes.concat(
+                new byte[] {TargetKeyCodec.RESULT_SYSTEM_TAG, 1},
+                entry.mutation().systemMutationId()));
+        final var pos = after.resultRecord(Bytes.concat(
+                new byte[] {TargetKeyCodec.RESULT_POSITION_TAG, 1},
+                entry.position().canonicalBytes()));
+        pos.requireFirst(first);
+        final var prior = check.retained;
+        final var added = check.stateCharge(expected.key(), expected.canonicalBytes())
+                .add(first.recordCharge())
+                .add(pos.recordCharge());
+        final var removed = check.stateCharge(prior.key(), prior.canonicalBytes());
+        final var usage = before.root()
+                .aggregate()
+                .usage()
+                .subtract(PreparedImport.resources(removed))
+                .add(PreparedImport.resources(added));
+        assertEquals(usage, after.root().aggregate().usage());
+        assertEquals(2, after.quotaCounters().size());
+        for (var counter : after.quotaCounters()) {
+            final var base = before.quotaCounters().stream()
+                    .filter(c -> c.identity().equals(counter.identity()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(
+                    base.usage().resources().subtract(removed).add(added),
+                    counter.usage().resources());
+            assertEquals(base.revision() + 1, counter.revision());
+            assertEquals(expected.settledAt(), counter.mutation());
+        }
+        final var pending = check.held.pending;
+        pending.large().requireCanceledHistory(copy.store(), pending.canceled(), pending.cut());
+        assertEquals(sequence, store.latestSequenceNumber());
+        assertEquals(shadow, copy.store().latestSequenceNumber());
+        return after;
     }
 
     private static TargetHeadRef ordinaryHead(TargetStoreBackend backend, PreparedImport check) {
@@ -3112,7 +3471,11 @@ class LegacyCheckpointImageInspectorTest {
                 large.requirePrepared(copy.store());
             }
             final var fence = signedFence(cut, DelayShardConfig.defaults(), keys.fence);
-            at = log == null ? nextPosition(cut) : log.append(fence);
+            at = log == null
+                    ? nextPosition(cut)
+                    : log instanceof SettlementLog managed
+                            ? managed.appendManagement(fence, check::requireLocalCurrent)
+                            : log.append(fence);
             entry = new SourceReplayMutation(fence, at, null, null);
             final var result = old.applySystemMutation(fence, at, keys.fence.getPublic());
             assertEquals(StableCode.OK, result.stableCode());
@@ -3245,7 +3608,11 @@ class LegacyCheckpointImageInspectorTest {
         assertEquals(tail.tailEvidence(), prefix.sourceRecord());
         assertEquals(tail.projectionEvidence().object(), prefix.projection());
         assertEquals(prefix.at(), aggregate(store, importer.root()).mutation());
-        final var actualA = log == null ? nextPosition(at) : log.append(exact.mutation());
+        final var actualA = log == null
+                ? nextPosition(at)
+                : log instanceof SettlementLog managed
+                        ? managed.appendManagement(exact.mutation(), check::requireLocalCurrent)
+                        : log.append(exact.mutation());
         adjacent.validate(at, actualA);
         final long prefixSequence = store.latestSequenceNumber();
         assertEquals(
@@ -4836,7 +5203,8 @@ class LegacyCheckpointImageInspectorTest {
                     lineage,
                     writer,
                     new StoreMetadata(2, scope.shard(), bytes(16, 54), bytes(32, 55)),
-                    bytes(32, 56));
+                    bytes(32, 56),
+                    null);
             final var prefix = fencePrefix(
                     copy.store(),
                     material,
@@ -5014,7 +5382,8 @@ class LegacyCheckpointImageInspectorTest {
             byte[] lineage,
             LocalCompanionObjects writer,
             StoreMetadata target,
-            byte[] managementDigest) {
+            byte[] managementDigest,
+            byte[] closedDomain) {
         final var view = sealed.material().view();
         final var old = view.inventory().physicalProof().metadata();
         final var manifest = new TargetMigrationObjectReference(writer.put(
@@ -5041,7 +5410,10 @@ class LegacyCheckpointImageInspectorTest {
                 new TargetMigrationObjectReference(custody.manifest()),
                 new TargetMigrationObjectReference(sealed.conservation().manifest()),
                 new TargetMigrationObjectReference(writer.put(
-                        LegacyMigrationBundle.Section.MAPPING, 100, true, Bytes.utf8("test-only-writer-domain"))),
+                        LegacyMigrationBundle.Section.MAPPING,
+                        100,
+                        true,
+                        closedDomain == null ? Bytes.utf8("test-only-writer-domain") : closedDomain)),
                 managementDigest,
                 new TargetMigrationObjectReference(writer.put(
                         LegacyMigrationBundle.Section.CONSERVATION, 100, true, Bytes.utf8("test-only-reader"))));
@@ -5237,6 +5609,9 @@ class LegacyCheckpointImageInspectorTest {
         @Override
         public void requireCurrent() {
             super.requireCurrent();
+            if (pending.settlement() != null) {
+                pending.settlement().requireFenced();
+            }
             if (pending.drained() != null) {
                 pending.drained().requireOwner(ShardLifecycleState.FENCED);
             }
@@ -5542,7 +5917,7 @@ class LegacyCheckpointImageInspectorTest {
                 finiteLimits(),
                 new LegacyCheckpointStateInventory.ReadLimits(1_024, 1 << 20, 60_000_000_000L));
         return new PendingImage(
-                image, view, command, cut, Bytes.sha256(lastFrame), legacyMapping(tuple), null, null, null, null);
+                image, view, command, cut, Bytes.sha256(lastFrame), legacyMapping(tuple), null, null, null, null, null);
     }
 
     private static LegacyMigrationBundle.LaneMapping legacyMapping(byte[] tuple) {
@@ -5621,7 +5996,16 @@ class LegacyCheckpointImageInspectorTest {
             LegacyLargeSchedule large,
             PreparedCommand canceled,
             LegacyPendingPublish publishing,
-            LegacyPendingPublish.Claimed drained) {
+            LegacyPendingPublish.Claimed drained,
+            LegacyCustodySettlement settlement) {
+        SourcePosition originalCommit() {
+            final var reservation =
+                    row(view, KeyCodec.idReservation(large.receipt().reservationId()), ColumnFamily.ID);
+            return SourcePositionCodec.decode(PayloadReservation.decode(
+                            ValueEnvelope.decodeAny(reservation.value()).payload())
+                    .sourcePosition());
+        }
+
         boolean retainedAtC() {
             return canceled != null || publishing != null;
         }

@@ -300,6 +300,30 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
                 + " partition=0 offset=" + offset + " sourceRecords=" + sourceRecords);
     }
 
+    /** Checks the isolated original business partition in addition to the retained writer's closure proof. */
+    public void requireUnusedTarget() throws Exception {
+        final var partition = new TopicPartition(targetTopic, 0);
+        final var topic = admin.describeTopics(List.of(targetTopic))
+                .allTopicNames()
+                .get(5, TimeUnit.SECONDS)
+                .get(targetTopic);
+        assertEquals(targetId, uuid(topic.topicId()));
+        assertEquals(cluster, admin.describeCluster().clusterId().get(5, TimeUnit.SECONDS));
+        assertEquals(
+                0,
+                admin.listOffsets(Map.of(partition, org.apache.kafka.clients.admin.OffsetSpec.latest()))
+                        .all()
+                        .get(5, TimeUnit.SECONDS)
+                        .get(partition)
+                        .offset());
+        assertTrue(admin.describeProducers(List.of(partition))
+                .all()
+                .get(5, TimeUnit.SECONDS)
+                .get(partition)
+                .activeProducers()
+                .isEmpty());
+    }
+
     public void requireOnlyPublished(TargetOrdinaryPublishRequest request) {
         requireBusinessRecord(request, requireSingleCommitted(targetTopic, targetId, 0, 0));
     }

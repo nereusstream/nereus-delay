@@ -462,14 +462,18 @@ record LegacyLargeSchedule(
 
     /** Verify the old canceled generation and its original proof without replaying any of the three commands. */
     void requireCanceled(ShardStore store, PreparedCommand canceled, SourcePosition at) {
+        assertEquals(at, store.appliedShardLogPosition());
+        assertEquals(4, store.shardMutationSequence());
+        requireCanceledHistory(store, canceled, at);
+    }
+
+    void requireCanceledHistory(ShardStore store, PreparedCommand canceled, SourcePosition at) {
         final long sequence = store.latestSequenceNumber();
         final var shard = reopen(store);
         requireTrustActivation(shard);
         final var id = prepare.delayMessageId();
         assertEquals(CommandType.CANCEL, canceled.type());
         assertEquals(id, canceled.delayMessageId());
-        assertEquals(at, store.appliedShardLogPosition());
-        assertEquals(4, store.shardMutationSequence());
         final var preparedAt = receipt.appliedSourcePosition();
         final var reservation = shard.getReservation(receipt.reservationId());
         assertEquals(PayloadReservationStatus.COMMITTED, reservation.status());
@@ -602,7 +606,7 @@ record LegacyLargeSchedule(
         return active;
     }
 
-    private KafkaSourcePosition commitPosition(PayloadReservation original) {
+    KafkaSourcePosition commitPosition(PayloadReservation original) {
         final var cut = (KafkaSourcePosition) receipt.appliedSourcePosition();
         if (physicalLog) {
             assertEquals(PayloadReservationStatus.COMMITTED, original.status());

@@ -47,6 +47,44 @@ public class TargetMigrationColdRecoveryRealKafkaTest {
         }
     }
 
+    @Test
+    @Tag("real-service")
+    void settlesRetainedGenerationAfterOriginalWriterExit(@TempDir Path tempDir) throws Exception {
+        try (var log = new SettlementKafkaLog()) {
+            LegacyCheckpointImageInspectorTest.settleRetained(tempDir, log);
+        }
+    }
+
+    private static final class SettlementKafkaLog extends KafkaLog
+            implements LegacyCheckpointImageInspectorTest.SettlementLog {
+        SettlementKafkaLog() throws Exception {
+            super(4, new ShardId(RouteIncarnation.random(), 0), "-settle"); // Writer exits at Cancel, before C.
+        }
+
+        @Override
+        public CanonicalTargetPartition target() {
+            return broker.target();
+        }
+
+        @Override
+        public void requireUnusedTarget() throws Exception {
+            broker.requireUnusedTarget();
+        }
+
+        @Override
+        public KafkaSourcePosition appendManagement(SystemMutation mutation, Runnable current) throws Exception {
+            current.run();
+            final var position = remember(broker.appendRecovery(mutation, current));
+            current.run();
+            return position;
+        }
+
+        @Override
+        public SourceReplayEntry fetch(long offset) throws Exception {
+            return fetchAt(offset, sourceCount());
+        }
+    }
+
     public abstract static class ManagedLog extends KafkaLog implements LegacyCheckpointImageInspectorTest.ManagedLog {
         protected ManagedLog(ShardId shard) throws Exception {
             super(4, shard);
@@ -68,11 +106,18 @@ public class TargetMigrationColdRecoveryRealKafkaTest {
         }
 
         KafkaLog(int initialCut, ShardId shard) throws Exception {
+            this(initialCut, shard, "");
+        }
+
+        KafkaLog(int initialCut, ShardId shard, String suffix) throws Exception {
             this.shard = shard;
             this.initialCut = initialCut;
             TargetBaselineKafkaBroker.requireSourceSdk(Path.of(required("kafkaClientJar")));
             broker = new TargetBaselineKafkaBroker(
-                    required("kafkaBootstrap"), required("kafkaSourceTopic"), required("kafkaTargetTopic"), shard);
+                    required("kafkaBootstrap"),
+                    required("kafkaSourceTopic") + suffix,
+                    required("kafkaTargetTopic") + suffix,
+                    shard);
         }
 
         @Override
@@ -92,7 +137,11 @@ public class TargetMigrationColdRecoveryRealKafkaTest {
             return remember(broker.append(mutation));
         }
 
-        private KafkaSourcePosition remember(KafkaSourcePosition position) {
+        final int sourceCount() {
+            return positions.size();
+        }
+
+        final KafkaSourcePosition remember(KafkaSourcePosition position) {
             assertEquals(positions.size(), position.offset());
             positions.add(position);
             return position;
@@ -106,11 +155,15 @@ public class TargetMigrationColdRecoveryRealKafkaTest {
 
         @Override
         public SourceReplayEntry fetch(long offset) throws Exception {
-            final var entry = broker.fetchSourceAfterWriterExit(offset, initialCut);
+            return fetchAt(offset, initialCut);
+        }
+
+        final SourceReplayEntry fetchAt(long offset, int cut) throws Exception {
+            final var entry = broker.fetchSourceAfterWriterExit(offset, cut);
             assertArrayEquals(
                     positions.get(Math.toIntExact(offset)).canonicalBytes(),
                     entry.position().canonicalBytes());
-            System.out.println("Cold read_committed Fetch LSO=" + initialCut + " " + entry.position());
+            System.out.println("Cold read_committed Fetch LSO=" + cut + " " + entry.position());
             return entry;
         }
 
