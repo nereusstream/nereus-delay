@@ -348,6 +348,14 @@ public final class TargetCheckpointSemanticSnapshot {
         this.outcomes = ordered(outcomes, value -> value.image().systemMutationId());
         this.externalEvidence = ordered(externalEvidence, value -> Bytes.utf8(value.exactKey()));
         this.recoveryEvidence = ordered(recoveryEvidence, value -> Bytes.utf8(value.exactKey()));
+        requireRecordBounds(limits);
+        digest = Bytes.sha256(DOMAIN, fields());
+        if (canonicalBytes().length > limits.maximumBytes()) {
+            throw new IllegalArgumentException("Target semantic snapshot exceeds its byte bound");
+        }
+    }
+
+    private void requireRecordBounds(Limits limits) {
         if ((long) terminalPolicies.size()
                         + profiles.size()
                         + retries.size()
@@ -368,7 +376,11 @@ public final class TargetCheckpointSemanticSnapshot {
         if (frameBytes > limits.maximumAdmissionFrameBytes()) {
             throw new IllegalArgumentException("Target semantic snapshot exceeds its Admission frame bound");
         }
-        digest = Bytes.sha256(DOMAIN, fields());
+    }
+
+    /** An explicit snapshot may have been built under different limits from the current image inspection. */
+    void requireBounds(Limits limits) {
+        requireRecordBounds(limits);
         if (canonicalBytes().length > limits.maximumBytes()) {
             throw new IllegalArgumentException("Target semantic snapshot exceeds its byte bound");
         }

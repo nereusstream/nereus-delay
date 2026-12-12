@@ -120,9 +120,9 @@ class TargetManagedPulsarRecoveryRealTest {
             final var capability = TargetManagedPulsarCompletionRealTest.managedCapability(
                     journal.brokerResource(), journal.resource().partition(), artifacts);
             journal.configureResolutionRetention(capability.minimumEvidenceRetentionMs());
-            final Abandoned old;
+            final FirstOwner originalHistory;
             try (var original = connect(endpoint, namespace, "managed-original", prefix)) {
-                old = publishAndExit(
+                originalHistory = publishAndExit(
                         config,
                         source,
                         target,
@@ -133,6 +133,7 @@ class TargetManagedPulsarRecoveryRealTest {
                         original.sessionIdentity(),
                         sends);
             }
+            final var old = originalHistory.attempt();
             try (var successor = connect(endpoint, namespace, "managed-successor", prefix);
                     var resources = WorkerRuntimeTestSupport.openWithSyntheticObservation(config);
                     var store = ShardStore.openTarget(config, shard, resources)) {
@@ -167,6 +168,13 @@ class TargetManagedPulsarRecoveryRealTest {
                         new TargetCheckpointRootVerifier.LedgerAuditLimits(8192, 32L << 20, 32_768, 64L << 20));
                 final var active = TargetWorkerOwnerActivation.activate(
                         reopened, store, assignment, acquiring, leases, System::currentTimeMillis);
+                final var held = new AtomicReference<>(active);
+                final Runnable release = () -> {
+                    final var previous = held.getAndSet(null);
+                    if (previous != null) {
+                        assertTrue(leases.release(previous));
+                    }
+                };
                 try {
                     final var outcomes = new TargetPublishOutcomeStore(
                             reopened.backend(), old.prior().scope(), old.prior().lineage(), 16, 1, 1);
@@ -178,7 +186,7 @@ class TargetManagedPulsarRecoveryRealTest {
                                     budget(), old.prior().admission(), reads));
                     final var unknown = TargetNativeRecoveryRealKafkaTest.appendRecoveryUnknown(
                             source, store, reopened.backend(), old.prior(), leases, active);
-                    resolvePublished(
+                    final var settlement = resolvePublished(
                             source,
                             journal,
                             service,
@@ -193,14 +201,33 @@ class TargetManagedPulsarRecoveryRealTest {
                             capability.minimumEvidenceRetentionMs(),
                             sends,
                             false);
+                    ManagedPulsarCheckpoint.verify(
+                            directory,
+                            originalHistory.history(),
+                            resources,
+                            store,
+                            reopened.backend(),
+                            leases,
+                            active,
+                            source,
+                            journal,
+                            capability.minimumEvidenceRetentionMs(),
+                            old,
+                            unknown,
+                            settlement,
+                            service,
+                            release);
+                    assertEquals(1, sends.get());
                 } finally {
-                    assertTrue(leases.release(active));
+                    release.run();
                 }
             }
         }
     }
 
-    private static Abandoned publishAndExit(
+    private record FirstOwner(Abandoned attempt, TargetBaselinePublicationFixture history) {}
+
+    private static FirstOwner publishAndExit(
             ShardStoreConfig config,
             TargetBaselineKafkaBroker source,
             TargetBaselinePulsarBroker target,
@@ -257,17 +284,19 @@ class TargetManagedPulsarRecoveryRealTest {
                 assertNull(state.outcome());
                 requireCurrent(leases, active.get());
                 source.closeSourceWriter();
-                return new Abandoned(
-                        new TargetNativeRecoveryRealKafkaTest.Prior(
-                                        state.fixture(),
-                                        state.retryPolicy(),
-                                        state.admission(),
-                                        state.admissionSource(),
-                                        state.attemptBudget(),
-                                        active.get(),
-                                        state.store().metadata().storeIncarnation())
-                                .evidence(),
-                        mapping);
+                return new FirstOwner(
+                        new Abandoned(
+                                new TargetNativeRecoveryRealKafkaTest.Prior(
+                                                state.fixture(),
+                                                state.retryPolicy(),
+                                                state.admission(),
+                                                state.admissionSource(),
+                                                state.attemptBudget(),
+                                                active.get(),
+                                                state.store().metadata().storeIncarnation())
+                                        .evidence(),
+                                mapping),
+                        state);
             }
         } finally {
             if (active.get() != null) {

@@ -1032,7 +1032,7 @@ public final class ShardStore implements AutoCloseable {
         ShardStore installed = null;
         Throwable primaryFailure = null;
         boolean returningInstalled = false;
-        TargetCheckpointRootVerifier.LedgerProof targetProof = null;
+        TargetCheckpointRootVerifier.RestoreProof targetProof = null;
         TargetShardInstall targetExclusion = null;
         com.nereusstream.delay.protocol.TargetCheckpointInstallIntent installIntent = null;
         try {
@@ -1054,15 +1054,8 @@ public final class ShardStore implements AutoCloseable {
                 if (target == null) {
                     validateCheckpointManifest(shardId, checkpointPath, manifest, limits);
                 } else {
-                    targetProof = TargetCheckpointRootVerifier.auditManifestImageAuthentication(
-                            checkpointPath,
-                            manifest,
-                            limits,
-                            target.quotaLimits(),
-                            target.ledgerLimits(),
-                            target.semanticLimits(),
-                            target.authority(),
-                            target.protection());
+                    targetProof = TargetCheckpointRootVerifier.authenticateForRestore(
+                            checkpointPath, manifest, limits, target, target.protection());
                 }
             }
             ensureRealDirectoryPath(shardRoot.resolve("incarnations"));
@@ -1093,15 +1086,8 @@ public final class ShardStore implements AutoCloseable {
                 if (target == null) {
                     validateCheckpointManifest(shardId, stagedDb, manifest, limits);
                 } else {
-                    final var copied = TargetCheckpointRootVerifier.auditManifestImageAuthentication(
-                            stagedDb,
-                            manifest,
-                            limits,
-                            target.quotaLimits(),
-                            target.ledgerLimits(),
-                            target.semanticLimits(),
-                            target.authority(),
-                            target.protection());
+                    final var copied = TargetCheckpointRootVerifier.authenticateForRestore(
+                            stagedDb, manifest, limits, target, target.protection());
                     requireSameTargetRestoreProof(targetProof.root(), copied.root());
                     targetProof = copied;
                 }
@@ -1123,7 +1109,7 @@ public final class ShardStore implements AutoCloseable {
                     validateRestoredRuntimeState(staged, manifest);
                     validateRestoredRecoveryState(staged, manifest);
                 } else {
-                    auditTargetRestoreOpen(staged, targetProof.root(), target);
+                    auditTargetRestoreOpen(staged, targetProof, target);
                 }
             }
             staged.close();
@@ -1188,7 +1174,7 @@ public final class ShardStore implements AutoCloseable {
                 target.protection().run();
                 validateRecoveryPin(shardId, manifest, catalog, pin);
                 installed.writeInstalledProjection(manifest);
-                auditTargetRestoreOpen(installed, targetProof.root(), target);
+                auditTargetRestoreOpen(installed, targetProof, target);
             }
             forceIncarnationBeforeActivePointer(activeDb);
             // Keep the candidate private until the checksummed ACTIVE pointer
@@ -1413,15 +1399,8 @@ public final class ShardStore implements AutoCloseable {
                 validateRecoveryPin(shard, manifest, catalog, pin);
             };
             guard.run();
-            final var source = TargetCheckpointRootVerifier.auditManifestImageAuthentication(
-                    image,
-                    manifest,
-                    limits,
-                    target.quotaLimits(),
-                    target.ledgerLimits(),
-                    target.semanticLimits(),
-                    target.authority(),
-                    guard);
+            final var source =
+                    TargetCheckpointRootVerifier.authenticateForRestore(image, manifest, limits, target, guard);
             final RecoveryCandidateRef base = new RecoveryCandidateRef(
                     com.nereusstream.delay.protocol.RecoveryCandidateKind.LOCAL_STORE,
                     manifest.recoveryLineageId(),
@@ -1510,7 +1489,7 @@ public final class ShardStore implements AutoCloseable {
             }
             guard.run();
             installed = openAtPath(config, shard, moved, resources, null, true, false, 2);
-            auditTargetRestoreOpen(installed, source.root(), target);
+            auditTargetRestoreOpen(installed, source, target);
             forceIncarnationBeforeActivePointer(moved);
             guard.run();
             exclusion.requireHeld();
@@ -1688,9 +1667,12 @@ public final class ShardStore implements AutoCloseable {
 
     /** Store incarnation may change; accounting incarnation, lineage and all original business bytes may not. */
     private static void auditTargetRestoreOpen(
-            ShardStore opened, TargetCheckpointRootVerifier.RootProof source, TargetRestoreAuthentication target)
+            ShardStore opened,
+            TargetCheckpointRootVerifier.RestoreProof authenticated,
+            TargetRestoreAuthentication target)
             throws IOException {
         target.protection().run();
+        final var source = authenticated.root();
         final var metadata = opened.metadata();
         if (metadata.storeFormatVersion() != 2
                 || !metadata.shardId().equals(source.metadata().shardId())
@@ -1709,8 +1691,7 @@ public final class ShardStore implements AutoCloseable {
                 source.bookkeeping(),
                 source.aggregate());
         final var audited = opened.readWithBudget(target.installationBudget(), () -> {
-            TargetCheckpointRootVerifier.auditLiveStoreLedger(
-                    opened, installedProof, target.ledgerLimits(), target.installationBudget());
+            authenticated.auditOpened(opened, installedProof, target.ledgerLimits(), target.installationBudget());
             return installedProof;
         });
         opened.withReadView(audited.view(), () -> null);

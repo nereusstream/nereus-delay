@@ -77,13 +77,45 @@ import org.rocksdb.RocksIterator;
 final class TargetCheckpointLedgerAudit {
     private TargetCheckpointLedgerAudit() {}
 
+    /** Immutable Source preimages only. No history or issuer callback is reachable from the Native fold. */
+    record OriginalFrames(
+            List<TargetCheckpointDependencies.AdmissionImage> admissions,
+            List<TargetCheckpointDependencies.OutcomeImage> outcomes,
+            long admissionBytes,
+            long outcomeBytes) {
+        OriginalFrames {
+            admissions = List.copyOf(admissions);
+            outcomes = List.copyOf(outcomes);
+        }
+
+        static OriginalFrames from(TargetCheckpointOutcomeAuthority.Originals inputs) {
+            return inputs == null
+                    ? null
+                    : new OriginalFrames(
+                            inputs.admissions(), inputs.outcomes(), inputs.maximumBytes(), inputs.maximumBytes());
+        }
+
+        static OriginalFrames from(
+                TargetCheckpointSemanticSnapshot snapshot, TargetCheckpointSemanticSnapshot.Limits limits) {
+            // Earlier snapshots may be intermediate Control-only collections. They cannot prove a resolution.
+            return snapshot == null || snapshot.schemaVersion() < 3
+                    ? null
+                    : new OriginalFrames(
+                            snapshot.admissions(),
+                            snapshot.outcomes(),
+                            limits.maximumAdmissionFrameBytes(),
+                            limits.maximumBytes());
+        }
+    }
+
     static TargetCheckpointDependencies audit(
             final RocksDB db,
             final Map<ColumnFamily, ColumnFamilyHandle> handles,
             final ColumnFamilyHandle defaultHandle,
             final TargetCheckpointRootVerifier.RootProof proof,
-            final TargetCheckpointRootVerifier.LedgerAuditLimits limits) {
-        return audit(new ImageSource(db, handles, defaultHandle), proof, limits, false, null);
+            final TargetCheckpointRootVerifier.LedgerAuditLimits limits,
+            final OriginalFrames originals) {
+        return audit(new ImageSource(db, handles, defaultHandle), proof, limits, false, originals);
     }
 
     static TargetCheckpointDependencies auditLive(
@@ -91,7 +123,7 @@ final class TargetCheckpointLedgerAudit {
             final BoundedReadBudget readBudget,
             final TargetCheckpointRootVerifier.RootProof proof,
             final TargetCheckpointRootVerifier.LedgerAuditLimits limits,
-            final TargetCheckpointOutcomeAuthority.Originals originals) {
+            final OriginalFrames originals) {
         return audit(new StoreSource(store, readBudget, limits.maxRecords()), proof, limits, true, originals);
     }
 
@@ -100,7 +132,7 @@ final class TargetCheckpointLedgerAudit {
             final TargetCheckpointRootVerifier.RootProof proof,
             final TargetCheckpointRootVerifier.LedgerAuditLimits limits,
             final boolean auditQuotaRecords,
-            final TargetCheckpointOutcomeAuthority.Originals originals) {
+            final OriginalFrames originals) {
         final var dependencies = new TargetCheckpointDependencies.Builder(proof);
         final var budget = new Budget(limits);
         source.requireDefaultEmpty();
@@ -740,10 +772,10 @@ final class TargetCheckpointLedgerAudit {
             com.nereusstream.delay.runtime.TargetPayloadObligationSummaryAudit.requireComplete(complete);
         } else {
             // Check only frozen preimages against this cut. Issuer and history access come after the read.
-            complete.withAdmissionImages(originals.admissions(), originals.maximumBytes());
+            complete.withAdmissionImages(originals.admissions(), originals.admissionBytes());
             com.nereusstream.delay.runtime.TargetPayloadObligationSummaryAudit.requireComplete(
                     complete,
-                    complete.correlateOutcomeImages(originals.outcomes(), originals.maximumBytes()),
+                    complete.correlateOutcomeImages(originals.outcomes(), originals.outcomeBytes()),
                     evidence);
         }
         com.nereusstream.delay.runtime.TargetMigrationArchiveStore.requireCheckpoint(complete);

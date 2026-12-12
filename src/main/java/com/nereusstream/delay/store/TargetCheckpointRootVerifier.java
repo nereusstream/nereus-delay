@@ -3,6 +3,7 @@ package com.nereusstream.delay.store;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CheckpointUploadIntent;
 import com.nereusstream.delay.protocol.CheckpointUploadState;
+import com.nereusstream.delay.protocol.EvidenceCursor;
 import com.nereusstream.delay.protocol.RecoveryCandidateRef;
 import com.nereusstream.delay.protocol.RecoveryFloorRef;
 import com.nereusstream.delay.protocol.ShardId;
@@ -17,6 +18,7 @@ import com.nereusstream.delay.protocol.TargetQuotaIdentity;
 import com.nereusstream.delay.protocol.TargetQuotaIncarnation;
 import com.nereusstream.delay.protocol.TargetQuotaTotal;
 import com.nereusstream.delay.protocol.TargetQuotaUsage;
+import com.nereusstream.delay.store.TargetCheckpointLedgerAudit.OriginalFrames;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -118,7 +120,8 @@ public final class TargetCheckpointRootVerifier {
                         Objects.requireNonNull(ledgerLimits),
                         null,
                         false,
-                        plan)
+                        plan,
+                        null)
                 .ledger();
     }
 
@@ -176,6 +179,15 @@ public final class TargetCheckpointRootVerifier {
             final LedgerAuditLimits limits,
             final BoundedReadBudget budget,
             final TargetCheckpointOutcomeAuthority.Originals originals) {
+        return auditLive(store, proof, limits, budget, OriginalFrames.from(originals));
+    }
+
+    private static TargetCheckpointDependencies auditLive(
+            ShardStore store,
+            RootProof proof,
+            LedgerAuditLimits limits,
+            BoundedReadBudget budget,
+            OriginalFrames originals) {
         Objects.requireNonNull(store, "store");
         Objects.requireNonNull(proof, "proof");
         Objects.requireNonNull(limits, "limits");
@@ -238,14 +250,18 @@ public final class TargetCheckpointRootVerifier {
                 store.shardMutationSequence(),
                 store.latestSequenceNumber(),
                 runtime);
-        final var proof = validateImage(
-                image,
-                store.shardId(),
-                physicalLimits,
-                null,
-                Objects.requireNonNull(quotaLimits, "quotaLimits"),
-                Objects.requireNonNull(ledgerLimits, "ledgerLimits"),
-                expected);
+        final var proof = inspectImage(
+                        image,
+                        store.shardId(),
+                        physicalLimits,
+                        null,
+                        Objects.requireNonNull(quotaLimits, "quotaLimits"),
+                        Objects.requireNonNull(ledgerLimits, "ledgerLimits"),
+                        expected,
+                        false,
+                        null,
+                        snapshot == null ? null : new SemanticInput(snapshot, semanticLimits))
+                .ledger();
         if (snapshot != null) {
             snapshot.validateAgainst(proof.dependencies(), semanticLimits);
         }
@@ -311,9 +327,13 @@ public final class TargetCheckpointRootVerifier {
             final LedgerAuditLimits ledgerLimits,
             final TargetCheckpointSemanticSnapshot snapshot,
             final TargetCheckpointSemanticSnapshot.Limits semanticLimits) {
-        final var proof = auditImageDependencies(image, expectedShard, physicalLimits, quotaLimits, ledgerLimits);
-        Objects.requireNonNull(snapshot, "snapshot").validateAgainst(proof.dependencies(), semanticLimits);
-        return proof;
+        return auditSemanticImage(
+                image,
+                expectedShard,
+                physicalLimits,
+                quotaLimits,
+                ledgerLimits,
+                new SemanticInput(Objects.requireNonNull(snapshot, "snapshot"), semanticLimits));
     }
 
     /** Reads the durable companion and compares it with the complete immutable physical image ledger. */
@@ -324,9 +344,35 @@ public final class TargetCheckpointRootVerifier {
             final QuotaAuditLimits quotaLimits,
             final LedgerAuditLimits ledgerLimits,
             final TargetCheckpointSemanticSnapshot.Limits semanticLimits) {
-        final var snapshot = TargetCheckpointSemanticSnapshotFile.read(image, semanticLimits);
-        return auditImageSemanticSnapshot(
-                image, expectedShard, physicalLimits, quotaLimits, ledgerLimits, snapshot, semanticLimits);
+        return auditSemanticImage(
+                image,
+                expectedShard,
+                physicalLimits,
+                quotaLimits,
+                ledgerLimits,
+                new SemanticInput(null, semanticLimits));
+    }
+
+    private static LedgerProof auditSemanticImage(
+            Path image,
+            ShardId shard,
+            CheckpointManifestLimits physical,
+            QuotaAuditLimits quota,
+            LedgerAuditLimits ledger,
+            SemanticInput semantic) {
+        final var inspected = inspectImage(
+                image,
+                shard,
+                physical,
+                null,
+                Objects.requireNonNull(quota),
+                Objects.requireNonNull(ledger),
+                null,
+                false,
+                null,
+                semantic);
+        inspected.snapshot().validateAgainst(inspected.ledger().dependencies(), semantic.limits());
+        return inspected.ledger();
     }
 
     /**
@@ -2295,7 +2341,9 @@ public final class TargetCheckpointRootVerifier {
                 candidate.quota(),
                 candidate.ledger(),
                 null,
-                true);
+                true,
+                null,
+                new SemanticInput(null, candidate.semantic()));
         candidate.protection().run();
         final var proof = inspected.ledger().root();
         final var pending = candidate.pending();
@@ -2306,7 +2354,7 @@ public final class TargetCheckpointRootVerifier {
                 || !Arrays.equals(proof.root().recoveryLineage(), pending.recoveryLineageId())) {
             throw new IllegalArgumentException("Target candidate metadata differs from its exact upload intent");
         }
-        final var snapshot = TargetCheckpointSemanticSnapshotFile.read(candidate.image(), candidate.semantic());
+        final var snapshot = inspected.snapshot();
         snapshot.validateAgainst(inspected.ledger().dependencies(), candidate.semantic());
         snapshot.requireExternalEvidenceComplete(inspected.ledger().dependencies());
         snapshot.requireRecoveryEvidenceComplete(inspected.ledger().dependencies());
@@ -2365,7 +2413,42 @@ public final class TargetCheckpointRootVerifier {
             List<com.nereusstream.delay.protocol.EvidenceCursor> evidenceCursors,
             byte[] restoredFromCheckpointId) {}
 
-    private record ImageInspection(LedgerProof ledger, ManifestFields manifestFields) {}
+    private record ImageInspection(
+            LedgerProof ledger, ManifestFields manifestFields, TargetCheckpointSemanticSnapshot snapshot) {}
+
+    /** The immutable inspection consumes one bounded companion for both the fold and later semantic checks. */
+    private record SemanticInput(
+            TargetCheckpointSemanticSnapshot supplied, TargetCheckpointSemanticSnapshot.Limits limits) {
+        SemanticInput {
+            Objects.requireNonNull(limits, "semanticLimits");
+        }
+
+        TargetCheckpointSemanticSnapshot resolve(Path image, List<CheckpointFileInventory> files, boolean persisted) {
+            final var entry = files.stream()
+                    .filter(file -> TargetCheckpointSemanticSnapshotFile.NAME.equals(file.name()))
+                    .findFirst();
+            final TargetCheckpointSemanticSnapshot snapshot;
+            if (supplied == null) {
+                snapshot = TargetCheckpointSemanticSnapshotFile.read(image, limits);
+            } else {
+                supplied.requireBounds(limits);
+                snapshot = supplied;
+            }
+            // An explicit in-memory semantic audit can precede persistence. Any file in the inventory
+            // must be these exact canonical bytes, not merely a matching semantic dependency digest.
+            if (entry.isPresent()) {
+                final var bytes = snapshot.canonicalBytes();
+                if (bytes.length != entry.get().length()
+                        || !Bytes.constantTimeEquals(
+                                Bytes.sha256(bytes), entry.get().checksum())) {
+                    throw new IllegalArgumentException("Target semantic companion differs from its file inventory");
+                }
+            } else if (persisted) {
+                throw new IllegalArgumentException("Target image inventory lacks its semantic companion");
+            }
+            return snapshot;
+        }
+    }
 
     /** One complete immutable image audit followed by mandatory external authentication outside Store monitors. */
     public static LedgerProof auditManifestImageAuthentication(
@@ -2387,6 +2470,61 @@ public final class TargetCheckpointRootVerifier {
                         authority,
                         protection)
                 .ledger();
+    }
+
+    /** Authenticated for this restore attempt only. Retain immutable preimages, not the source DB handle. */
+    static final class RestoreProof {
+        private final RootProof root;
+        private final OriginalFrames frames;
+        private final List<EvidenceCursor> cursors;
+        private final byte[] controls;
+        private final byte[] semantics;
+
+        private RestoreProof(
+                ManifestCompanion authenticated,
+                CheckpointManifest manifest,
+                TargetCheckpointSemanticSnapshot.Limits limits) {
+            root = authenticated.ledger().root();
+            frames = OriginalFrames.from(authenticated.snapshot(), limits);
+            cursors = List.copyOf(manifest.evidenceCursors());
+            final var dependencies = authenticated.ledger().dependencies();
+            controls = dependencies.storedControlsDigest();
+            semantics = dependencies.semanticInputsDigest();
+        }
+
+        RootProof root() {
+            return root;
+        }
+
+        void auditOpened(ShardStore store, RootProof opened, LedgerAuditLimits limits, BoundedReadBudget budget) {
+            final var actual = auditLive(store, opened, limits, budget, frames);
+            if (!cursors.equals(store.runtimeMetadata().evidenceCursors())
+                    || !Bytes.constantTimeEquals(controls, actual.storedControlsDigest())
+                    || !Bytes.constantTimeEquals(semantics, actual.semanticInputsDigest())) {
+                throw new IllegalStateException("installed Target ledger differs from its authenticated image");
+            }
+            if (!budget.beforeTimedWork()) {
+                throw budget.incomplete();
+            }
+        }
+    }
+
+    static RestoreProof authenticateForRestore(
+            Path image,
+            CheckpointManifest manifest,
+            CheckpointManifestLimits limits,
+            ShardStore.TargetRestoreAuthentication target,
+            Runnable protection) {
+        final var authenticated = authenticateManifestCompanion(
+                image,
+                manifest,
+                limits,
+                target.quotaLimits(),
+                target.ledgerLimits(),
+                target.semanticLimits(),
+                target.authority(),
+                protection);
+        return new RestoreProof(authenticated, manifest, target.semanticLimits());
     }
 
     private static ManifestCompanion authenticateManifestCompanion(
@@ -2443,21 +2581,25 @@ public final class TargetCheckpointRootVerifier {
             final TargetCheckpointSemanticSnapshot.Limits semanticLimits) {
         requireFormat2Manifest(manifest, physicalLimits);
         Objects.requireNonNull(semanticLimits, "semanticLimits");
-        final var proof = validateImage(
+        final var inspected = inspectImage(
                 image,
                 manifest.shardId(),
                 physicalLimits,
                 manifest,
                 Objects.requireNonNull(quotaLimits, "quotaLimits"),
                 Objects.requireNonNull(ledgerLimits, "ledgerLimits"),
-                null);
+                null,
+                false,
+                null,
+                new SemanticInput(null, semanticLimits));
+        final var proof = inspected.ledger();
         if (proof.dependencies().migrationRoot() == null
                 && proof.dependencies().controls().stream()
                         .noneMatch(control -> control.family() == ColumnFamily.META
                                 && Arrays.equals(control.key(), KeyCodec.metaFixed(10)))) {
             throw new IllegalArgumentException("Target Manifest requires its initial reader/control snapshot");
         }
-        final var snapshot = TargetCheckpointSemanticSnapshotFile.read(image, semanticLimits);
+        final var snapshot = inspected.snapshot();
         if (snapshot.schemaVersion() < 2) {
             throw new IllegalArgumentException("Target Manifest requires complete original-Control schema 2");
         }
@@ -2494,7 +2636,8 @@ public final class TargetCheckpointRootVerifier {
             final QuotaAuditLimits quotaLimits,
             final LedgerAuditLimits ledgerLimits,
             final CandidateIdentity candidate) {
-        return inspectImage(image, expectedShard, limits, manifest, quotaLimits, ledgerLimits, candidate, false)
+        return inspectImage(
+                        image, expectedShard, limits, manifest, quotaLimits, ledgerLimits, candidate, false, null, null)
                 .ledger();
     }
 
@@ -2506,29 +2649,9 @@ public final class TargetCheckpointRootVerifier {
             QuotaAuditLimits quotaLimits,
             LedgerAuditLimits ledgerLimits,
             CandidateIdentity candidate,
-            boolean requireManifestFields) {
-        return inspectImage(
-                image,
-                expectedShard,
-                limits,
-                manifest,
-                quotaLimits,
-                ledgerLimits,
-                candidate,
-                requireManifestFields,
-                null);
-    }
-
-    private static ImageInspection inspectImage(
-            Path image,
-            ShardId expectedShard,
-            CheckpointManifestLimits limits,
-            CheckpointManifest manifest,
-            QuotaAuditLimits quotaLimits,
-            LedgerAuditLimits ledgerLimits,
-            CandidateIdentity candidate,
             boolean requireManifestFields,
-            com.nereusstream.delay.protocol.TargetMigrationPlan preparedPlan) {
+            com.nereusstream.delay.protocol.TargetMigrationPlan preparedPlan,
+            SemanticInput semantic) {
         Objects.requireNonNull(image, "image");
         Objects.requireNonNull(expectedShard, "expectedShard");
         requireFinitePhysicalLimits(limits);
@@ -2553,6 +2676,9 @@ public final class TargetCheckpointRootVerifier {
                                 && !file.name().contains("/"))) {
             throw new IllegalArgumentException("Target checkpoint is not a complete RocksDB image");
         }
+        final var snapshot = semantic == null
+                ? null
+                : semantic.resolve(image, files, candidate != null || semantic.supplied() == null);
         final List<byte[]> names;
         try (Options options = new Options()) {
             names = RocksDB.listColumnFamilies(options, image.toString());
@@ -2603,8 +2729,13 @@ public final class TargetCheckpointRootVerifier {
                     }
                     final ColumnFamilyHandle defaultHandle = handles.get(
                             familyNames.indexOf(new String(RocksDB.DEFAULT_COLUMN_FAMILY, StandardCharsets.UTF_8)));
-                    dependencies =
-                            TargetCheckpointLedgerAudit.audit(db, familyHandles, defaultHandle, proof, ledgerLimits);
+                    dependencies = TargetCheckpointLedgerAudit.audit(
+                            db,
+                            familyHandles,
+                            defaultHandle,
+                            proof,
+                            ledgerLimits,
+                            semantic == null ? null : OriginalFrames.from(snapshot, semantic.limits()));
                 }
                 ManifestFields fields = null;
                 if (requireManifestFields) {
@@ -2621,7 +2752,7 @@ public final class TargetCheckpointRootVerifier {
                                     .checkpointId();
                     fields = new ManifestFields(checkpoint, Bytes.readU64be(epoch, 0), cursors, restoredFrom);
                 }
-                return new ImageInspection(new LedgerProof(proof, dependencies), fields);
+                return new ImageInspection(new LedgerProof(proof, dependencies), fields, snapshot);
             } catch (RocksDBException failure) {
                 throw new IllegalArgumentException("cannot open Target checkpoint read-only", failure);
             }

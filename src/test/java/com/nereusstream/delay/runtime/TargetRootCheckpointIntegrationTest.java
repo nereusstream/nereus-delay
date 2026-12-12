@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.nereusstream.delay.ownership.InMemoryOwnerLeaseStore;
 import com.nereusstream.delay.ownership.OxiaOwnerLeaseStore;
 import com.nereusstream.delay.ownership.ShardLifecycleState;
@@ -199,6 +200,31 @@ class TargetRootCheckpointIntegrationTest {
             if (outcome.failure() != null) {
                 throw new AssertionError("signed Root candidate creation failed", outcome.failure());
             }
+            final var exact = new TargetCheckpointSemanticSnapshot.Limits(
+                    SEMANTIC.maximumRecords(), snapshot.canonicalBytes().length, SEMANTIC.maximumAdmissionFrameBytes());
+            final var explicit = TargetCheckpointRootVerifier.auditImageSemanticSnapshot(
+                    outcome.checkpointPath(), fixture.scope.shard(), PHYSICAL, QUOTA, LEDGER, snapshot, exact);
+            final var persisted = TargetCheckpointRootVerifier.auditPersistedSemanticSnapshot(
+                    outcome.checkpointPath(), fixture.scope.shard(), PHYSICAL, QUOTA, LEDGER, exact);
+            assertEquals(fixture.earlier, explicit.root().source());
+            assertEquals(explicit.root().source(), persisted.root().source());
+            assertEquals(explicit.root().mutationSequence(), persisted.root().mutationSequence());
+            assertArrayEquals(
+                    explicit.dependencies().storedControlsDigest(),
+                    persisted.dependencies().storedControlsDigest());
+            final var shortLimit = new TargetCheckpointSemanticSnapshot.Limits(
+                    exact.maximumRecords(), exact.maximumBytes() - 1, exact.maximumAdmissionFrameBytes());
+            final var shortage = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> TargetCheckpointRootVerifier.auditImageSemanticSnapshot(
+                            outcome.checkpointPath(),
+                            fixture.scope.shard(),
+                            PHYSICAL,
+                            QUOTA,
+                            LEDGER,
+                            snapshot,
+                            shortLimit));
+            assertEquals("Target semantic snapshot exceeds its byte bound", shortage.getMessage());
             final var files = CheckpointFileInventory.collect(outcome.checkpointPath(), PHYSICAL).stream()
                     .map(file -> new CheckpointManifest.FileEntry(
                             file.name(), file.length(), file.checksum(), file.checksum(), file.checksum(), null))
