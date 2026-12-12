@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Called only from the legacy Catalog runner, under its private temporary directory.
+# Called from isolated Kafka runners under their private temporary directories.
 k2_test_tls() (
     set -euo pipefail
     umask 077
@@ -19,9 +19,13 @@ basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=clientAuth
 EOF
-    identities=(peer bootstrap manager worker)
-    if [[ "${NEREUS_DELAY_K2_VERIFY_RECOVERY_CREDENTIAL:-0}" == "1" ]]; then
-        identities+=(recovery)
+    if [[ "${2:-}" == "history" ]]; then
+        identities=(peer bootstrap worker history)
+    else
+        identities=(peer bootstrap manager worker)
+        if [[ "${NEREUS_DELAY_K2_VERIFY_RECOVERY_CREDENTIAL:-0}" == "1" ]]; then
+            identities+=(recovery)
+        fi
     fi
     for identity in "${identities[@]}"; do
         extensions=client.extensions
@@ -55,5 +59,5 @@ EOF
     # The mounted directory is scoped to these brokers. No client-side private key is mounted.
     chmod 755 broker
     chmod 444 broker/peer.p12 broker/trust.p12 broker/server-ssl.properties
-    rm -f -- ca.key clients/peer.key clients/peer.pem peer.csr bootstrap.csr manager.csr worker.csr recovery.csr
+    rm -f -- ca.key clients/peer.key clients/peer.pem peer.csr bootstrap.csr manager.csr worker.csr recovery.csr history.csr
 )

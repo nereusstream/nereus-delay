@@ -86,7 +86,7 @@ record TargetKafkaReceiptMtlsFixture(
                 configuration(directory, brokers, "worker"));
     }
 
-    private static Map<String, Object> configuration(Path directory, String brokers, String identity) throws Exception {
+    static Map<String, Object> configuration(Path directory, String brokers, String identity) throws Exception {
         return Map.of(
                 "bootstrap.servers", brokers,
                 "security.protocol", "SSL",
