@@ -34,18 +34,35 @@ import java.util.Arrays;
 import java.util.Set;
 import java.util.UUID;
 
-/** Isolated deployment verifier. Only the resolved read-only receipt crosses into the history reader. */
+/** Isolated deployment verifier. Only the resolved read-only receipt crosses into the Source reader. */
 final class SourceHistoryMtlsVerifier {
-    private static final int HISTORY_AND_LOOKUP = 8 | 64;
-    private static final int SOURCE_KEY_VERSION = 1;
-    private static final byte[] PREFIX = Bytes.utf8("k2-history");
+    // Separate Source-use key versions and signed scopes, even with the same restricted mTLS principal.
+    private enum Reader {
+        HISTORY(1, 8 | 64, "k2-history"),
+        OBSERVATION(2, 16 | 64, "k1-observe");
+
+        private final int keyVersion;
+        private final int operations;
+        private final byte[] prefix;
+
+        Reader(int keyVersion, int operations, String prefix) {
+            this.keyVersion = keyVersion;
+            this.operations = operations;
+            this.prefix = Bytes.utf8(prefix);
+        }
+    }
+
     private final SourceTransportCredentialAuthorization.Trust trust;
     private final LocalBrokerMtlsResolver.SourceReceipt receipt;
+    private final RouteSnapshot route;
 
     private SourceHistoryMtlsVerifier(
-            SourceTransportCredentialAuthorization.Trust trust, LocalBrokerMtlsResolver.SourceReceipt receipt) {
+            SourceTransportCredentialAuthorization.Trust trust,
+            LocalBrokerMtlsResolver.SourceReceipt receipt,
+            RouteSnapshot route) {
         this.trust = trust;
         this.receipt = receipt;
+        this.route = route;
     }
 
     static SourceHistoryMtlsVerifier issue(
@@ -56,8 +73,31 @@ final class SourceHistoryMtlsVerifier {
             KafkaSourcePosition source,
             byte[] probe)
             throws Exception {
+        return authorize(Reader.HISTORY, privateRoot, clients, bootstrap, sourceTopic, source, probe);
+    }
+
+    static SourceHistoryMtlsVerifier observe(
+            Path privateRoot,
+            Path clients,
+            String bootstrap,
+            String sourceTopic,
+            KafkaSourcePosition anchor,
+            byte[] probe)
+            throws Exception {
+        return authorize(Reader.OBSERVATION, privateRoot, clients, bootstrap, sourceTopic, anchor, probe);
+    }
+
+    private static SourceHistoryMtlsVerifier authorize(
+            Reader reader,
+            Path privateRoot,
+            Path clients,
+            String bootstrap,
+            String sourceTopic,
+            KafkaSourcePosition source,
+            byte[] probe)
+            throws Exception {
         if (probe.length == 0) {
-            throw new IllegalArgumentException("authenticated history probe required");
+            throw new IllegalArgumentException("authenticated Source probe required");
         }
         final var directory = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"));
         final var root = Files.createDirectory(privateRoot, directory);
@@ -75,7 +115,7 @@ final class SourceHistoryMtlsVerifier {
             material = Files.createDirectory(
                     Files.createDirectory(root.resolve(id), directory).resolve(version), directory);
         } catch (IOException failure) {
-            throw new IOException("cannot create private history material directory");
+            throw new IOException("cannot create private Source material directory");
         }
         final byte[] cert = Files.readAllBytes(clients.resolve("history.pem"));
         privateFile(material.resolve("client-cert-chain.pem"), cert);
@@ -109,8 +149,9 @@ final class SourceHistoryMtlsVerifier {
         final var resource = BrokerResourceIdentity.kafka(
                 new KafkaBrokerResourceIdentity(source.authenticatedClusterId(), source.nativeTopicUuid()));
         final byte[] probeDigest = Bytes.sha256(probe);
-        final var route = route(source, sourceTopic, resource, probeDigest, at, until, routeKey);
-        final byte[] signedRoute = route.canonicalBytes();
+        final byte[] signedRoute = signRoute(source, sourceTopic, resource, probeDigest, at, until, routeKey)
+                .canonicalBytes();
+        final var route = RouteSnapshot.decode(signedRoute, routeKey.getPublic());
         final byte[] deployment = Bytes.sha256(routeKey.getPublic().getEncoded());
         final byte[] tls = resolver.tlsConfigurationDigest();
         final byte[] configuration = Bytes.sha256(issuer.getPublic().getEncoded(), tls, route.snapshotDigest());
@@ -136,13 +177,13 @@ final class SourceHistoryMtlsVerifier {
             CanonicalProtobuf.bytes(out, 14, ref);
             CanonicalProtobuf.bytes(out, 15, refDigest);
             CanonicalProtobuf.bytes(out, 16, fingerprint);
-            CanonicalProtobuf.bytes(out, 17, Bytes.sha256(probeDigest, Bytes.u32be(HISTORY_AND_LOOKUP), PREFIX));
-            CanonicalProtobuf.uint32(out, 18, HISTORY_AND_LOOKUP);
+            CanonicalProtobuf.bytes(out, 17, Bytes.sha256(probeDigest, Bytes.u32be(reader.operations), reader.prefix));
+            CanonicalProtobuf.uint32(out, 18, reader.operations);
             CanonicalProtobuf.bytes(out, 19, new byte[0]);
             CanonicalProtobuf.bytes(out, 20, new byte[0]);
             CanonicalProtobuf.uint32(out, 21, 0);
-            CanonicalProtobuf.bytes(out, 22, PREFIX);
-            CanonicalProtobuf.bytes(out, 23, new byte[0]);
+            CanonicalProtobuf.bytes(out, 22, reader == Reader.HISTORY ? reader.prefix : new byte[0]);
+            CanonicalProtobuf.bytes(out, 23, reader == Reader.OBSERVATION ? reader.prefix : new byte[0]);
             CanonicalProtobuf.bytes(out, 24, new byte[0]);
             CanonicalProtobuf.bytes(out, 25, tls);
             CanonicalProtobuf.bytes(out, 26, at.canonicalBytes());
@@ -172,7 +213,7 @@ final class SourceHistoryMtlsVerifier {
             CanonicalProtobuf.bytes(out, 28, Bytes.sha256(evidence));
             CanonicalProtobuf.bytes(out, 29, verifier);
             CanonicalProtobuf.uint32(out, 30, LocalBrokerMtlsResolver.VERIFIER_VERSION);
-            CanonicalProtobuf.uint32(out, 31, SOURCE_KEY_VERSION);
+            CanonicalProtobuf.uint32(out, 31, reader.keyVersion);
         });
         final byte[] digest = Bytes.sha256(Bytes.utf8("nereus-delay-source-transport-credential\0"), body);
         final var signer = Signature.getInstance("Ed25519");
@@ -180,9 +221,10 @@ final class SourceHistoryMtlsVerifier {
         signer.update(Bytes.sha256(
                 Bytes.utf8("nereus-delay-source-transport-credential-signature\0"),
                 digest,
-                Bytes.u32beBits(SOURCE_KEY_VERSION)));
+                Bytes.u32beBits(reader.keyVersion)));
         final byte[] signature = signer.sign();
-        final var authorization = privateFile(root.resolve("history.bin"), CanonicalProtobuf.message(out -> {
+        final var file = root.resolve(reader == Reader.HISTORY ? "history.bin" : "observation.bin");
+        final var authorization = privateFile(file, CanonicalProtobuf.message(out -> {
             out.writeBytes(body);
             CanonicalProtobuf.bytes(out, 32, digest);
             CanonicalProtobuf.bytes(out, 33, signature);
@@ -190,19 +232,19 @@ final class SourceHistoryMtlsVerifier {
         final var verifiers = CredentialAttestationTrustSet.single(
                 LocalBrokerMtlsResolver.VERIFIER_VERSION,
                 verifier,
-                SOURCE_KEY_VERSION,
+                reader.keyVersion,
                 issuer.getPublic(),
                 at.earliestEpochMs(),
                 until);
         final var trust = new SourceTransportCredentialAuthorization.Trust(
-                deployment, configuration, 1, routeKey.getPublic(), verifiers, Set.of(SOURCE_KEY_VERSION));
+                deployment, configuration, 1, routeKey.getPublic(), verifiers, Set.of(reader.keyVersion));
         final var receipt = resolver.resolveSource(authorization, signedRoute, trust, SourceHistoryMtlsVerifier::now);
         receipt.requireKafkaBootstrap(bootstrap);
         receipt.authorization().requirePosition(source, sourceTopic);
-        return new SourceHistoryMtlsVerifier(trust, receipt);
+        return new SourceHistoryMtlsVerifier(trust, receipt, route);
     }
 
-    private static RouteSnapshot route(
+    private static RouteSnapshot signRoute(
             KafkaSourcePosition source,
             String topic,
             BrokerResourceIdentity resource,
@@ -227,7 +269,7 @@ final class SourceHistoryMtlsVerifier {
                     : ActivationBarrier.empty(resource, i, null, null);
             partitions.add(new RoutePartitionPolicy(i, barrier, quota, 1, probeDigest));
         }
-        // The control-only fixture has no active ingress writer. Its binding is separate from HISTORY.
+        // The control-only fixture has no active ingress writer. Its binding is separate from either reader.
         final byte[] tenant = Bytes.sha256(signer.getPublic().getEncoded());
         final byte[] disabled = Bytes.sha256(Bytes.utf8("disabled-ingress"), tenant);
         return RouteSnapshot.create(
@@ -262,12 +304,17 @@ final class SourceHistoryMtlsVerifier {
         try {
             return Files.write(Files.createFile(file, permissions), bytes);
         } catch (IOException failure) {
-            throw new IOException("cannot install private history material");
+            throw new IOException("cannot install private Source material");
         }
     }
 
     LocalBrokerMtlsResolver.SourceReceipt receipt() {
         return receipt;
+    }
+
+    /** Verified CONTROL_ONLY resource for the independent backlog requireAllowed gate. Grants no new Schedule. */
+    RouteSnapshot route() {
+        return route;
     }
 
     void invalidate() {

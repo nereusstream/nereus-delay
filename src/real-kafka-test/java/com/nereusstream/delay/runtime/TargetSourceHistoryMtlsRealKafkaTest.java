@@ -78,38 +78,10 @@ class TargetSourceHistoryMtlsRealKafkaTest {
         final var shard = fixture.scope.shard();
         final var reader = TargetKafkaReceiptMtlsFixture.configuration(clients, bootstrap, "history");
         final var writer = TargetKafkaReceiptMtlsFixture.configuration(clients, bootstrap, "worker");
-        final var grants = List.of(acl(topic, HISTORY, AclOperation.DESCRIBE), acl(topic, HISTORY, AclOperation.READ));
         try (var setup = Admin.create(TargetKafkaReceiptMtlsFixture.configuration(clients, bootstrap, "bootstrap"))) {
-            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-            while (setup.describeCluster().nodes().get(10, TimeUnit.SECONDS).size() != 3) {
-                if (System.nanoTime() >= deadline) {
-                    throw new IllegalStateException("The three authenticated K1 nodes did not register");
-                }
-                TimeUnit.MILLISECONDS.sleep(100);
-            }
-            final var all = new ArrayList<>(grants);
-            all.add(new AclBinding(
-                    new ResourcePattern(ResourceType.CLUSTER, "kafka-cluster", PatternType.LITERAL),
-                    new AccessControlEntry(WRITER, "*", AclOperation.DESCRIBE, AclPermissionType.ALLOW)));
-            for (String name : List.of(topic, target)) {
-                all.add(acl(name, WRITER, AclOperation.CREATE));
-                all.add(acl(name, WRITER, AclOperation.DESCRIBE));
-            }
-            all.add(acl(topic, WRITER, AclOperation.READ));
-            all.add(acl(topic, WRITER, AclOperation.WRITE));
-            setup.createAcls(all).all().get(15, TimeUnit.SECONDS);
+            final var grants = prepareAccess(setup, topic, target);
             try (var broker = new TargetBaselineKafkaBroker(bootstrap, topic, target, shard, writer)) {
-                final var resource = new ConfigResource(ConfigResource.Type.TOPIC, topic);
-                setup.incrementalAlterConfigs(Map.of(
-                                resource,
-                                List.of(
-                                        new AlterConfigOp(
-                                                new ConfigEntry("retention.ms", "-1"), AlterConfigOp.OpType.SET),
-                                        new AlterConfigOp(
-                                                new ConfigEntry("retention.bytes", "-1"), AlterConfigOp.OpType.SET))))
-                        .all()
-                        .get(15, TimeUnit.SECONDS);
-                requireRetention(setup, resource);
+                final var resource = retain(setup, topic);
                 final var leases = new InMemoryOwnerLeaseStore();
                 final var acquiring = leases.acquire(shard, "k1-history", System.currentTimeMillis(), 240_000)
                         .orElseThrow();
@@ -268,6 +240,60 @@ class TargetSourceHistoryMtlsRealKafkaTest {
             Runnable protect)
             throws Exception {
         final var at = state.admissionSource();
+        final var fingerprint = probeAccess(clients, setup, identity, topic, grants, at);
+        final var config = new HashMap<>(identity);
+        config.putAll(operational);
+        config.put("client.id", "k2-history.verifier");
+        final var observed = KafkaClientArtifactTargetAdmissionHistory.read(config, topic, reference, TIMEOUT, protect);
+        assertTrue(observed.verifySignature(state.fixture().keys.getPublic()));
+        assertArrayEquals(state.admission().encodeFrame(), observed.encodeFrame());
+        return probeEvidence(fingerprint, topic, at, Bytes.sha256(observed.encodeFrame()));
+    }
+
+    static List<AclBinding> prepareAccess(Admin setup, String topic, String target) throws Exception {
+        final var grants = List.of(acl(topic, HISTORY, AclOperation.DESCRIBE), acl(topic, HISTORY, AclOperation.READ));
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (setup.describeCluster().nodes().get(10, TimeUnit.SECONDS).size() != 3) {
+            if (System.nanoTime() >= deadline) {
+                throw new IllegalStateException("The three authenticated K1 nodes did not register");
+            }
+            TimeUnit.MILLISECONDS.sleep(100);
+        }
+        final var all = new ArrayList<>(grants);
+        all.add(new AclBinding(
+                new ResourcePattern(ResourceType.CLUSTER, "kafka-cluster", PatternType.LITERAL),
+                new AccessControlEntry(WRITER, "*", AclOperation.DESCRIBE, AclPermissionType.ALLOW)));
+        for (String name : List.of(topic, target)) {
+            all.add(acl(name, WRITER, AclOperation.CREATE));
+            all.add(acl(name, WRITER, AclOperation.DESCRIBE));
+        }
+        all.add(acl(topic, WRITER, AclOperation.READ));
+        all.add(acl(topic, WRITER, AclOperation.WRITE));
+        setup.createAcls(all).all().get(15, TimeUnit.SECONDS);
+        return grants;
+    }
+
+    static ConfigResource retain(Admin setup, String topic) throws Exception {
+        final var resource = new ConfigResource(ConfigResource.Type.TOPIC, topic);
+        setup.incrementalAlterConfigs(Map.of(
+                        resource,
+                        List.of(
+                                new AlterConfigOp(new ConfigEntry("retention.ms", "-1"), AlterConfigOp.OpType.SET),
+                                new AlterConfigOp(new ConfigEntry("retention.bytes", "-1"), AlterConfigOp.OpType.SET))))
+                .all()
+                .get(15, TimeUnit.SECONDS);
+        requireRetention(setup, resource);
+        return resource;
+    }
+
+    static byte[] probeAccess(
+            Path clients,
+            Admin setup,
+            Map<String, Object> identity,
+            String topic,
+            List<AclBinding> grants,
+            KafkaSourcePosition at)
+            throws Exception {
         final X509Certificate leaf;
         try (var input = Files.newInputStream(clients.resolve("history.pem"))) {
             leaf = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(input);
@@ -303,20 +329,17 @@ class TargetSourceHistoryMtlsRealKafkaTest {
                         cuts.get(partition).offset());
             }
         }
-        final var config = new HashMap<>(identity);
-        config.putAll(operational);
-        config.put("client.id", "k2-history.verifier");
-        final var observed = KafkaClientArtifactTargetAdmissionHistory.read(config, topic, reference, TIMEOUT, protect);
-        assertTrue(observed.verifySignature(state.fixture().keys.getPublic()));
-        assertArrayEquals(state.admission().encodeFrame(), observed.encodeFrame());
-        final byte[] fingerprint = Bytes.sha256(leaf.getEncoded());
+        return Bytes.sha256(leaf.getEncoded());
+    }
+
+    static byte[] probeEvidence(byte[] fingerprint, String topic, KafkaSourcePosition at, byte[] observedDigest) {
         return CanonicalProtobuf.message(out -> {
             CanonicalProtobuf.bytes(out, 1, Bytes.utf8(HISTORY));
             CanonicalProtobuf.bytes(out, 2, fingerprint);
             CanonicalProtobuf.bytes(out, 3, Bytes.utf8(topic));
             CanonicalProtobuf.bytes(out, 4, at.canonicalBytes());
             CanonicalProtobuf.bytes(out, 5, Bytes.utf8("LITERAL:DESCRIBE,READ"));
-            CanonicalProtobuf.bytes(out, 6, Bytes.sha256(observed.encodeFrame()));
+            CanonicalProtobuf.bytes(out, 6, observedDigest);
             CanonicalProtobuf.int64(out, 7, at.offset() + 1);
         });
     }
@@ -329,7 +352,7 @@ class TargetSourceHistoryMtlsRealKafkaTest {
         assertTrue(lease.matchesTargetPublishOwner(owner));
     }
 
-    private static void requireRetention(Admin admin, ConfigResource topic) {
+    static void requireRetention(Admin admin, ConfigResource topic) {
         try {
             final var config = admin.describeConfigs(Set.of(topic))
                     .all()
