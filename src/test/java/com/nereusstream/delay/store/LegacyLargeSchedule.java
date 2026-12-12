@@ -47,6 +47,7 @@ import com.nereusstream.delay.protocol.ProtocolTuple;
 import com.nereusstream.delay.protocol.PublishAdmissionBody;
 import com.nereusstream.delay.protocol.QuotaGrantRef;
 import com.nereusstream.delay.protocol.RetryPolicyRef;
+import com.nereusstream.delay.protocol.RetryPolicySemantic;
 import com.nereusstream.delay.protocol.ScheduleBinding;
 import com.nereusstream.delay.protocol.SelfRoutingId;
 import com.nereusstream.delay.protocol.ShardId;
@@ -68,6 +69,7 @@ import com.nereusstream.delay.runtime.DelayShardConfig;
 import com.nereusstream.delay.runtime.GenerationAggregateState;
 import com.nereusstream.delay.runtime.GenerationRuntimeIndex;
 import com.nereusstream.delay.runtime.InMemoryPayloadProofTrustSetCatalog;
+import com.nereusstream.delay.runtime.InMemoryRetryPolicyCatalog;
 import com.nereusstream.delay.runtime.LaneRecord;
 import com.nereusstream.delay.runtime.MessageStatus;
 import com.nereusstream.delay.runtime.PayloadReservation;
@@ -101,7 +103,8 @@ record LegacyLargeSchedule(
         FilesystemPayloadObjectStore objects,
         OpaquePayloadUploadHandle handle,
         DifferentAddressProof differentAddress,
-        boolean physicalLog) {
+        boolean physicalLog,
+        InMemoryRetryPolicyCatalog policies) {
     private interface DifferentAddressProof {
         CanonicalPayloadCommitProof sign();
     }
@@ -123,7 +126,8 @@ record LegacyLargeSchedule(
             byte[] tuple,
             byte[] tenant,
             OrderingMode order,
-            LegacyCheckpointImageInspectorTest.MigrationLog log)
+            LegacyCheckpointImageInspectorTest.MigrationLog log,
+            RetryPolicySemantic publishing)
             throws Exception {
         final var shard = store.shardId();
         final boolean physicalLog = log != null;
@@ -189,6 +193,11 @@ record LegacyLargeSchedule(
         assertEquals(shard, cut.shardId());
         assertEquals(1, cut.offset());
         SourceReplaySuccessor.strictKafka().validate(before, cut);
+        final var policies = publishing == null ? null : new InMemoryRetryPolicyCatalog();
+        if (policies != null) {
+            assertEquals(publishing.ref(), retry);
+            policies.publish(publishing, before);
+        }
         store.recordControlSnapshot(new CompatibleControlSnapshot(
                 new ShardSubject(shard),
                 List.of(prepare.protocolTuple(), new ProtocolTuple(1, 1, ProtocolTuple.SYSTEM_MUTATION, 1, 1)),
@@ -197,7 +206,23 @@ record LegacyLargeSchedule(
                         Bytes.sha256(Bytes.utf8("legacy-large-grant"), tenant),
                         1,
                         new PublishAdmissionBody.ChargeVector(
-                                10, 65_536, 1 << 20, 0, 10, 65_536, 0, 0, 10, 65_536, 10, 65_536, 0, 0, 0, 1, 0))));
+                                10,
+                                65_536,
+                                1 << 20,
+                                0,
+                                10,
+                                65_536,
+                                publishing == null ? 0 : 1,
+                                publishing == null ? 0 : payload.length,
+                                10,
+                                65_536,
+                                10,
+                                65_536,
+                                0,
+                                0,
+                                0,
+                                1,
+                                0))));
         final var resolver = new ScheduleResolver() {
             @Override
             public ResolvedSchedule resolveSchedule(
@@ -215,7 +240,7 @@ record LegacyLargeSchedule(
                 return new ResolvedPrepare(binding.laneId(), binding.canonicalLaneTuple());
             }
         };
-        final var applier = applier(store, resolver, trust, physicalLog);
+        final var applier = applier(store, resolver, trust, physicalLog, policies);
         assertEquals(
                 StableCode.OK,
                 applier.applySystemMutation(activation, before, control.getPublic())
@@ -252,7 +277,8 @@ record LegacyLargeSchedule(
                 objects,
                 response.issued(),
                 () -> signDifferentAddress(attestation.proof(), signing.getPrivate()),
-                physicalLog);
+                physicalLog,
+                policies);
     }
 
     private static CanonicalPayloadCommitProof signDifferentAddress(CanonicalPayloadCommitProof proof, PrivateKey key) {
@@ -309,14 +335,18 @@ record LegacyLargeSchedule(
     }
 
     private static DelayShard applier(
-            ShardStore store, ScheduleResolver resolver, PayloadProofTrustSetSemantic trust, boolean physicalLog) {
+            ShardStore store,
+            ScheduleResolver resolver,
+            PayloadProofTrustSetSemantic trust,
+            boolean physicalLog,
+            InMemoryRetryPolicyCatalog policies) {
         final var catalog = new InMemoryPayloadProofTrustSetCatalog();
         catalog.publish(trust);
-        return new DelayShard(store, physicalLog ? BROKER_CONFIG : CONFIG, null, null, resolver, catalog);
+        return new DelayShard(store, physicalLog ? BROKER_CONFIG : CONFIG, null, null, resolver, catalog, policies);
     }
 
     DelayShard reopen(ShardStore copy) {
-        return applier(copy, null, trust, physicalLog);
+        return applier(copy, null, trust, physicalLog, policies);
     }
 
     private void requireTrustActivation(DelayShard shard) {

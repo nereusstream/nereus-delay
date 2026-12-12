@@ -41,13 +41,25 @@ public final class DelayShardTestSupport {
      * production code has no equivalent synthetic bridge.
      */
     public static LaneRecord activateTypedLaneReadinessForTest(final DelayShard shard, final DestinationLaneId laneId) {
+        final OwnerIdentity owner = new OwnerIdentity(
+                Bytes.utf8("delay-test-activation-deployment"),
+                Bytes.utf8("delay-test-activation-worker"),
+                1,
+                Bytes.sha256(Bytes.utf8("delay-test-activation-owner")));
+        return activateTypedLaneReadinessForTest(shard, laneId, owner, 1_000);
+    }
+
+    public static LaneRecord activateTypedLaneReadinessForTest(
+            DelayShard shard, DestinationLaneId laneId, OwnerIdentity owner, long now) {
         final ActiveLaneState current = shard.getActiveLaneState(laneId);
         if (current == null) {
             throw new IllegalStateException("test activation requires a typed Lane");
         }
         final CanonicalLaneTuple.Projection tuple = CanonicalLaneTuple.project(current.canonicalLaneTuple());
-        final ChannelResourceIdentity channel = testChannel(tuple, laneId.bytes(), current.laneIncarnation());
-        final ReadyCertificate certificate = testCertificate(shard, laneId, current.laneIncarnation(), channel);
+        final var issued = testEvidence(now, now + 1);
+        final ChannelResourceIdentity channel = testChannel(tuple, laneId.bytes(), current.laneIncarnation(), issued);
+        final ReadyCertificate certificate =
+                testCertificate(shard, laneId, current.laneIncarnation(), channel, owner, issued);
         return shard.activateLaneReadiness(
                 laneId, current.laneIncarnation(), channel, certificate, certificate.evidenceCursors());
     }
@@ -83,12 +95,14 @@ public final class DelayShardTestSupport {
     }
 
     private static ChannelResourceIdentity testChannel(
-            final CanonicalLaneTuple.Projection tuple, final byte[] laneId, final byte[] laneIncarnation) {
+            final CanonicalLaneTuple.Projection tuple,
+            final byte[] laneId,
+            final byte[] laneIncarnation,
+            TrustedUtcIntervalEvidence issuedAt) {
         final byte[] producer = Bytes.utf8("delay-test-activation-producer");
         final byte[] guard = Bytes.sha256(Bytes.utf8("delay-test-activation-guard"));
         final byte[] binding = Bytes.sha256(Bytes.utf8("delay-test-activation-binding"));
         final byte[] fingerprint = Bytes.sha256(Bytes.utf8("delay-test-activation-fingerprint"));
-        final TrustedUtcIntervalEvidence issuedAt = testEvidence(1_000, 1_001);
         final byte[] prefix = CanonicalProtobuf.message(output -> {
             CanonicalProtobuf.uint32(output, 1, AdapterKind.KAFKA.wireValue());
             CanonicalProtobuf.uint32(output, 2, ChannelKind.BASELINE_PRODUCER.wireValue());
@@ -110,7 +124,7 @@ public final class DelayShardTestSupport {
                 binding,
                 fingerprint,
                 issuedAt,
-                9_000,
+                issuedAt.earliestEpochMs() + 8_000,
                 1);
         return new ChannelResourceIdentity(
                 AdapterKind.KAFKA,
@@ -136,12 +150,9 @@ public final class DelayShardTestSupport {
             final DelayShard shard,
             final DestinationLaneId laneId,
             final byte[] laneIncarnation,
-            final ChannelResourceIdentity channel) {
-        final OwnerIdentity owner = new OwnerIdentity(
-                Bytes.utf8("delay-test-activation-deployment"),
-                Bytes.utf8("delay-test-activation-worker"),
-                1,
-                Bytes.sha256(Bytes.utf8("delay-test-activation-owner")));
+            final ChannelResourceIdentity channel,
+            OwnerIdentity owner,
+            TrustedUtcIntervalEvidence issuedAt) {
         final UUID topic = channel.targetResource().kafka().nativeTopicUuid();
         final byte[] barrier = ActivationBarrier.kafka(
                         channel.targetResource(), (int) channel.physicalPartition(), 0, 0)
@@ -167,8 +178,8 @@ public final class DelayShardTestSupport {
             CanonicalProtobuf.bytes(output, 8, cursor);
             CanonicalProtobuf.uint32(output, 9, 1);
             CanonicalProtobuf.uint32(output, 10, 1);
-            CanonicalProtobuf.int64(output, 11, 8_000);
-            CanonicalProtobuf.bytes(output, 12, testEvidence(1_000, 1_001).canonicalBytes());
+            CanonicalProtobuf.int64(output, 11, issuedAt.earliestEpochMs() + 7_000);
+            CanonicalProtobuf.bytes(output, 12, issuedAt.canonicalBytes());
             CanonicalProtobuf.uint64(output, 13, channel.credentialBindingGeneration());
             CanonicalProtobuf.bytes(output, 14, channel.credentialBindingDigest());
             CanonicalProtobuf.bytes(output, 15, channel.resolvedCredentialVersionFingerprintDigest());
