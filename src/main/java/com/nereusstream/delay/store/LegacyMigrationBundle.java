@@ -1796,9 +1796,16 @@ public final class LegacyMigrationBundle {
                             spec.supportingRows());
                     continue;
                 }
-                if (proof != null
-                        && (reservation.status() == PayloadReservationStatus.RESERVED
-                                || reservation.status() == PayloadReservationStatus.COMMITTED)) {
+                // Receipt custody alone cannot move a retained Message's object into the Target domain.
+                final boolean convertCommitted = reservation.status() == PayloadReservationStatus.COMMITTED
+                        && projectCommittedReservation(
+                                plan,
+                                reservation,
+                                proof,
+                                previousReservation,
+                                actual.value().rows(),
+                                desired);
+                if (convertCommitted || proof != null && reservation.status() == PayloadReservationStatus.RESERVED) {
                     requireNoLegacyObligations(after.entries(), after.applied(), reservation.delayMessageId());
                     final var oldBindingRow = Objects.requireNonNull(
                             bindings.get(Bytes.hex(reservation.delayMessageId().bytes())), "original Prepare binding");
@@ -1828,6 +1835,9 @@ public final class LegacyMigrationBundle {
                                                 TargetScheduleBinding.VALUE_TYPE)
                                         .payload());
                     } else {
+                        if (convertCommitted) {
+                            throw new IllegalStateException("converted Commit lacks its actual payload owner");
+                        }
                         binding = TargetScheduleBinding.importedPrefix(
                                 plan,
                                 reference(tail.locate(oldBindingRow.ordinal() + 1)),
@@ -1846,21 +1856,13 @@ public final class LegacyMigrationBundle {
                                 reservation.intent().orderingMode() == OrderingMode.DELIVERY_TIME_FIFO
                                         ? requireOrderingDomain(mapping)
                                         : null);
-                        owner = reservation.status() == PayloadReservationStatus.RESERVED
-                                ? TargetQuotaPayloadOwner.importedPrefixReserved(
-                                        binding,
-                                        plan,
-                                        reservation.reservationId(),
-                                        mapping.legacyProjection().tenantRouteScopeDigest(),
-                                        spec.accounting(),
-                                        plan.newLineage())
-                                : TargetQuotaPayloadOwner.importedPrefixCommitted(
-                                        binding,
-                                        plan,
-                                        reservation,
-                                        mapping.legacyProjection().tenantRouteScopeDigest(),
-                                        spec.accounting(),
-                                        plan.newLineage());
+                        owner = TargetQuotaPayloadOwner.importedPrefixReserved(
+                                binding,
+                                plan,
+                                reservation.reservationId(),
+                                mapping.legacyProjection().tenantRouteScopeDigest(),
+                                spec.accounting(),
+                                plan.newLineage());
                     }
                     requireReferences(binding, mapping, spec);
                     final TargetReservationRecord convertedReservation;
@@ -2021,6 +2023,74 @@ public final class LegacyMigrationBundle {
     }
 
     private record TargetSnapshot(Map<String, TargetRow> rows, SourcePosition source, long sequence) {}
+
+    private static boolean projectCommittedReservation(
+            TargetMigrationPlan plan,
+            PayloadReservation original,
+            ReservationConversion proof,
+            TargetReservationRecord previous,
+            Map<String, TargetRow> prior,
+            Map<String, TargetRow> desired) {
+        final var id = original.delayMessageId();
+        final var key = TargetKeyCodec.message(id);
+        final var lookup = value(
+                prior,
+                ColumnFamily.ID,
+                Bytes.concat(
+                        new byte[] {TargetKeyCodec.RESERVATION_LOOKUP_TAG, TargetKeyCodec.KEY_FORMAT},
+                        original.reservationId()));
+        final var ownerRaw = value(
+                prior,
+                ColumnFamily.META,
+                Bytes.concat(
+                        new byte[] {TargetKeyCodec.QUOTA_PAYLOAD_OWNER_TAG, TargetKeyCodec.KEY_FORMAT}, id.bytes()));
+        if (previous == null) {
+            if (lookup != null || ownerRaw != null || value(prior, ColumnFamily.ID, key) != null) {
+                throw new IllegalStateException("Native Commit lost its reservation primary");
+            }
+            if (value(desired, ColumnFamily.ID, key) == null) {
+                return false;
+            }
+        }
+        if (proof == null) {
+            throw new AuditUnavailable("converted Commit lost original receipt/object custody");
+        }
+        if (previous != null) {
+            final byte[] index = previous.status() == PayloadReservationStatus.RESERVED ? lookup : null;
+            if (!id.equals(previous.locator().messageId())
+                    || !Arrays.equals(previous.reservationId(), original.reservationId())
+                    || lookup == null
+                    || ownerRaw == null
+                    || previous.migrationOrigin() == null
+                    || !Arrays.equals(lookup, value(prior, ColumnFamily.ID, previous.key()))
+                    || !Arrays.equals(index, value(prior, ColumnFamily.ID, previous.targetIndexKey()))
+                    || !Arrays.equals(index, value(prior, ColumnFamily.TIMELINE, previous.expiryKey()))
+                    || !Arrays.equals(
+                            previous.migrationOrigin().originalReceipt().frame(),
+                            proof.receipt().originalBytes())
+                    || previous.status() == PayloadReservationStatus.COMMITTED
+                            && !Objects.equals(previous.committedPayload(), original.committedPayload())) {
+                throw new IllegalStateException("old Commit conflicts with existing Native reservation custody");
+            }
+            final var owner = TargetQuotaPayloadOwner.decode(
+                    TargetValueEnvelope.decode(ownerRaw, TargetQuotaPayloadOwner.VALUE_TYPE)
+                            .payload());
+            final var digest = owner.initialBindingDigest();
+            final var binding = TargetScheduleBinding.decodeReferenced(
+                    digest,
+                    TargetValueEnvelope.decode(
+                                    Objects.requireNonNull(
+                                            value(prior, ColumnFamily.ID, TargetKeyCodec.scheduleBinding(digest)),
+                                            "existing Native reservation binding"),
+                                    TargetScheduleBinding.VALUE_TYPE)
+                            .payload());
+            previous.migrationOrigin().requirePlan(plan, binding);
+            previous.requireBinding(binding);
+            owner.requireInitialBinding(binding);
+            previous.requireOwner(owner);
+        }
+        return true;
+    }
 
     private static void requireNoUnprojectedNativeActivity(Map<String, TargetRow> rows, TargetMigrationPlan plan) {
         final java.util.Set<String> prefixSources = new java.util.HashSet<>();

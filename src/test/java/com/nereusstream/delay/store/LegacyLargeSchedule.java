@@ -17,7 +17,10 @@ import com.nereusstream.delay.protocol.CanonicalPayloadCommitProof;
 import com.nereusstream.delay.protocol.CanonicalProtobuf;
 import com.nereusstream.delay.protocol.CanonicalScheduleIntent;
 import com.nereusstream.delay.protocol.CanonicalTargetPartition;
+import com.nereusstream.delay.protocol.CapacityDimension;
+import com.nereusstream.delay.protocol.CapacityVector;
 import com.nereusstream.delay.protocol.CommandId;
+import com.nereusstream.delay.protocol.CommandType;
 import com.nereusstream.delay.protocol.CommitLargeScheduleBody;
 import com.nereusstream.delay.protocol.CompatibleControlSnapshot;
 import com.nereusstream.delay.protocol.ControlRef;
@@ -73,6 +76,7 @@ import com.nereusstream.delay.runtime.RuntimeReadiness;
 import com.nereusstream.delay.runtime.ScheduleResolver;
 import com.nereusstream.delay.runtime.SystemMutationResult;
 import com.nereusstream.delay.runtime.TargetCommandStore;
+import com.nereusstream.delay.runtime.TerminalGenerationRecord;
 import com.nereusstream.delay.runtime.TimelineWorkRef;
 import java.nio.file.Path;
 import java.security.KeyPair;
@@ -415,6 +419,100 @@ record LegacyLargeSchedule(
                 reserved.encode(),
                 store.getValue(ColumnFamily.TIMELINE, expiry, 5).payload());
         requireCustody(reserved, receipt);
+    }
+
+    /** Verify the old canceled generation and its original proof without replaying any of the three commands. */
+    void requireCanceled(ShardStore store, PreparedCommand canceled, SourcePosition at) {
+        final long sequence = store.latestSequenceNumber();
+        final var shard = reopen(store);
+        requireTrustActivation(shard);
+        final var id = prepare.delayMessageId();
+        assertEquals(CommandType.CANCEL, canceled.type());
+        assertEquals(id, canceled.delayMessageId());
+        assertEquals(at, store.appliedShardLogPosition());
+        assertEquals(4, store.shardMutationSequence());
+        final var preparedAt = receipt.appliedSourcePosition();
+        final var reservation = shard.getReservation(receipt.reservationId());
+        assertEquals(PayloadReservationStatus.COMMITTED, reservation.status());
+        final var committedAt = commitPosition(reservation);
+        assertEquals(1, ((KafkaSourcePosition) preparedAt).offset());
+        assertEquals(2, committedAt.offset());
+        assertEquals(3, ((KafkaSourcePosition) at).offset());
+        SourceReplaySuccessor.strictKafka().validate(preparedAt, committedAt);
+        SourceReplaySuccessor.strictKafka().validate(committedAt, at);
+        requireCommand(store, shard, prepare, preparedAt, StableCode.OK, null, 0);
+        requireCommand(store, shard, commit, committedAt, StableCode.SCHEDULED, MessageStatus.SCHEDULED, 1);
+        requireCommand(store, shard, canceled, at, StableCode.CANCELED, MessageStatus.CANCELED, 2);
+
+        requireCustody(reservation, receipt);
+        assertEquals(binding, shard.getScheduleBinding(id));
+        assertNull(store.get(
+                ColumnFamily.TIMELINE,
+                KeyCodec.reservationExpiry(receipt.reservationExpiryEpochMs(), receipt.reservationId())));
+        final var message = shard.getMessage(id);
+        assertEquals(MessageStatus.CANCELED, message.status());
+        assertEquals(0, message.generation());
+        assertEquals(2, message.stateVersion());
+        assertEquals(OrderingMode.BEST_EFFORT, message.orderingMode());
+        assertEquals(binding.laneId(), message.laneId());
+        assertEquals(binding.intent().deliverAtEpochMs(), message.deliverAtEpochMs());
+        assertEquals(binding.intent().expireAtEpochMs(), message.expireAtEpochMs());
+        assertEquals(committedPayload(), message.payloadReference());
+        assertArrayEquals(committedAt.canonicalBytes(), message.scheduleSourcePosition());
+        assertEquals(
+                GenerationRuntimeIndex.none(GenerationAggregateState.CANCELED, List.of(), 0, 0, false, 2),
+                message.runtimeIndex());
+        final var terminal = new TerminalGenerationRecord(
+                id, 0, MessageStatus.CANCELED, StableCode.CANCELED, 2, at.canonicalBytes(), false);
+        assertArrayEquals(terminal.encode(), shard.getTerminalGeneration(id, 0).encode());
+        assertNull(store.get(
+                ColumnFamily.TIMELINE,
+                KeyCodec.timelineDue(
+                        binding.laneId(), message.deliverAtEpochMs(), committedAt.sourceOrderToken(), id, 0)));
+        assertNull(store.get(
+                ColumnFamily.TIMELINE, KeyCodec.timelineExpiry(message.expireAtEpochMs(), binding.laneId(), id, 0)));
+
+        // The canceled object stays protected, while only the Lane slot remains on the old usage ledgers.
+        final var lanes = shard.laneQuotaUsage();
+        assertArrayEquals(
+                lanes.canonicalBytes(),
+                store.getValue(ColumnFamily.META, KeyCodec.metaQuota(3), 7).payload());
+        assertEquals(1, lanes.entries().size());
+        final var lane = lanes.entries().getFirst();
+        assertEquals(binding.laneId(), lane.laneId());
+        assertArrayEquals(LaneRecord.initial(binding.laneId(), preparedAt).laneIncarnation(), lane.laneIncarnation());
+        final long[] amounts = new long[CapacityDimension.COUNT];
+        amounts[CapacityDimension.LANE_COUNT.wireValue() - 1] = 1;
+        final var expected = new CapacityVector(amounts);
+        assertEquals(expected, lane.usage().toCapacityVector());
+        assertArrayEquals(
+                expected.canonicalBytes(),
+                store.getValue(ColumnFamily.META, KeyCodec.metaQuota(2), 7).payload());
+        assertEquals(sequence, store.latestSequenceNumber());
+    }
+
+    private static void requireCommand(
+            ShardStore store,
+            DelayShard shard,
+            PreparedCommand command,
+            SourcePosition at,
+            StableCode code,
+            MessageStatus status,
+            long stateVersion) {
+        final var id = command.commandId();
+        final var result = new CommandResult(
+                ApplyStatus.APPLIED, code, status == null ? -1 : 0, stateVersion, status, at.canonicalBytes());
+        final var first = Bytes.concat(
+                Bytes.u32be(2),
+                Bytes.lp32(command.protocolTuple().canonicalBytes()),
+                command.commandHash(),
+                Bytes.lp32(result.encode()));
+        assertArrayEquals(
+                first,
+                store.getValue(ColumnFamily.DEDUPE, KeyCodec.dedupeCommand(id), 1)
+                        .payload());
+        assertEquals(result, shard.getCommandResult(id));
+        assertTrue(shard.matchesCommandPosition(id, at));
     }
 
     /** The Lane retains its Prepare incarnation, while the first ORDERED work uses the actual Commit position. */
