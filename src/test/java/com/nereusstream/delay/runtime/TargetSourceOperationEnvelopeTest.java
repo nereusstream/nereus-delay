@@ -17,6 +17,8 @@ import com.nereusstream.delay.protocol.SelfRoutingId;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardLogFrame;
 import com.nereusstream.delay.protocol.TargetMigrationArchiveSourceFrame;
+import com.nereusstream.delay.runtime.TargetSourceOperationEnvelope.Reads;
+import com.nereusstream.delay.runtime.TargetSourceOperationEnvelope.Row;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -328,10 +330,13 @@ class TargetSourceOperationEnvelopeTest {
     }
 
     private static Object planReads(Object plan, Object capabilities) throws ReflectiveOperationException {
-        final var planCost = TargetSourceOperationEnvelope.class.getDeclaredMethod(
-                "planCost", plan.getClass(), capabilities.getClass(), long.class);
+        final var envelope = TargetSourceOperationEnvelope.class;
+        final var costs = Class.forName(envelope.getName() + "$ReadCosts");
+        final var constructor = costs.getDeclaredConstructor(long.class);
+        constructor.setAccessible(true);
+        final var planCost = envelope.getDeclaredMethod("planCost", plan.getClass(), capabilities.getClass(), costs);
         planCost.setAccessible(true);
-        return member(planCost.invoke(null, plan, capabilities, 0L), "reads");
+        return member(planCost.invoke(null, plan, capabilities, constructor.newInstance(0L)), "reads");
     }
 
     private static long countReads(Object reads, String rowName) throws ReflectiveOperationException {
@@ -355,6 +360,25 @@ class TargetSourceOperationEnvelopeTest {
         final var field = receiver.getClass().getDeclaredField(name);
         field.setAccessible(true);
         return field.get(receiver);
+    }
+
+    @Test
+    void repeatedChoicesChargeEveryOccurrenceAndRecomputeForNewInput() {
+        final var archive = new Reads().add(Row.ARCHIVE_ROW, 1);
+        final var choice = Reads.either(archive, new Reads().add(Row.STORE_SEQUENCE, 2));
+        final var other = Reads.either(new Reads().add(Row.FENCE, 3), new Reads());
+        final var all = new Reads().add(choice).add(choice).add(other).add(choice);
+        assertEquals(9, all.records());
+        for (long frame : new long[] {4096, 64L << 20}) {
+            assertEquals(3 * archive.bytes(frame) + other.bytes(frame), all.bytes(frame));
+            assertEquals(3 * archive.rawArrays(frame) + other.rawArrays(frame), all.rawArrays(frame));
+        }
+        archive.add(Row.ARCHIVE_ROW, 3);
+        assertEquals(15, all.records());
+        final var large = Reads.either(new Reads().add(Row.FENCE, Long.MAX_VALUE / 2 + 1), new Reads());
+        assertThrows(
+                ArithmeticException.class,
+                () -> new Reads().add(large).add(large).records());
     }
 
     @Test

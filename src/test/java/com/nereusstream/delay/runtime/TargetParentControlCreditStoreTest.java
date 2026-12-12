@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.assessment.DataResetManifest;
 import com.nereusstream.delay.ownership.TargetParentControlCreditMutationFactory;
+import com.nereusstream.delay.ownership.TargetSourceAuthorityPreparation;
 import com.nereusstream.delay.protocol.ArtifactGenerationSet;
 import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
@@ -50,6 +51,7 @@ import com.nereusstream.delay.protocol.TargetProtocolRootIssuerEvidence;
 import com.nereusstream.delay.protocol.TargetQuotaGrant;
 import com.nereusstream.delay.protocol.TargetQuotaIncarnation;
 import com.nereusstream.delay.protocol.TargetQuotaUsage;
+import com.nereusstream.delay.protocol.TargetResourceReclaimBody;
 import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
 import com.nereusstream.delay.store.ColumnFamily;
 import com.nereusstream.delay.store.KeyCodec;
@@ -236,6 +238,11 @@ class TargetParentControlCreditStoreTest {
                                 mode.equals("rejected") ? ApplyStatus.REJECTED : ApplyStatus.APPLIED,
                                 mode.equals("rejected") ? StableCode.UNAUTHORIZED_SYSTEM_MUTATION : StableCode.OK);
                     }
+                    if (mode.equals("wrong-purpose")) {
+                        // Only the schema-19 payload summary is active here. Size its reclaim
+                        // alternatives before the later parent request fails for missing activation.
+                        assertSummaryEnvelope(store, initialized.backend());
+                    }
                     parentAt = source(at, at.offset() + 1, 101);
                 }
                 assertNull(store.get(
@@ -356,6 +363,23 @@ class TargetParentControlCreditStoreTest {
             assertEquals(before, store.latestSequenceNumber());
             assertNull(store.get(ColumnFamily.META, parent.definition().key()));
         }
+    }
+
+    private static void assertSummaryEnvelope(ShardStore store, TargetStoreBackend backend) {
+        final long sequence = store.latestSequenceNumber();
+        final var bounds = backend.guardedRead(
+                budget(),
+                reader -> {
+                    final var computed = TargetSourceOperationEnvelope.required(reader);
+                    reader.requireWithinElapsedBudget();
+                    return computed;
+                },
+                (metadata, scope) -> guard());
+        assertEquals(sequence, store.latestSequenceNumber());
+        assertEquals(TargetResourceReclaimBody.MAX_OPERATIONS, bounds.maximumTargets());
+        assertTrue(bounds.requiresSourceFrameQualification());
+        assertThrows(TargetSourceAuthorityPreparation.InputUnavailable.class, bounds::retainedBytes);
+        assertThrows(TargetSourceAuthorityPreparation.InputUnavailable.class, bounds::allocatedBytes);
     }
 
     private Activation activation(TargetProtocolStoreTestFixture fixture, ShardStore store, int version) {

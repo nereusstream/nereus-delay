@@ -98,6 +98,7 @@ import java.util.EnumMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.ToLongFunction;
 
 /** Closed Target Source costs. These computed numbers grant neither history nor physical allocation authority. */
 public final class TargetSourceOperationEnvelope {
@@ -568,14 +569,7 @@ public final class TargetSourceOperationEnvelope {
             for (var values : rows.values()) {
                 total = Math.addExact(total, Math.addExact(values[0], values[1]));
             }
-            for (var choices : alternatives) {
-                long maximum = 0;
-                for (var choice : choices) {
-                    maximum = Math.max(maximum, choice.records());
-                }
-                total = Math.addExact(total, maximum);
-            }
-            return total;
+            return addAlternatives(total, Reads::records);
         }
 
         long bytes() {
@@ -592,14 +586,7 @@ public final class TargetSourceOperationEnvelope {
                                 Math.multiplyExact(values[0], entry.getKey().key),
                                 Math.multiplyExact(values[1], entry.getKey().stored(frameBytes))));
             }
-            for (var choices : alternatives) {
-                long maximum = 0;
-                for (var choice : choices) {
-                    maximum = Math.max(maximum, choice.bytes(frameBytes));
-                }
-                total = Math.addExact(total, maximum);
-            }
-            return total;
+            return addAlternatives(total, choice -> choice.bytes(frameBytes));
         }
 
         long rawArrays() {
@@ -615,10 +602,21 @@ public final class TargetSourceOperationEnvelope {
                                 Math.addExact(entry.getValue()[1], entry.getValue()[2]),
                                 entry.getKey().nv(frameBytes)));
             }
+            return addAlternatives(total, choice -> choice.rawArrays(frameBytes));
+        }
+
+        // add(Reads) appends the same choice array for every repetition. Only the maximum
+        // is shared within this traversal. Each occurrence still contributes to the total.
+        private long addAlternatives(long total, ToLongFunction<Reads> cost) {
+            Reads[] previous = null;
+            long maximum = 0;
             for (var choices : alternatives) {
-                long maximum = 0;
-                for (var choice : choices) {
-                    maximum = Math.max(maximum, choice.rawArrays(frameBytes));
+                if (choices != previous) {
+                    maximum = 0;
+                    for (var choice : choices) {
+                        maximum = Math.max(maximum, cost.applyAsLong(choice));
+                    }
+                    previous = choices;
                 }
                 total = Math.addExact(total, maximum);
             }
@@ -3519,8 +3517,9 @@ public final class TargetSourceOperationEnvelope {
         families.addAll(sourceReplayFamilies(c));
         long records = 0, bytes = 0, writes = 0, written = 0, allocated = 0, retained = 0, maximumFrame = 0;
         int counters = 2, targets = 1, domains = 1;
+        final var readCosts = new ReadCosts(frame);
         for (var plan : families) {
-            final var cost = planCost(plan, c, frame);
+            final var cost = planCost(plan, c, readCosts);
             records = Math.max(records, cost.reads.records());
             bytes = Math.max(bytes, cost.reads.bytes(frame));
             writes = Math.max(writes, cost.writeRecords);
@@ -3631,11 +3630,50 @@ public final class TargetSourceOperationEnvelope {
 
     private record PlanCost(Reads reads, long writeRecords, long writeBytes, Material material) {}
 
-    private static Material readMaterial(Reads reads, long frame) {
-        return readMaterial(reads, frame, null);
+    /**
+     * One evaluation has one frame bound. Reuse only the immutable unit costs, never a read count,
+     * alternative or held material from an earlier step. Archive copy cohorts have their own size.
+     */
+    private static final class ReadCosts {
+        private final long frame;
+        private final EnumMap<Row, Material> projections = new EnumMap<>(Row.class);
+        private Material parentOrigin;
+
+        private ReadCosts(long frame) {
+            this.frame = frame;
+        }
+
+        private Material projection(Row row) {
+            final var known = projections.get(row);
+            if (known != null) {
+                return known;
+            }
+            final long payload = row.payload(frame);
+            final var wrappers = new Material(
+                    TargetRecordAccounting.envelopeDecodedPayloadCopies(payload, 1),
+                    Math.multiplyExact(3L, payload),
+                    payload,
+                    0,
+                    3);
+            final var projection = Material.array(row.key)
+                    .hold(Material.array(row.nv(frame)))
+                    .hold(wrappers)
+                    .hold(Material.typed(
+                            TargetRecordAccounting.envelopeDecodeMaterial(materialRow(row, frame), frame)));
+            projections.put(row, projection);
+            return projection;
+        }
+
+        private Material parentOrigin() {
+            if (parentOrigin == null) {
+                parentOrigin = Material.typed(TargetRecordAccounting.envelopeParentOriginMaterial());
+            }
+            return parentOrigin;
+        }
     }
 
-    private static Material readMaterial(Reads reads, long frame, Edit copyCohort) {
+    private static Material readMaterial(Reads reads, ReadCosts costs, Edit copyCohort) {
+        final long frame = costs.frame;
         var material = Material.empty();
         for (var entry : reads.rows.entrySet()) {
             final var row = entry.getKey();
@@ -3644,19 +3682,7 @@ public final class TargetSourceOperationEnvelope {
             final long present =
                     Math.addExact(counts[1], row == Row.ARCHIVE_COPY && copyCohort != null ? 0 : counts[2]);
             if (present != 0) {
-                final long payload = row.payload(frame);
-                final var wrappers = new Material(
-                        TargetRecordAccounting.envelopeDecodedPayloadCopies(payload, 1),
-                        Math.multiplyExact(3L, payload),
-                        payload,
-                        0,
-                        3);
-                final var projection = Material.array(row.key)
-                        .hold(Material.array(row.nv(frame)))
-                        .hold(wrappers)
-                        .hold(Material.typed(
-                                TargetRecordAccounting.envelopeDecodeMaterial(materialRow(row, frame), frame)));
-                material = material.hold(projection.repeat(present));
+                material = material.hold(costs.projection(row).repeat(present));
                 if (row == Row.FIRST) {
                     material =
                             material.temporary(Material.typed(TargetRecordAccounting.envelopeSystemResultFromMaterial())
@@ -3680,10 +3706,17 @@ public final class TargetSourceOperationEnvelope {
                 material = material.hold(group.repeat(repetitions));
             }
         }
+        // Same frame and copy cohort within this call. Retain each occurrence in order,
+        // including its temporary peak above everything already held.
+        Reads[] previous = null;
+        var selected = Material.empty();
         for (var choices : reads.alternatives) {
-            var selected = Material.empty();
-            for (var choice : choices) {
-                selected = selected.alternative(readMaterial(choice, frame, copyCohort));
+            if (choices != previous) {
+                selected = Material.empty();
+                for (var choice : choices) {
+                    selected = selected.alternative(readMaterial(choice, costs, copyCohort));
+                }
+                previous = choices;
             }
             material = material.hold(selected);
         }
@@ -3692,8 +3725,7 @@ public final class TargetSourceOperationEnvelope {
                             materialRow(entry.getKey(), frame), frame))
                     .repeat(entry.getValue()));
         }
-        material = material.temporary(Material.typed(TargetRecordAccounting.envelopeParentOriginMaterial())
-                .repeat(reads.parentOriginMaterials));
+        material = material.temporary(costs.parentOrigin().repeat(reads.parentOriginMaterials));
         return material.temporary(new Material(reads.localAllocated, reads.localRetained, 0, 0, 0));
     }
 
@@ -4083,12 +4115,12 @@ public final class TargetSourceOperationEnvelope {
         return reads;
     }
 
-    private static PlanCost planCost(Plan plan, Capabilities c, long frame) {
-        final var ordinary = planCost(plan, c, frame, false);
+    private static PlanCost planCost(Plan plan, Capabilities c, ReadCosts costs) {
+        final var ordinary = planCost(plan, c, costs, false);
         if (!c.migration || c.generation < 21 || plan.migrationNoArchiveTail || plan.source.startsWith("f2/")) {
             return ordinary;
         }
-        final var tail = planCost(plan, c, frame, true);
+        final var tail = planCost(plan, c, costs, true);
         return new PlanCost(
                 Reads.either(ordinary.reads, tail.reads),
                 Math.max(ordinary.writeRecords, tail.writeRecords),
@@ -4096,9 +4128,10 @@ public final class TargetSourceOperationEnvelope {
                 ordinary.material.alternative(tail.material));
     }
 
-    private static PlanCost planCost(Plan plan, Capabilities c, long frame, boolean tail) {
+    private static PlanCost planCost(Plan plan, Capabilities c, ReadCosts costs, boolean tail) {
+        final long frame = costs.frame;
         final var reads = new Reads().add(plan.direct);
-        var material = readMaterial(plan.direct, frame);
+        var material = readMaterial(plan.direct, costs, null);
         final var constructed = new IdentityHashMap<Edit, Boolean>();
         for (var assembly : plan.assemblies) {
             for (var edit : assembly.business) {
@@ -4209,7 +4242,7 @@ public final class TargetSourceOperationEnvelope {
                     copyCohort = edit;
                 }
             }
-            var pass = readMaterial(assemblyReads, frame, copyCohort);
+            var pass = readMaterial(assemblyReads, costs, copyCohort);
             // requireTail and appendTail each compare both original frames, then each new row/head encodes once.
             if (tail && c.sourceFrameBytes >= 0) {
                 pass = pass.hold(f2FrameMaterial(frame, tailRows + 5L, 0));
