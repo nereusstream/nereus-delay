@@ -1673,6 +1673,23 @@ public final class TargetWorkerProcessRuntime {
         }
     }
 
+    void handoffPulsarMigration(
+            TargetWorkerSourceStartup source,
+            com.nereusstream.delay.store.ShardStore next,
+            com.nereusstream.delay.store.ShardStore.ReadPlan<com.nereusstream.delay.protocol.TargetMigrationRoot>
+                    checked,
+            TargetWorkerSourceStartup.PulsarPreparation handoff) {
+        final TargetMigrationProcessDriver original;
+        synchronized (this) {
+            requireSourceAssemblyAdmission(source);
+            original = Objects.requireNonNull(migrations.get(next.shardId()), "original migration custody owner");
+        }
+        // An initial adoption driver owns its maintenance Store, never the Startup's replacement handle.
+        if (original.compatibilityRecovery()) {
+            original.handoffPulsar(source, next, checked, handoff);
+        }
+    }
+
     private synchronized TargetMigrationProcessDriver migrationRecovery(TargetWorkerSourceStartup source) {
         requireSourceAssemblyAdmission(source);
         final var original = migrations.get(source.sourceScopeForExitBinding().shard());

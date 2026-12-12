@@ -75,9 +75,11 @@ import com.nereusstream.delay.protocol.ProtocolTestFixtures;
 import com.nereusstream.delay.protocol.ProtocolTuple;
 import com.nereusstream.delay.protocol.PublishAdmissionBody;
 import com.nereusstream.delay.protocol.PublishAdmissionBodyTest;
+import com.nereusstream.delay.protocol.PulsarSourcePosition;
 import com.nereusstream.delay.protocol.QuotaGrantRef;
 import com.nereusstream.delay.protocol.RetryPolicySemantic;
 import com.nereusstream.delay.protocol.RouteIncarnation;
+import com.nereusstream.delay.protocol.RouteSnapshot;
 import com.nereusstream.delay.protocol.ScheduleBinding;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
@@ -385,8 +387,8 @@ class LegacyCheckpointImageInspectorTest {
     }
 
     private static SystemMutation signedFence(
-            KafkaSourcePosition source, DelayShardConfig shardConfig, java.security.KeyPair key) {
-        final long now = source.brokerLogAppendTimeEpochMs();
+            SourcePosition source, DelayShardConfig shardConfig, java.security.KeyPair key) {
+        final long now = source.brokerPersistenceTimeEpochMs();
         final var shard = source.shardId();
         final var time = new TrustedUtcIntervalEvidence(
                 now,
@@ -420,7 +422,7 @@ class LegacyCheckpointImageInspectorTest {
             List<LegacyMigrationBundle.ExternalRecord> external,
             TargetQuotaIncarnation target) {}
 
-    private static ObjectSchedule objectSchedule(Path tempDir, MigrationLog log) throws Exception {
+    private static ObjectSchedule objectSchedule(Path tempDir, MigrationLog log, boolean pulsar) throws Exception {
         final var capability = new ProfileSemanticEnvelope(
                 ProfileKind.DELIVERY_CAPABILITY,
                 Bytes.utf8("capability"),
@@ -474,8 +476,8 @@ class LegacyCheckpointImageInspectorTest {
                 Bytes.sha256(Bytes.utf8("payload")),
                 bytes(32, 48),
                 bytes(32, 49));
-        final var pending =
-                pendingImage(tempDir, PendingLane.OPEN, null, descriptor, destination.ref(), capability.ref(), log);
+        final var pending = pendingImage(
+                tempDir, PendingLane.OPEN, null, descriptor, destination.ref(), capability.ref(), log, pulsar);
         return mappedSchedule(pending, destination, capability);
     }
 
@@ -550,15 +552,27 @@ class LegacyCheckpointImageInspectorTest {
         migrateSchedule(tempDir, Service.OXIA, null);
     }
 
+    @Test
+    @org.junit.jupiter.api.Tag("real-service")
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "NEREUS_DELAY_OXIA_ENDPOINT", matches = ".+")
+    void reopensMigratedPulsarStoreWithSuccessorAssignment() throws Exception {
+        migrateSchedule(tempDir, Service.PULSAR, null);
+    }
+
     private enum Service {
         LOCAL,
         MINIO,
-        OXIA
+        OXIA,
+        PULSAR;
+
+        boolean usesOxia() {
+            return this == OXIA || this == PULSAR;
+        }
     }
 
     private static void migrateSchedule(Path tempDir, Service serviceKind, MigrationLog log) throws Exception {
         final boolean minio = serviceKind == Service.MINIO;
-        final var f = objectSchedule(tempDir, log);
+        final var f = objectSchedule(tempDir, log, serviceKind == Service.PULSAR);
         final var pending = f.pending();
         final var originalFiles = CheckpointFileInventory.collect(pending.image());
         final var objects = Files.createDirectory(tempDir.resolve("sealed"));
@@ -569,7 +583,7 @@ class LegacyCheckpointImageInspectorTest {
         final var limits =
                 new TargetMigrationImporter.Limits(new TargetStoreBackend.WriteLimits(128, 1 << 20), 8, 1, 1, 1024);
         try (var held = new ScheduleHold(pending, f.mapping(), f.spec(), f.external(), bounds.maxRetainedBytes());
-                var resources = serviceKind == Service.OXIA
+                var resources = serviceKind.usesOxia()
                         ? WorkerRuntimeTestSupport.openWithSyntheticObservation(config)
                         : new SharedRocksDbResources(config)) {
             final var material = LegacyMigrationBundle.prepare(pending.view(), held, bounds);
@@ -703,9 +717,9 @@ class LegacyCheckpointImageInspectorTest {
                                 : new LocalCompanionObjects(
                                         objects, pending.view().manifest(), "TAIL"));
             }
-            if (serviceKind == Service.OXIA) {
+            if (serviceKind.usesOxia()) {
                 assertEquals(0, resources.registeredPhysicalUsageSources());
-                assertEquals(2, publications.size());
+                assertEquals(serviceKind == Service.PULSAR ? 1 : 2, publications.size());
                 for (var published : publications) {
                     published.restore(config, resources, limits);
                 }
@@ -957,7 +971,20 @@ class LegacyCheckpointImageInspectorTest {
         }
     }
 
-    private static KafkaSourcePosition nextPosition(KafkaSourcePosition cut) {
+    private static SourcePosition nextPosition(SourcePosition previous) {
+        if (previous instanceof PulsarSourcePosition p) {
+            return new PulsarSourcePosition(
+                    p.shardId(),
+                    p.brokerResourceIncarnation(),
+                    p.physicalTopic(),
+                    p.ledgerId(),
+                    p.entryId() + 1,
+                    0,
+                    1,
+                    PulsarSourcePosition.EntryKind.NON_BATCH,
+                    p.brokerPersistenceTimeEpochMs() + 1);
+        }
+        final var cut = (KafkaSourcePosition) previous;
         return new KafkaSourcePosition(
                 cut.shardId(),
                 cut.authenticatedClusterId(),
@@ -1021,11 +1048,14 @@ class LegacyCheckpointImageInspectorTest {
                 check.intent.preparedAt(), aggregate(store, importer.root()).mutation());
 
         final var old = new DelayShard(copy.store(), DelayShardConfig.defaults());
-        final var cut = (KafkaSourcePosition) plan.baseline().source();
+        final var cut = plan.baseline().source();
         final var signing = keys.fence;
         final var fence = signedFence(cut, DelayShardConfig.defaults(), signing);
         final var at = log == null ? nextPosition(cut) : log.append(fence);
-        SourceReplaySuccessor.strictKafka().validate(cut, at);
+        final SourceReplaySuccessor adjacent = cut instanceof PulsarSourcePosition
+                ? (previous, current) -> nextPosition(previous).equals(current)
+                : SourceReplaySuccessor.strictKafka();
+        adjacent.validate(cut, at);
         final var entry = new SourceReplayMutation(fence, at, null, null);
         final var outcome = old.applySystemMutation(fence, at, signing.getPublic());
         assertEquals(StableCode.OK, outcome.stableCode());
@@ -1084,7 +1114,7 @@ class LegacyCheckpointImageInspectorTest {
         assertEquals(tail.projectionEvidence().object(), prefix.projection());
         assertEquals(prefix.at(), aggregate(store, importer.root()).mutation());
         final var actualA = log == null ? nextPosition(at) : log.append(exact.mutation());
-        SourceReplaySuccessor.strictKafka().validate(at, actualA);
+        adjacent.validate(at, actualA);
         final long prefixSequence = store.latestSequenceNumber();
         assertEquals(
                 "A2 Root issuer statement lacks original independent policy/signature/pin",
@@ -1145,6 +1175,9 @@ class LegacyCheckpointImageInspectorTest {
                     prefix,
                     new TargetMigrationPayloadMaterials(check.sealed.material(), check.held, bounds, objects));
             final var parent = formalCheckpoint(dependencies, activated, history, resources, serviceKind, null);
+            if (serviceKind == Service.PULSAR) {
+                return List.of(parent);
+            }
             if (serviceKind == Service.OXIA) {
                 final var later = duplicateAtNextPosition(dependencies, activated, check);
                 return List.of(parent, formalCheckpoint(later, activated, history, resources, serviceKind, parent));
@@ -1414,7 +1447,8 @@ class LegacyCheckpointImageInspectorTest {
                 inputs,
                 authenticated.manifest().manifestSha256(),
                 image.resolveSibling("published"),
-                parent == null ? "migration-adoption/" + UUID.randomUUID() : parent.namespace());
+                parent == null ? "migration-adoption/" + UUID.randomUUID() : parent.namespace(),
+                serviceKind == Service.PULSAR ? MigrationOxiaAdoption.pulsarRoute(plan) : null);
         if (parent != null) {
             TargetCheckpointCandidateTestBridge.withManagedClient(resources, activated::requireCurrent, session -> {
                 final var catalog = new OxiaSyncCheckpointPublicationBackend(session, published.namespace(), physical);
@@ -1441,7 +1475,7 @@ class LegacyCheckpointImageInspectorTest {
                         catalog.checkpointHead().latest().manifestSha256());
                 return null;
             });
-        } else if (serviceKind == Service.OXIA) {
+        } else if (serviceKind.usesOxia()) {
             MigrationOxiaAdoption.verify(
                     resources,
                     activated,
@@ -1451,7 +1485,8 @@ class LegacyCheckpointImageInspectorTest {
                     published.objectRoot(),
                     (copy, manifest) -> TargetCheckpointRootVerifier.authenticateImage(
                             copy, manifest, physical, quota, ledger, semantic, authority, activated::requireCurrent),
-                    published.namespace());
+                    published.namespace(),
+                    published.pulsarRoute());
         }
         check.requireSchedule(store);
         check.requireImage(check.candidate);
@@ -1508,7 +1543,11 @@ class LegacyCheckpointImageInspectorTest {
     }
 
     private record PublishedMigration(
-            CheckpointInputs inputs, byte[] manifestDigest, Path objectRoot, String namespace) {
+            CheckpointInputs inputs,
+            byte[] manifestDigest,
+            Path objectRoot,
+            String namespace,
+            RouteSnapshot pulsarRoute) {
         CheckpointUploadIntent pending() {
             return inputs.pending();
         }
@@ -1559,7 +1598,8 @@ class LegacyCheckpointImageInspectorTest {
                         if (opens.incrementAndGet() == 2 && pending().parentCheckpointId() == null) {
                             recoverBindingAndShadow(store, actual, config, resources, limits);
                         }
-                    });
+                    },
+                    pulsarRoute);
             assertEquals(2, opens.get());
         }
 
@@ -2122,7 +2162,7 @@ class LegacyCheckpointImageInspectorTest {
     @ParameterizedTest
     @EnumSource(HistoryCase.class)
     void readsOnlyOriginalScheduleHistoryAfterCheckingAllFixedMigrationRecords(HistoryCase scenario) throws Exception {
-        final var fixture = objectSchedule(tempDir, null);
+        final var fixture = objectSchedule(tempDir, null, false);
         final var pending = fixture.pending();
         final var spec = fixture.spec();
         final var source = spec.originalCommand();
@@ -2613,7 +2653,7 @@ class LegacyCheckpointImageInspectorTest {
                 new ProfileRef(Bytes.utf8("pending-destination"), 1, bytes(32, 22), ProfileKind.DESTINATION);
         final var capability =
                 new ProfileRef(Bytes.utf8("pending-capability"), 1, bytes(32, 23), ProfileKind.DELIVERY_CAPABILITY);
-        return pendingImage(tempDir, control, payload, null, destination, capability, null);
+        return pendingImage(tempDir, control, payload, null, destination, capability, null, false);
     }
 
     private static PendingImage pendingImage(
@@ -2623,7 +2663,8 @@ class LegacyCheckpointImageInspectorTest {
             CommittedPayloadDescriptor object,
             ProfileRef destination,
             ProfileRef capability,
-            MigrationLog log)
+            MigrationLog log,
+            boolean pulsar)
             throws Exception {
         final var shard = log == null ? new ShardId(RouteIncarnation.random(), 0) : log.shard();
         final var config = ShardStoreConfig.defaults(tempDir.resolve("pending-store"));
@@ -2647,9 +2688,11 @@ class LegacyCheckpointImageInspectorTest {
                 null,
                 null);
         final var command = PreparedCommand.schedule(shard, intent, now + 20_000);
-        final var source = log == null
-                ? new KafkaSourcePosition(shard, "pending-origin", UUID.randomUUID(), 1, null, now)
-                : log.append(command);
+        final SourcePosition source = pulsar
+                ? MigrationOxiaAdoption.pulsarPosition(shard, now)
+                : log == null
+                        ? new KafkaSourcePosition(shard, "pending-origin", UUID.randomUUID(), 1, null, now)
+                        : log.append(command);
         final var resolver = new ScheduleResolver() {
             @Override
             public ResolvedSchedule resolveSchedule(
@@ -2677,7 +2720,7 @@ class LegacyCheckpointImageInspectorTest {
             }
         };
         final CheckpointManifest manifest;
-        final KafkaSourcePosition cut;
+        final SourcePosition cut;
         final byte[] lastFrame;
         try (var resources = new SharedRocksDbResources(config);
                 var store = ShardStore.open(config, shard, resources)) {
@@ -2708,9 +2751,8 @@ class LegacyCheckpointImageInspectorTest {
                         2,
                         KeyCodec.metaLane(lane),
                         LaneRecordEnvelope.active(legacyLane.encode()).canonicalBytes()));
-                cut = new KafkaSourcePosition(
-                        shard, source.authenticatedClusterId(), source.nativeTopicUuid(), 2, null, now + 1);
-                lastFrame = pauseLane(applier, lane, cut, now + 20_000);
+                cut = nextPosition(source);
+                lastFrame = pauseLane(applier, lane, (KafkaSourcePosition) cut, now + 20_000);
                 assertEquals(AdmissionGate.ADMIN_PAUSED, applier.getLane(lane).admissionGate());
                 assertEquals(
                         MessageStatus.SCHEDULED,
@@ -2804,7 +2846,7 @@ class LegacyCheckpointImageInspectorTest {
             Path image,
             LegacyCheckpointStateInventory.CompleteView view,
             PreparedCommand command,
-            KafkaSourcePosition cut,
+            SourcePosition cut,
             byte[] lastFrameDigest,
             LegacyMigrationBundle.LaneMapping mapping) {
         MissingMessageNoFuture hold() {
@@ -2968,7 +3010,7 @@ class LegacyCheckpointImageInspectorTest {
     private static class MissingMessageNoFuture implements LegacyMigrationBundle.Held {
         private final LegacyCheckpointStateInventory.CompleteView view;
         private final PreparedCommand command;
-        private final KafkaSourcePosition source;
+        private final SourcePosition source;
         private final byte[] frameSha256;
         private final List<LegacyMigrationBundle.LaneMapping> mappings;
         private final long retained;
@@ -2978,7 +3020,7 @@ class LegacyCheckpointImageInspectorTest {
         private MissingMessageNoFuture(
                 LegacyCheckpointStateInventory.CompleteView view,
                 PreparedCommand command,
-                KafkaSourcePosition source,
+                SourcePosition source,
                 byte[] frameSha256,
                 List<LegacyMigrationBundle.LaneMapping> mappings,
                 long retained) {
@@ -4588,7 +4630,7 @@ class LegacyCheckpointImageInspectorTest {
             final ShardId shard,
             final ShardStore store,
             final byte[] checkpointId,
-            final KafkaSourcePosition source) {
+            final SourcePosition source) {
         final List<CheckpointManifest.FileEntry> files = CheckpointFileInventory.collect(image).stream()
                 .map(file -> new CheckpointManifest.FileEntry(
                         file.name(),

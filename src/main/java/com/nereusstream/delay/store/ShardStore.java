@@ -4816,7 +4816,8 @@ public final class ShardStore implements AutoCloseable {
                 || db.getLatestSequenceNumber() != expectedSequence) {
             throw new IllegalStateException("Source cut changed before its original Store commit barrier");
         }
-        final var frozen = new FrozenSourceCut(this, actual, expectedSequence, metadata.storeIncarnation());
+        final var frozen = new FrozenSourceCut(
+                this, actual, expectedSequence, shardMutationSequence(), metadata.storeIncarnation());
         fenceForUncleanClose();
         return frozen;
     }
@@ -4827,7 +4828,15 @@ public final class ShardStore implements AutoCloseable {
         private final long sequence;
         private final byte[] incarnation;
 
-        private FrozenSourceCut(ShardStore original, SourcePosition position, long sequence, byte[] incarnation) {
+        private final long mutationSequence;
+
+        private FrozenSourceCut(
+                ShardStore original,
+                SourcePosition position,
+                long sequence,
+                long mutationSequence,
+                byte[] incarnation) {
+            this.mutationSequence = mutationSequence;
             this.original = original;
             this.position = position;
             this.sequence = sequence;
@@ -4850,6 +4859,38 @@ public final class ShardStore implements AutoCloseable {
                         || !Arrays.equals(incarnation, original.metadata.storeIncarnation())
                         || !original.dbClosed && original.db.getLatestSequenceNumber() != sequence) {
                     throw new IllegalStateException("original frozen Source cut is no longer retained");
+                }
+            }
+        }
+
+        /** A frozen writer may finish only before Native teardown of this exact original Store. */
+        public void requireWriterExit(ShardStore store) {
+            synchronized (original) {
+                requireCurrent();
+                if (store != original || original.closed.get() || original.dbClosed) {
+                    throw new IllegalStateException("Journal handoff lost its original frozen Store");
+                }
+            }
+        }
+
+        /** Reopening may change RocksDB bookkeeping, but cannot move the frozen Source or business cut. */
+        public void requireReopened(ShardStore previous, ShardStore reopened) {
+            requireCurrent();
+            if (previous != original || !originalClosed() || reopened == original) {
+                throw new IllegalStateException("Source reactivation has not closed the exact prior Store");
+            }
+            synchronized (reopened) {
+                reopened.ensureOpen();
+                if (reopened.targetInstall == null
+                        || !original.dbPath.equals(reopened.dbPath)
+                        || !Arrays.equals(original.metadata.encode(), reopened.metadata.encode())
+                        || mutationSequence != reopened.shardMutationSequence()
+                        || reopened.appliedShardLogPosition() == null
+                        || !Arrays.equals(
+                                position.canonicalBytes(),
+                                reopened.appliedShardLogPosition().canonicalBytes())) {
+                    throw new IllegalStateException(
+                            "successor Store changed the original incarnation, database or Source cut");
                 }
             }
         }

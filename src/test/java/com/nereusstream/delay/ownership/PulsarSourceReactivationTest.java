@@ -88,14 +88,18 @@ class PulsarSourceReactivationTest {
         final RouteIncarnation incarnation = new RouteIncarnation(bytes(16, 2));
         final ShardId shard = new ShardId(incarnation, 0);
         final SourceAssignment previous = assignment(shard, bytes(32, 80), 1, 21);
-        final SourceAssignment successor = assignment(shard, bytes(32, 81), 2, 22);
         final RouteSnapshot route = route(incarnation, previous, 1);
-        final PulsarSourceReactivation transition =
-                new PulsarSourceReactivation(route.snapshotDigest(), previous, successor);
         final WorkerAssignment previousWorker =
                 new WorkerAssignment("worker-a", previous, 1, bytes(32, 90), route.snapshotDigest());
-        final WorkerAssignment successorWorker =
-                new WorkerAssignment("worker-a", successor, 2, bytes(32, 90), route.snapshotDigest());
+        final var barrier = (PulsarActivationBarrier)
+                assignment(shard, bytes(32, 81), 2, 22).activationBarrier();
+        final var successorWorker =
+                TargetWorkerSourceStartup.PulsarPreparation.successorAssignment(previousWorker, barrier);
+        final var successor = successorWorker.sourceAssignment();
+        assertEquals(SourceAssignment.ID_LENGTH, successor.assignmentId().length);
+        assertEquals(2, successor.assignmentEpoch());
+        final PulsarSourceReactivation transition =
+                new PulsarSourceReactivation(route.snapshotDigest(), previous, successor);
         final InMemoryWorkerAssignmentAuthority assignments = new InMemoryWorkerAssignmentAuthority();
         final WorkerAssignmentAuthority.Publication previousPublication = assignments.publish(previousWorker, 0);
         final InMemoryOwnerLeaseStore backend = new InMemoryOwnerLeaseStore();
@@ -176,22 +180,21 @@ class PulsarSourceReactivationTest {
 
     private static SourceAssignment assignment(
             final ShardId shard, final byte[] assignmentId, final long epoch, final long generation) {
-        return assignment(
+        return assignment(shard, assignmentId, epoch, generation, barrier(shard, generation));
+    }
+
+    static PulsarActivationBarrier barrier(ShardId shard, long generation) {
+        return new PulsarActivationBarrier(
                 shard,
-                assignmentId,
-                epoch,
+                RESOURCE,
+                "persistent://public/default/source-partition-0",
+                10,
+                20,
+                0,
+                1,
                 generation,
-                new PulsarActivationBarrier(
-                        shard,
-                        RESOURCE,
-                        "persistent://public/default/source-partition-0",
-                        10,
-                        20,
-                        0,
-                        1,
-                        generation,
-                        ATTESTATION,
-                        false));
+                ATTESTATION,
+                false);
     }
 
     private static SourceAssignment assignment(
@@ -203,7 +206,7 @@ class PulsarSourceReactivationTest {
         return new SourceAssignment(shard, assignmentId, epoch, barrier);
     }
 
-    private static RouteSnapshotProvider provider(final RouteSnapshot route) {
+    static RouteSnapshotProvider provider(final RouteSnapshot route) {
         return new RouteSnapshotProvider() {
             @Override
             public RouteSnapshot activeForNewSchedule(
@@ -226,16 +229,29 @@ class PulsarSourceReactivationTest {
 
     private static RouteSnapshot route(
             final RouteIncarnation incarnation, final SourceAssignment previous, final long controlVersion) {
+        return route(
+                incarnation,
+                (PulsarActivationBarrier) previous.activationBarrier(),
+                controlVersion,
+                TENANT.tenantRoutingScope(),
+                NOW);
+    }
+
+    static RouteSnapshot route(
+            RouteIncarnation incarnation,
+            PulsarActivationBarrier barrier,
+            long controlVersion,
+            byte[] tenantRoutingScope,
+            long now) {
         try {
             final KeyPair keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-            final PulsarActivationBarrier barrier = (PulsarActivationBarrier) previous.activationBarrier();
             final BrokerResourceIdentity resource = BrokerResourceIdentity.pulsar(
                     new PulsarBrokerResourceIdentity("standalone", RESOURCE, barrier.physicalTopic(), 7));
             final PulsarIngressRouteResource ingress = new PulsarIngressRouteResource(
                     "standalone",
                     "persistent://public/default/source",
                     List.of(new PulsarPhysicalPartitionIdentity(0, barrier.physicalTopic(), RESOURCE, 7)));
-            final long now = 1_000;
+            final long from = Math.max(0, now - 100);
             final ActivationBarrier routeBarrier = ActivationBarrier.pulsar(
                     resource,
                     0,
@@ -245,10 +261,10 @@ class PulsarSourceReactivationTest {
                     barrier.batchSize(),
                     barrier.guardedSourceConnectionGeneration(),
                     barrier.resourceGuardAttestationDigest());
-            return RouteSnapshot.create(
+            final var signed = RouteSnapshot.create(
                     incarnation,
                     TENANT.authenticatedTenantScopeHash(),
-                    TENANT.tenantRoutingScope(),
+                    tenantRoutingScope,
                     RouteLifecycle.ACTIVE_FOR_NEW,
                     now + 500,
                     ingress,
@@ -268,13 +284,13 @@ class PulsarSourceReactivationTest {
                     10,
                     4_096,
                     100,
-                    900,
-                    3_000,
+                    from,
+                    now + 2_000,
                     new IngressCredentialBindingRef(bytes(32, 120), 1, bytes(32, 121), bytes(32, 122), bytes(32, 123)),
                     bytes(32, 124),
                     new TrustedUtcIntervalEvidence(
-                            900,
-                            901,
+                            from,
+                            from + 1,
                             TrustedUtcIntervalEvidence.Source.CERTIFIED_HOST_CLOCK,
                             bytes(8, 125),
                             1,
@@ -285,6 +301,9 @@ class PulsarSourceReactivationTest {
                             null),
                     1,
                     keys.getPrivate());
+            final var verified = RouteSnapshot.decode(signed.canonicalBytes(), keys.getPublic());
+            verified.requireUsableForNewSchedule(TENANT.authenticatedTenantScopeHash(), tenantRoutingScope, now);
+            return verified;
         } catch (Exception failure) {
             throw new IllegalStateException("cannot create Pulsar reactivation Route fixture", failure);
         }

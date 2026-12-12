@@ -38,7 +38,7 @@ public final class TargetOwnerRecoveryCoordinator {
     private final RecoveryPin pin;
     private final CheckpointManifest manifest;
     private final Runnable protection;
-    private final Runnable completionProtection;
+    private final Runnable heldProtection;
     private final ReplayTurnBudget turnBudget;
     private final WorkClassExecutionRegistry workClasses;
     private final LongSupplier clock;
@@ -73,7 +73,7 @@ public final class TargetOwnerRecoveryCoordinator {
     private SourcePosition boundReaderCut;
     private boolean deferForSourceReactivation;
     private boolean sourceReadyForReactivation;
-    private boolean reactivationReaderReleased;
+    private Runnable releasedReaderProtection;
     private com.nereusstream.delay.scheduler.WorkClassTask lastSourceAction;
     private TargetWorkerRecoverySource replayTailReader;
     private SourcePosition replayTailAppliedAt;
@@ -624,11 +624,25 @@ public final class TargetOwnerRecoveryCoordinator {
         return true;
     }
 
-    synchronized void releaseReaderForSourceReactivation(TargetWorkerRecoverySource reader) {
-        if (!sourceReadyForReactivation || reader != boundReader || !reader.cleanupComplete()) {
-            throw new IllegalStateException("original paused reader has not actually exited");
+    /** Only the original Startup can switch from the live replay cursor to the retained Source hold. */
+    synchronized void releaseRecoveryReader(TargetWorkerRecoverySource reader) {
+        final var local = localRecoveryProtection;
+        if (!sourceReadyForReactivation && !complete
+                || completedRoot == null
+                || pending != null
+                || pendingEntry != null
+                || lastSourceAction != null
+                        && workClasses.state(lastSourceAction).isPresent()
+                || reader == null
+                || reader != replayTailReader
+                || boundReader != null && reader != boundReader
+                || local != null && (reader != local.reader || local.input != sloRecoveryInput)
+                || !reader.cleanupComplete()) {
+            throw new IllegalStateException("original recovery action and reader have not actually exited");
         }
-        reactivationReaderReleased = true;
+        final Runnable retained = local == null ? heldProtection : local.input::requireSourceCurrent;
+        retained.run();
+        releasedReaderProtection = retained;
     }
 
     synchronized void deferForSourceReactivation() {
@@ -671,16 +685,17 @@ public final class TargetOwnerRecoveryCoordinator {
     /** Retained read protections only; the caller must separately hold the private frozen Owner/Store receipt. */
     synchronized void requireSourcePreparationProtection() {
         if (!sourceReadyForReactivation
-                || !reactivationReaderReleased
+                || releasedReaderProtection == null
                 || pending != null
                 || pendingEntry != null
                 || lastSourceAction != null
                         && workClasses.state(lastSourceAction).isPresent()) {
             throw new IllegalStateException("original Source action/reader has not actually left its pause");
         }
-        completionProtection.run();
+        releasedReaderProtection.run();
         if (catalog != null) {
             catalog.validatePublishedRestoreCandidate(manifest);
+            releasedReaderProtection.run();
         }
     }
 
@@ -891,8 +906,7 @@ public final class TargetOwnerRecoveryCoordinator {
         this.source.requireGuarded();
         this.catalog = checkpointRestore ? Objects.requireNonNull(catalog, "catalog") : null;
         this.pin = checkpointRestore ? Objects.requireNonNull(pin, "pin") : null;
-        final var heldProtection = Objects.requireNonNull(protection, "protection");
-        completionProtection = heldProtection;
+        heldProtection = Objects.requireNonNull(protection, "protection");
         this.protection = () -> {
             this.source.requireCurrent();
             heldProtection.run();
@@ -1273,7 +1287,7 @@ public final class TargetOwnerRecoveryCoordinator {
     }
 
     private OwnerLease requireLease(boolean allowActive) {
-        protection.run();
+        currentProtection().run();
         final long now = clock.getAsLong();
         final var current = authorities
                 .leases()
@@ -1289,13 +1303,20 @@ public final class TargetOwnerRecoveryCoordinator {
                         && !(allowActive && current.state() == ShardLifecycleState.ACTIVE_FOR_COMMANDS)) {
             throw new IllegalStateException("Target recovery Owner/session/time changed");
         }
+        if (releasedReaderProtection != null) {
+            releasedReaderProtection.run();
+        }
         lastNow = now;
         lease = current;
         return current;
     }
 
+    private Runnable currentProtection() {
+        return releasedReaderProtection == null ? protection : releasedReaderProtection;
+    }
+
     private void requireCatalog() {
-        final var held = complete || reactivationReaderReleased ? completionProtection : protection;
+        final var held = currentProtection();
         held.run();
         if (catalog == null) {
             return;
@@ -1337,6 +1358,7 @@ public final class TargetOwnerRecoveryCoordinator {
     /** Full recovery/Claim completion, distinct from the first paused Source reactivation cut. */
     synchronized boolean readyForJournalHandoff() {
         if (!complete
+                || replayTailReader != null && releasedReaderProtection == null
                 || sourceReadyForReactivation
                 || pending != null
                 || pendingEntry != null
@@ -1352,6 +1374,9 @@ public final class TargetOwnerRecoveryCoordinator {
     /** Builds an active Source runtime only from the final, still-current recovery audit and held authorities. */
     public synchronized TargetSourceApplyRuntime activeRuntime() {
         // The legacy branch keeps its original reader-bound successor and therefore still requires that reader.
+        if (releasedReaderProtection != null) {
+            throw new IllegalStateException("the released recovery reader cannot authorize active delivery");
+        }
         source.requireCurrent();
         return activeRuntime(authorities.successor());
     }
@@ -1361,6 +1386,9 @@ public final class TargetOwnerRecoveryCoordinator {
      */
     public synchronized TargetSourceApplyRuntime activeRuntime(SourceReplaySuccessor activeSuccessor) {
         Objects.requireNonNull(activeSuccessor, "actual active Source successor");
+        if (replayTailReader != null && releasedReaderProtection == null) {
+            throw new IllegalStateException("original recovery reader has not exited before active Source handoff");
+        }
         final var root = completedRoot();
         requireCatalog();
         final var active = activeLease();

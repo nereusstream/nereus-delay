@@ -335,6 +335,7 @@ GRADLE_USER_HOME="$delay_gradle_user_home" \
         --tests com.nereusstream.delay.store.OxiaRealRecoveryAuthoritySmokeTest \
         --tests com.nereusstream.delay.store.OxiaRealCheckpointPublicationSmokeTest \
         --tests com.nereusstream.delay.store.LegacyCheckpointImageInspectorTest.recoversMigrationAssignmentAfterCatalogAdoption \
+        --tests com.nereusstream.delay.store.LegacyCheckpointImageInspectorTest.reopensMigratedPulsarStoreWithSuccessorAssignment \
         --tests com.nereusstream.delay.route.OxiaRealRouteAuthoritySmokeTest \
         --tests com.nereusstream.delay.route.OxiaRealRouteWorkerAssignmentSmokeTest \
         --tests com.nereusstream.delay.gateway.OxiaRealGatewayAuditSinkSmokeTest \

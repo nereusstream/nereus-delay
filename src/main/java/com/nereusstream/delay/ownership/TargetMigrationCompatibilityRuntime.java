@@ -1023,6 +1023,27 @@ public final class TargetMigrationCompatibilityRuntime {
         }
     }
 
+    /** Checks the completed replay binding before the original Driver can accept a successor Store. */
+    synchronized void requirePulsarExit(ShardStore prior, ShardStore next) {
+        if (stopping
+                || runtime == null
+                || !bindingStopped
+                || target != prior
+                || !prior.isClosed()
+                || selected != null && !closedEntry
+                || !ioExited(runtime)
+                || failure(runtime) != null) {
+            throw new IllegalStateException("original migration replay has not completed its P1 handoff");
+        }
+        if (takeover == null
+                && !Arrays.equals(
+                        shadow.store().appliedShardLogPosition().canonicalBytes(),
+                        next.appliedShardLogPosition().canonicalBytes())) {
+            throw new IllegalStateException("P1 handoff lost the original synchronized shadow cut");
+        }
+        requireInputsCurrent(next.metadata());
+    }
+
     synchronized void stopBinding(TargetSourceApplyRuntime actual) {
         if (runtime != actual) {
             return;

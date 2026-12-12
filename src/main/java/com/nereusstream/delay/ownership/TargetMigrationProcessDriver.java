@@ -360,6 +360,48 @@ public final class TargetMigrationProcessDriver {
         reopenedSource = source;
     }
 
+    /** Transfers the opened handle only. The same Driver retains historical custody, shadow and reservations. */
+    void handoffPulsar(
+            TargetWorkerSourceStartup source,
+            ShardStore next,
+            ShardStore.ReadPlan<TargetMigrationRoot> checked,
+            TargetWorkerSourceStartup.PulsarPreparation handoff) {
+        final ShardStore prior;
+        final TargetMigrationCompatibilityRuntime retained;
+        synchronized (this) {
+            if (!compatibilityRecovery
+                    || reopenedSource != source
+                    || state != State.COMPLETE
+                    || !serviceAdmitted()
+                    || !recoveredRoot.equals(checked.value())
+                    || !frameDecodeLoans.isEmpty()
+                    || reader == null && archiveTakeover == null) {
+                throw new IllegalStateException("P1 handoff requires the original completed compatibility recovery");
+            }
+            prior = target;
+            retained = Objects.requireNonNull(compatibility);
+        }
+        process.requireMigrationRecoveryAdmission(this, source, next);
+        if (reader != null && !reader.cleanupComplete()) {
+            throw new IllegalStateException("migration history reader has not exited");
+        }
+        retained.requirePulsarExit(prior, next);
+        handoff.requireMigrationHandoff(source, prior, next, assignment);
+        final var successor = source.acceptedAssignment();
+        process.requireMigrationRecoveryAdmission(this, source, next);
+        synchronized (this) {
+            if (target != prior || !serviceAdmitted() || compatibility != retained) {
+                throw new IllegalStateException("migration lost the original P1 custody owner during handoff");
+            }
+            next.withReadView(checked.view(), () -> {
+                next.requireMigrationIdentity(checked.value());
+                assignment = successor;
+                target = next;
+                return Boolean.TRUE;
+            });
+        }
+    }
+
     synchronized boolean prepareCompatibilityRecovery() {
         if (!compatibilityRecovery || reopenedSource == null) {
             throw new IllegalStateException("migration recovery lacks its opened Source Store");

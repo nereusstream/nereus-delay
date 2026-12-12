@@ -18,11 +18,15 @@ import com.nereusstream.delay.protocol.CheckpointUploadState;
 import com.nereusstream.delay.protocol.KafkaActivationBarrier;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.OwnerIdentity;
+import com.nereusstream.delay.protocol.PulsarActivationBarrier;
+import com.nereusstream.delay.protocol.PulsarSourcePosition;
 import com.nereusstream.delay.protocol.RecoveryCandidateKind;
 import com.nereusstream.delay.protocol.RecoveryCandidateRef;
 import com.nereusstream.delay.protocol.RecoveryInstallPhase;
 import com.nereusstream.delay.protocol.RecoveryInstallState;
 import com.nereusstream.delay.protocol.RecoveryPin;
+import com.nereusstream.delay.protocol.RouteSnapshot;
+import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.TargetMigrationPlan;
 import com.nereusstream.delay.runtime.TargetMigrationStore;
 import com.nereusstream.delay.store.BoundedReadBudget;
@@ -39,6 +43,7 @@ import com.nereusstream.delay.store.SharedRocksDbResources;
 import com.nereusstream.delay.store.TargetCheckpointRootVerifier.AuthenticatedImage;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
@@ -49,6 +54,33 @@ public final class MigrationOxiaAdoption {
 
     private record InterruptedAfterCatalog(byte[] session, CheckpointUploadIntent published, byte[] receipt) {}
 
+    public static PulsarSourcePosition pulsarPosition(ShardId shard, long now) {
+        final var barrier = PulsarSourceReactivationTest.barrier(shard, 11);
+        return new PulsarSourcePosition(
+                shard,
+                barrier.brokerResourceIncarnation(),
+                barrier.physicalTopic(),
+                barrier.ledgerId(),
+                barrier.entryId(),
+                barrier.normalizedLastBatchIndex(),
+                barrier.batchSize(),
+                PulsarSourcePosition.EntryKind.NON_BATCH,
+                now);
+    }
+
+    public static RouteSnapshot pulsarRoute(TargetMigrationPlan plan) {
+        final var shard = plan.scope().shard();
+        final var source = plan.baseline().source();
+        final long now = source.brokerPersistenceTimeEpochMs();
+        assertEquals(pulsarPosition(shard, now), source);
+        return PulsarSourceReactivationTest.route(
+                shard.routeIncarnation(),
+                PulsarSourceReactivationTest.barrier(shard, 11),
+                1,
+                plan.scope().tenantScope(),
+                now);
+    }
+
     public static void verify(
             SharedRocksDbResources resources,
             TargetMigrationStore.Activated applied,
@@ -57,12 +89,13 @@ public final class MigrationOxiaAdoption {
             CheckpointManifestLimits limits,
             Path objectRoot,
             BiFunction<Path, CheckpointManifest, AuthenticatedImage> authenticate,
-            String prefix)
+            String prefix,
+            RouteSnapshot pulsarRoute)
             throws Exception {
         final var root = applied.migration();
         final var store = applied.candidate().store();
         final var shard = root.plan().scope().shard();
-        final var placement = placement(root.plan());
+        final var placement = placement(root.plan(), pulsarRoute);
         final long before = store.latestSequenceNumber();
         assertEquals(root.activatedAt().source(), image.manifest().appliedShardLogPosition());
         assertEquals(root.activatedAt().sequence(), image.manifest().shardMutationSequence());
@@ -70,6 +103,9 @@ public final class MigrationOxiaAdoption {
             final var assignments = new OxiaSyncWorkerAssignmentBackend(session, prefix);
             final var previous = assignments.publish(placement, 0);
             assertEquals(1, previous.revision());
+            if (pulsarRoute != null) {
+                previous.requireRouteProjection(pulsarRoute);
+            }
             final var catalog = new OxiaSyncCheckpointPublicationBackend(session, prefix, limits);
             catalog.requireOriginalEvidenceOwner(session.backend());
             assertEquals(pending, catalog.create(pending, image::requireCurrent));
@@ -163,7 +199,8 @@ public final class MigrationOxiaAdoption {
             Path objectRoot,
             CheckpointUploadIntent pending,
             BiFunction<Path, CheckpointManifest, AuthenticatedImage> authenticate,
-            BiConsumer<ShardStore, WorkerAssignmentAuthority.Publication> inspect)
+            BiConsumer<ShardStore, WorkerAssignmentAuthority.Publication> inspect,
+            RouteSnapshot pulsarRoute)
             throws Exception {
         withManagedClient(resources, prefix, resources::requireRuntimeBusinessAdmission, session -> {
             final var shard = plan.scope().shard();
@@ -171,7 +208,7 @@ public final class MigrationOxiaAdoption {
             final var current = assignments.current(shard).orElseThrow();
             final var receipt = current.migration();
             assertEquals(2, current.revision());
-            assertEquals(placement(plan), current.assignment());
+            assertEquals(placement(plan, pulsarRoute), current.assignment());
             assertEquals(plan, receipt.plan());
             final var catalog = new OxiaSyncCheckpointPublicationBackend(session, prefix, limits);
             catalog.requireOriginalEvidenceOwner(session.backend());
@@ -213,9 +250,13 @@ public final class MigrationOxiaAdoption {
                     manifest.createdBy().ownerEpoch());
             try {
                 assertTrue(catalog.activeRecoveryPin().isEmpty());
-                final var floor =
-                        catalog.advanceFloor(manifest.checkpointId(), child ? 4 : 3, manifest.evidenceCursors());
-                assertEquals(child ? 5 : 4, floor.catalogGeneration());
+                if (pulsarRoute != null) {
+                    assertFalse(child);
+                    current.requireRouteProjection(pulsarRoute);
+                }
+                final long generation = pulsarRoute != null ? 2 : child ? 4 : 3;
+                final var floor = catalog.advanceFloor(manifest.checkpointId(), generation, manifest.evidenceCursors());
+                assertEquals(generation + 1, floor.catalogGeneration());
                 if (child) {
                     assertThrows(IllegalStateException.class, () -> catalog.validatePublishedRestoreCandidate(anchor));
                     assertThrows(IllegalStateException.class, () -> catalog.requireMigration(receipt, anchor));
@@ -270,6 +311,22 @@ public final class MigrationOxiaAdoption {
                                 recoveryBudget());
                         inspect.accept(installed, current);
                         held.accept(pin);
+                        if (pulsarRoute != null) {
+                            reactivatePulsar(
+                                    installed,
+                                    config,
+                                    restored,
+                                    image,
+                                    pulsarRoute,
+                                    catalog,
+                                    assignments,
+                                    current,
+                                    leases,
+                                    lease,
+                                    pin,
+                                    inspect);
+                            return null;
+                        }
                     }
                     assertEquals(0, restored.registeredPhysicalUsageSources());
                     catalog.releaseRecoveryPin(pin);
@@ -349,11 +406,172 @@ public final class MigrationOxiaAdoption {
                     assertTrue(catalog.activeRecoveryPin().isEmpty());
                 }
             } finally {
-                assertTrue(leases.release(lease));
+                if (pulsarRoute == null
+                        || leases.current(shard).filter(lease::sameIdentity).isPresent()) {
+                    assertTrue(leases.release(lease));
+                }
                 assertTrue(leases.current(shard).isEmpty());
             }
             return null;
         });
+    }
+
+    /** Controlled P1 generation, actual Store close, assignment/lease CAS and ephemeral Pin replacement. */
+    private static void reactivatePulsar(
+            ShardStore installed,
+            ShardStoreConfig config,
+            SharedRocksDbResources resources,
+            AuthenticatedImage image,
+            RouteSnapshot route,
+            OxiaSyncCheckpointPublicationBackend catalog,
+            OxiaSyncWorkerAssignmentBackend assignments,
+            WorkerAssignmentAuthority.Publication previous,
+            OxiaOwnerLeaseStore leases,
+            OwnerLease lease,
+            RecoveryPin pin,
+            BiConsumer<ShardStore, WorkerAssignmentAuthority.Publication> inspect) {
+        final var shard = lease.shardId();
+        final var worker = previous.assignment();
+        final var source = worker.sourceAssignment();
+        final var plan = previous.migration().plan();
+        final var root = TargetMigrationStore.readNative(installed, recoveryBudget());
+        final var cut = installed.appliedShardLogPosition();
+        final long sequence = installed.latestSequenceNumber();
+        assertEquals(worker.workerId(), lease.ownerId());
+        assertEquals(ShardLifecycleState.ACQUIRING, lease.state());
+        previous.requireRouteProjection(route);
+        final var fenced =
+                leases.transitionOrRead(lease, ShardLifecycleState.FENCED).orElseThrow();
+        final var frozen = installed.freezeTargetSourceCut(cut, sequence);
+        assertThrows(IllegalStateException.class, installed::latestSequenceNumber);
+        assertThrows(IllegalStateException.class, installed::appliedShardLogPosition);
+        frozen.requireWriterExit(installed);
+        assertThrows(IllegalStateException.class, () -> frozen.requireReopened(installed, installed));
+        frozen.closeOriginal();
+        assertThrows(IllegalStateException.class, () -> frozen.requireWriterExit(installed));
+        assertTrue(frozen.originalClosed());
+        assertEquals(0, resources.registeredPhysicalUsageSources());
+        assertThrows(IllegalStateException.class, () -> installed.requireMigrationIdentity(plan));
+
+        final var original = (PulsarActivationBarrier) source.activationBarrier();
+        final var barrier =
+                PulsarSourceReactivationTest.barrier(shard, original.guardedSourceConnectionGeneration() + 1);
+        final var successor = TargetWorkerSourceStartup.PulsarPreparation.successorAssignment(worker, barrier);
+        final var transition =
+                new PulsarSourceReactivation(route.snapshotDigest(), source, successor.sourceAssignment());
+        final var handoff =
+                new PulsarSourceReactivationCoordinator.FencedPlan(previous, lease, fenced, transition, route);
+        final var coordinator = new PulsarSourceReactivationCoordinator(
+                PulsarSourceReactivationTest.provider(route), assignments, leases);
+        final var published = coordinator.publishSuccessor(handoff, successor, () -> {
+            frozen.requireCurrent();
+            assertTrue(frozen.originalClosed());
+            final var active = leases.current(shard).orElseThrow();
+            assertTrue(fenced.sameIdentity(active));
+            assertEquals(ShardLifecycleState.FENCED, active.state());
+            assertTrue(active.validAt(System.currentTimeMillis()));
+            assertTrue(previous.sameIdentity(assignments.current(shard).orElseThrow()));
+            assertEquals(pin, catalog.activeRecoveryPin().orElseThrow());
+        });
+        assertTrue(leases.current(shard).isEmpty());
+        assertEquals(previous.revision() + 1, published.revision());
+        assertArrayEquals(previous.digest(), published.reactivation().previousPublicationDigest());
+        assertArrayEquals(
+                previous.migration().canonicalBytes(), published.migration().canonicalBytes());
+        assertEquals(barrier, published.assignment().sourceAssignment().activationBarrier());
+        published.requireRouteProjection(route);
+        final var acquired = coordinator.acquireSuccessor(
+                handoff, published, worker.workerId(), lease.sessionIdentity(), System.currentTimeMillis(), 60_000);
+        try {
+            assertEquals(ShardLifecycleState.ACQUIRING, acquired.state());
+            assertTrue(Long.compareUnsigned(acquired.ownerEpoch(), lease.ownerEpoch()) > 0);
+            assertFalse(Arrays.equals(lease.leaseToken(), acquired.leaseToken()));
+            assertArrayEquals(successor.sourceAssignment().assignmentId(), acquired.sourceAssignmentId());
+            assertEquals(source.assignmentEpoch() + 1, acquired.sourceAssignmentEpoch());
+            assertArrayEquals(lease.sessionIdentity(), acquired.sessionIdentity());
+            final var replacement = new RecoveryPin(
+                    Arrays.copyOf(Bytes.sha256(pin.pinId(), acquired.leaseToken()), 16),
+                    pin.shard(),
+                    new OwnerIdentity(
+                            pin.owner().deploymentId(),
+                            pin.owner().workerRunId(),
+                            acquired.ownerEpoch(),
+                            acquired.leaseToken()),
+                    pin.candidate(),
+                    pin.observedFloor(),
+                    pin.observedCatalogGeneration(),
+                    acquired.sessionIdentity());
+            try {
+                assertEquals(replacement, catalog.replaceRecoveryPin(pin, replacement));
+                final Runnable held = () -> {
+                    image.requireCurrent();
+                    frozen.requireCurrent();
+                    final var active = leases.current(shard).orElseThrow();
+                    assertTrue(acquired.sameIdentity(active));
+                    assertEquals(ShardLifecycleState.ACQUIRING, active.state());
+                    assertTrue(active.validAt(System.currentTimeMillis()));
+                    assertTrue(active.matchesTargetPublishOwner(replacement.owner()));
+                    assertEquals(replacement, catalog.activeRecoveryPin().orElseThrow());
+                    assertEquals(
+                            replacement.observedFloor(),
+                            catalog.currentFloorRef().orElseThrow());
+                    assertTrue(published.sameIdentity(assignments.current(shard).orElseThrow()));
+                    catalog.requireMigration(published.migration(), image.manifest());
+                };
+                held.run();
+                try (var reopened = ShardStore.openTarget(config, shard, resources)) {
+                    frozen.requireReopened(installed, reopened);
+                    assertThrows(IllegalStateException.class, () -> frozen.requireReopened(reopened, reopened));
+                    verifyInstalled(reopened, image.manifest(), replacement);
+                    assertThrows(
+                            IllegalArgumentException.class,
+                            () -> published.requireMigration(reopened.metadata(), root));
+                    assertThrows(IllegalArgumentException.class, () -> reopened.requireMigrationIdentity(plan));
+                    final long before = reopened.latestSequenceNumber();
+                    // Replace exactly one successor credential at a time with its original predecessor.
+                    record Stale(
+                            WorkerAssignmentAuthority.Publication publication, OwnerLease lease, RecoveryPin pin) {}
+                    for (var stale : List.of(
+                            new Stale(previous, acquired, replacement),
+                            new Stale(published, lease, replacement),
+                            new Stale(published, acquired, pin))) {
+                        assertThrows(
+                                IllegalStateException.class,
+                                () -> reopened.bindMigrationRecovery(
+                                        catalog,
+                                        assignments,
+                                        stale.publication(),
+                                        stale.lease(),
+                                        stale.pin(),
+                                        System::currentTimeMillis,
+                                        image::requireCurrent,
+                                        recoveryBudget()));
+                        assertThrows(IllegalArgumentException.class, () -> reopened.requireMigrationIdentity(plan));
+                    }
+                    reopened.bindMigrationRecovery(
+                            catalog,
+                            assignments,
+                            published,
+                            acquired,
+                            replacement,
+                            System::currentTimeMillis,
+                            held,
+                            recoveryBudget());
+                    reopened.requireMigrationAdoption(published, root);
+                    assertThrows(IllegalStateException.class, () -> reopened.requireMigrationAdoption(previous, root));
+                    inspect.accept(reopened, published);
+                    assertEquals(before, reopened.latestSequenceNumber());
+                    held.run();
+                }
+                assertEquals(0, resources.registeredPhysicalUsageSources());
+            } finally {
+                if (catalog.activeRecoveryPin().filter(replacement::equals).isPresent()) {
+                    catalog.releaseRecoveryPin(replacement);
+                }
+            }
+        } finally {
+            assertTrue(leases.release(acquired));
+        }
     }
 
     private static BoundedReadBudget recoveryBudget() {
@@ -383,7 +601,23 @@ public final class MigrationOxiaAdoption {
         assertFalse(store.hasReusableRecoveryProof());
     }
 
-    private static WorkerAssignment placement(TargetMigrationPlan plan) {
+    private static WorkerAssignment placement(TargetMigrationPlan plan, RouteSnapshot pulsarRoute) {
+        if (pulsarRoute != null) {
+            final var cut = plan.baseline().source();
+            final var projected = RouteSourceAssignmentFactory.fromRoute(
+                    pulsarRoute,
+                    cut.shardId().partition(),
+                    Bytes.sha256(Bytes.utf8("fixture-assignment"), cut.canonicalBytes()),
+                    1);
+            assertArrayEquals(plan.scope().tenantScope(), pulsarRoute.tenantRoutingScope());
+            assertTrue(projected.activationBarrier().reachedBy(cut));
+            return new WorkerAssignment(
+                    "published-target-recovery",
+                    projected,
+                    1,
+                    Bytes.sha256(Bytes.utf8("fixture-capacity"), plan.oldStore()),
+                    pulsarRoute.snapshotDigest());
+        }
         final var source = (KafkaSourcePosition) plan.baseline().source();
         final var assignment = new SourceAssignment(
                 source.shardId(),

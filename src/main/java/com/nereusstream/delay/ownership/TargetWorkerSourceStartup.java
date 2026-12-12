@@ -340,6 +340,8 @@ public final class TargetWorkerSourceStartup {
     private Throwable checkpointPinFailure;
     private com.nereusstream.delay.store.CheckpointRestoreWorkClassExecutor.Submission restoreSubmission;
     private Throwable recoveryCleanupFailure;
+    private OwnerRecoveryTurn readerExit;
+    private boolean readerReleased;
     private TargetOwnedBackendGroup backend;
     private TargetWorkerShardRuntime worker;
     private TargetOwnerDrainCoordinator.ReplayExit failedWorkerExit;
@@ -1342,8 +1344,8 @@ public final class TargetWorkerSourceStartup {
         private JournalHandoff(RecoveryInputsOpening input, PulsarPreparation preparation) {
             this.input = input;
             this.preparation = preparation;
-            sequence = input.startup.store.latestSequenceNumber();
-            cut = input.startup.store.appliedShardLogPosition();
+            sequence = preparation == null ? input.startup.store.latestSequenceNumber() : preparation.sequence;
+            cut = preparation == null ? input.startup.store.appliedShardLogPosition() : preparation.cut;
         }
 
         public void requireWriter(TargetSourceRecoveryInputs.JournalWriter actual) {
@@ -1361,10 +1363,16 @@ public final class TargetWorkerSourceStartup {
                 }
                 actual.requireBinding(input);
                 if (preparation != null) {
-                    if (startup.pulsarPreparation != preparation || preparation.previousInputs != input) {
+                    if (startup.pulsarPreparation != preparation
+                            || preparation.previousInputs != input
+                            || startup.currentRecoveryInputs != input
+                            || input.handoffConfirmed
+                            || startup.storeClosed
+                            || preparation.openedSuccessor) {
                         throw new IllegalStateException("Journal handoff lost its exact frozen preparation");
                     }
                     preparation.requireCurrent();
+                    preparation.frozen.requireWriterExit(startup.store);
                 } else {
                     startup.requireRecoveryReaderCurrent();
                     if (startup.currentRecoveryInputs != input
@@ -1377,11 +1385,12 @@ public final class TargetWorkerSourceStartup {
                                 "service Journal handoff requires complete original Source/Claim recovery");
                     }
                 }
-                if (startup.storeClosed
-                        || startup.store.latestSequenceNumber() != sequence
-                        || !Arrays.equals(
-                                cut.canonicalBytes(),
-                                startup.store.appliedShardLogPosition().canonicalBytes())) {
+                if (preparation == null
+                        && (startup.storeClosed
+                                || startup.store.latestSequenceNumber() != sequence
+                                || !Arrays.equals(
+                                        cut.canonicalBytes(),
+                                        startup.store.appliedShardLogPosition().canonicalBytes()))) {
                     throw new IllegalStateException("Journal handoff changed its original Store cut");
                 }
                 for (var held : startup.recoveryInputs) {
@@ -1586,7 +1595,8 @@ public final class TargetWorkerSourceStartup {
         }
         requireRecoveryFenceHandoffs();
         if (recovery != null) {
-            if (!recovery.coordinator().sourceReadyForReactivation()
+            if (!readerReleased
+                    || !recovery.coordinator().sourceReadyForReactivation()
                     || recoverySource == null
                     || !recoverySource.cleanupComplete()) {
                 return Optional.empty();
@@ -1735,10 +1745,13 @@ public final class TargetWorkerSourceStartup {
         private final com.nereusstream.delay.protocol.RecoveryPin previousPin;
         private final RecoveryInputsOpening previousInputs;
         private WorkerAssignment successor;
+        private SourceRecordConsumer preparedConsumer;
         private WorkerAssignmentAuthority.Publication published;
         private OwnerLease acquired;
         private com.nereusstream.delay.protocol.RecoveryPin replacementPin;
         private boolean openedSuccessor;
+        private boolean advancing;
+        private final ShardStore previousStore;
 
         private PulsarPreparation(
                 TargetWorkerSourceStartup startup,
@@ -1751,6 +1764,7 @@ public final class TargetWorkerSourceStartup {
             originalLease = lease;
             this.cut = cut;
             this.sequence = sequence;
+            previousStore = startup.store;
             previousRecovery = startup.recovery;
             previousReader = startup.recoverySource;
             previousPin = startup.checkpointPin;
@@ -1791,6 +1805,42 @@ public final class TargetWorkerSourceStartup {
          * authority.
          */
         public boolean advanceOwner(SourceRecordConsumer prepared) {
+            synchronized (startup) {
+                if (advancing) {
+                    return false;
+                }
+                if (openedSuccessor) {
+                    requireCurrent();
+                    requirePreparedBarrier(prepared);
+                    return true;
+                }
+                advancing = true;
+            }
+            try {
+                return advanceOriginal(prepared);
+            } finally {
+                synchronized (startup) {
+                    advancing = false;
+                }
+            }
+        }
+
+        private void requirePreparedBarrier(SourceRecordConsumer prepared) {
+            if (preparedConsumer != null && preparedConsumer != prepared
+                    || prepared.ownedBackendGroup() != startup.backend
+                    || startup.backend == null) {
+                throw new IllegalArgumentException("prepared P1 consumer belongs to another original SDK owner");
+            }
+            final var barrier = prepared.preparedPulsarBarrier(this);
+            if (successor == null) {
+                successor = successorAssignment(originalPublication.assignment(), barrier);
+                preparedConsumer = prepared;
+            } else if (!successor.sourceAssignment().activationBarrier().equals(barrier)) {
+                throw new IllegalStateException("prepared P1 connection changed after the original successor intent");
+            }
+        }
+
+        private boolean advanceOriginal(SourceRecordConsumer prepared) {
             if (!startup.settleRecoveryJournal(previousInputs, this)) {
                 return false;
             }
@@ -1802,35 +1852,7 @@ public final class TargetWorkerSourceStartup {
                 if (!startup.recoveryInputOperationsExited(false) || !startup.recoveryInputCleanupExited()) {
                     return false;
                 }
-                if (prepared.ownedBackendGroup() != startup.backend || startup.backend == null) {
-                    throw new IllegalArgumentException("prepared P1 consumer belongs to another original SDK owner");
-                }
-                final var barrier = prepared.preparedPulsarBarrier(this);
-                if (successor == null) {
-                    final var previous = originalPublication.assignment();
-                    final var id = java.util.UUID.randomUUID();
-                    final byte[] assignmentId = Bytes.concat(
-                            Bytes.u64beBits(id.getMostSignificantBits()),
-                            Bytes.u64beBits(id.getLeastSignificantBits()));
-                    final var source = new SourceAssignment(
-                            previous.sourceAssignment().shardId(),
-                            assignmentId,
-                            nextEpoch(previous.sourceAssignment().assignmentEpoch()),
-                            barrier);
-                    new PulsarSourceReactivation(previous.routeSnapshotDigest(), previous.sourceAssignment(), source);
-                    successor = new WorkerAssignment(
-                            previous.workerId(),
-                            source,
-                            nextEpoch(previous.placementEpoch()),
-                            previous.capacityEnvelopeDigest(),
-                            previous.routeSnapshotDigest());
-                } else if (!successor.sourceAssignment().activationBarrier().equals(barrier)) {
-                    throw new IllegalStateException(
-                            "prepared P1 connection changed after the original successor intent");
-                }
-                if (openedSuccessor) {
-                    return true;
-                }
+                requirePreparedBarrier(prepared);
                 if (published == null) {
                     frozen.closeOriginal();
                     if (!frozen.originalClosed()) {
@@ -1860,7 +1882,7 @@ public final class TargetWorkerSourceStartup {
                     startup.publication = published;
                     startup.leaseReleased = true;
                 }
-                prepared.preparedPulsarBarrier(this);
+                requirePreparedBarrier(prepared);
                 if (acquired == null) {
                     acquired = TargetWorkerSourceRuntimeFactory.acquire(
                             startup.graph.oxia(),
@@ -1877,41 +1899,67 @@ public final class TargetWorkerSourceStartup {
                 if (!replacePin()) {
                     return false;
                 }
-                if (!openedSuccessor) {
-                    final var previousStore = startup.store;
-                    final var reopened = ShardStore.openTarget(
-                            startup.graph.config().store(), originalLease.shardId(), startup.graph.resources());
-                    if (startup.sourcePlanReservation != null) {
-                        startup.sourcePlanReservation.rebindAfterStoreExit(previousStore, reopened);
-                    }
-                    if (startup.sourceFrames != null) {
-                        startup.sourceFrames.close();
-                        startup.sourceFrames = null;
-                    }
-                    startup.store = reopened;
-                    startup.storeClosed = false;
-                    startup.requireMigrationAdoption();
-                    if (!Arrays.equals(
-                                    frozen.storeIncarnation(),
-                                    reopened.metadata().storeIncarnation())
-                            || !Bytes.constantTimeEquals(
-                                    cut.canonicalBytes(),
-                                    reopened.appliedShardLogPosition().canonicalBytes())) {
-                        throw new IllegalStateException(
-                                "successor Store changed the original positioned incarnation/cut");
-                    }
-                    startup.activation = null;
-                    startup.failedAssembly = null;
-                    startup.recovery = null;
-                    startup.recoverySource = null;
-                    startup.recoveryTailCapture = null;
-                    startup.currentSloRecovery = null;
-                    startup.recoveryCleanupFailure = null;
-                    openedSuccessor = true;
+                final var reopened = ShardStore.openTarget(
+                        startup.graph.config().store(), originalLease.shardId(), startup.graph.resources());
+                // Failure cleanup owns the new handle as soon as open succeeds, even if rebind fails.
+                startup.store = reopened;
+                startup.storeClosed = false;
+                frozen.requireReopened(previousStore, reopened);
+                if (startup.sourcePlanReservation != null) {
+                    startup.sourcePlanReservation.rebindAfterStoreExit(previousStore, reopened);
                 }
+                if (startup.sourceFrames != null) {
+                    startup.sourceFrames.close();
+                    startup.sourceFrames = null;
+                }
+                startup.requireMigrationAdoption(this);
+                startup.activation = null;
+                startup.failedAssembly = null;
+                startup.recovery = null;
+                startup.recoverySource = null;
+                startup.recoveryTailCapture = null;
+                startup.currentSloRecovery = null;
+                startup.recoveryCleanupFailure = null;
+                startup.readerExit = null;
+                startup.readerReleased = false;
+                openedSuccessor = true;
                 requireCurrent();
                 return true;
             }
+        }
+
+        /** Only this still-executing private transfer may replace the compatibility reader's Store handle. */
+        void requireMigrationHandoff(
+                TargetWorkerSourceStartup source, ShardStore prior, ShardStore current, SourceAssignment previous) {
+            if (!Thread.holdsLock(startup)
+                    || startup != source
+                    || startup.pulsarPreparation != this
+                    || !advancing
+                    || openedSuccessor
+                    || previousStore != prior
+                    || startup.store != current
+                    || startup.storeClosed
+                    || !originalPublication.assignment().sourceAssignment().sameIdentity(previous)
+                    || published == null
+                    || published != startup.publication
+                    || acquired == null
+                    || !acquired.sameIdentity(startup.lease)
+                    || !successor.sourceAssignment().sameIdentity(startup.assignment)
+                    || replacementPin != startup.checkpointPin
+                    || previousPin != null && replacementPin == null
+                    || previousRecovery != startup.recovery
+                    || previousReader != startup.recoverySource
+                    || !startup.readerReleased
+                    || !previousReader.cleanupComplete()
+                    || !previousRecovery.coordinator().authorityIoExited()
+                    || previousInputs != null && !previousInputs.handoffConfirmed
+                    || !startup.frameDecodeLoans.isEmpty()
+                    || startup.sourceFrames != null) {
+                throw new IllegalStateException("migration handoff lacks its original exited P1 preparation");
+            }
+            frozen.requireReopened(prior, current);
+            requireCurrent();
+            startup.requireCurrent();
         }
 
         private boolean replacePin() {
@@ -1960,6 +2008,28 @@ public final class TargetWorkerSourceStartup {
             startup.checkpointPin = replacementPin;
             startup.checkpointPinConfirmed = true;
             return true;
+        }
+
+        static WorkerAssignment successorAssignment(
+                WorkerAssignment previous, com.nereusstream.delay.protocol.PulsarActivationBarrier barrier) {
+            final var id = java.util.UUID.randomUUID();
+            final byte[] assignmentId = Bytes.sha256(
+                    Bytes.utf8("nereus-delay-pulsar-source-reactivation-assignment\0"),
+                    previous.sourceAssignment().assignmentId(),
+                    Bytes.u64beBits(id.getMostSignificantBits()),
+                    Bytes.u64beBits(id.getLeastSignificantBits()));
+            final var source = new SourceAssignment(
+                    previous.sourceAssignment().shardId(),
+                    assignmentId,
+                    nextEpoch(previous.sourceAssignment().assignmentEpoch()),
+                    barrier);
+            new PulsarSourceReactivation(previous.routeSnapshotDigest(), previous.sourceAssignment(), source);
+            return new WorkerAssignment(
+                    previous.workerId(),
+                    source,
+                    nextEpoch(previous.placementEpoch()),
+                    previous.capacityEnvelopeDigest(),
+                    previous.routeSnapshotDigest());
         }
 
         private static long nextEpoch(long epoch) {
@@ -3551,6 +3621,10 @@ public final class TargetWorkerSourceStartup {
         try (original) {
             original.requireCurrent();
             final var coordinator = recovery.coordinator();
+            if (readerExit != null) {
+                finishReaderExit(coordinator);
+                return readerExit;
+            }
             if (coordinator.needsSloRecoveryPreparation()) {
                 final SloRecoveryOpening opening;
                 synchronized (this) {
@@ -3601,57 +3675,53 @@ public final class TargetWorkerSourceStartup {
                 }
             }
             original.requireCurrent();
-            var turn = coordinator.runTurn();
-            if (coordinator.sourceReadyForReactivation()) {
+            final var turn = coordinator.runTurn();
+            final boolean paused = coordinator.sourceReadyForReactivation();
+            if (paused || turn.complete()) {
                 synchronized (this) {
-                    lease = coordinator.sourcePreparationLease();
+                    lease = paused ? coordinator.sourcePreparationLease() : coordinator.activeLease();
+                    // A close attempt revokes the reader even when native cleanup must be retried.
+                    // Retain only its exit phase; never return already delivered replay outcomes again.
+                    readerExit = new OwnerRecoveryTurn(java.util.List.of(), turn.complete(), turn.turnNumber());
                 }
-                try {
-                    recoverySource.close();
-                } catch (RuntimeException | Error failure) {
-                    synchronized (this) {
-                        if (recoveryCleanupFailure == null) {
-                            recoveryCleanupFailure = failure;
-                        }
-                    }
-                }
-                if (recoverySource.cleanupComplete()) {
-                    coordinator.releaseReaderForSourceReactivation(recoverySource);
-                }
-                return turn;
-            }
-            if (turn.complete()) {
-                synchronized (this) {
-                    lease = coordinator.activeLease();
-                }
-                try {
-                    recoverySource.close();
-                } catch (RuntimeException | Error failure) {
-                    synchronized (this) {
-                        if (recoveryCleanupFailure == null) {
-                            recoveryCleanupFailure = failure;
-                        }
-                    }
-                    return turn;
-                }
-                if (recoverySource.cleanupComplete()) {
-                    if (!retirePayloadSummaryRange()) {
-                        return turn;
-                    }
-                    coordinator.retryAuthorityCleanup();
-                    if (!coordinator.authorityIoExited()) {
-                        return turn;
-                    }
-                    synchronized (this) {
-                        activation = recovery.activateCompleted(successor);
-                        activeWriterOriginConfigured = writerOriginLimits != null;
-                    }
-                }
+                finishReaderExit(coordinator);
             }
             return turn;
         } catch (RuntimeException | Error failure) {
             retain(failure);
             throw new StartupFailure(failure, this);
+        }
+    }
+
+    private void finishReaderExit(TargetOwnerRecoveryCoordinator coordinator) {
+        if (!readerReleased) {
+            try {
+                recoverySource.close();
+            } catch (RuntimeException | Error failure) {
+                synchronized (this) {
+                    if (recoveryCleanupFailure == null) {
+                        recoveryCleanupFailure = failure;
+                    }
+                }
+                return;
+            }
+            if (!recoverySource.cleanupComplete()) {
+                return;
+            }
+            coordinator.releaseRecoveryReader(recoverySource);
+            synchronized (this) {
+                readerReleased = true;
+            }
+        }
+        if (!readerExit.complete() || !retirePayloadSummaryRange()) {
+            return;
+        }
+        coordinator.retryAuthorityCleanup();
+        if (coordinator.authorityIoExited()) {
+            synchronized (this) {
+                activation = recovery.activateCompleted(successor);
+                activeWriterOriginConfigured = writerOriginLimits != null;
+            }
         }
     }
 
@@ -4042,6 +4112,10 @@ public final class TargetWorkerSourceStartup {
 
     /** Native A and its exact adopted assignment are both required on reopen, restore and successor-reader paths. */
     private void requireMigrationAdoption() {
+        requireMigrationAdoption(null);
+    }
+
+    private void requireMigrationAdoption(PulsarPreparation handoff) {
         final var actual = Objects.requireNonNull(store, "original opened Source Store");
         final var receipt = publication.migration();
         if (receipt != null
@@ -4065,7 +4139,7 @@ public final class TargetWorkerSourceStartup {
         }
         final var budget = new com.nereusstream.delay.store.BoundedReadBudget(
                 2, content.maximumBytes(), content.lookupTimeout().toNanos(), nanos);
-        actual.readWithBudget(budget, () -> {
+        final var checked = actual.readWithBudget(budget, () -> {
             final var key = com.nereusstream.delay.protocol.TargetMigrationRoot.keyFor(scope.shard());
             final byte[] raw = actual.get(com.nereusstream.delay.store.ColumnFamily.META, key);
             final var root = raw == null
@@ -4075,9 +4149,14 @@ public final class TargetWorkerSourceStartup {
                                             raw, com.nereusstream.delay.protocol.TargetMigrationRoot.VALUE_TYPE)
                                     .payload());
             actual.requireMigrationAdoption(publication, root);
-            process.bindMigrationRoot(this, actual, root);
-            return Boolean.TRUE;
+            if (handoff == null || root == null) {
+                process.bindMigrationRoot(this, actual, root);
+            }
+            return root;
         });
+        if (handoff != null && checked.value() != null) {
+            process.handoffPulsarMigration(this, actual, checked, handoff);
+        }
     }
 
     // Final graph/Scope identities only; retained-current guards may call these while holding a Native Store view.
