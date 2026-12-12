@@ -332,6 +332,8 @@ public final class TargetSourceOperationEnvelope {
     is used to derive a legal row or operation size. FIRST includes both logical result namespaces; POSITION
     retains the complete physical Source key. Sample primary/reference are distinct stored projections. */
     enum Row {
+        STORE_SOURCE(1, KeyCodec.metaFixed(3).length, TargetSourcePosition.MAX_CANONICAL_BYTES),
+        STORE_SEQUENCE(1, KeyCodec.metaFixed(5).length, Long.BYTES),
         INITIAL(1, KeyCodec.metaFixed(10).length, TargetInitialControlSnapshot.MAX_CANONICAL_BYTES),
         FENCE(1, KeyCodec.metaFixed(4).length, com.nereusstream.delay.store.IngressFenceState.MAX_CANONICAL_BYTES),
         CURSORS(1, KeyCodec.metaFixed(6).length, com.nereusstream.delay.store.StoreRuntimeMetadata.MAX_CANONICAL_BYTES),
@@ -674,8 +676,26 @@ public final class TargetSourceOperationEnvelope {
         }
     }
 
+    /** A separate logical grant check on the complete projection, before any backend recheck. */
+    private record GrantCheck(long counters, long targets) {
+        void addReads(Reads reads) {
+            // requireCurrent, actual root descriptor, then the Shard and affected Target activations.
+            // A miss still reads its key. Full hits bound partial/missing grants without adding a second probe.
+            reads.add(Row.AGGREGATE, 1)
+                    .add(Row.STORE_SEQUENCE, 1)
+                    .add(Row.STORE_SOURCE, 1)
+                    .add(Row.COUNTER, counters)
+                    .add(Row.TOTAL, targets)
+                    .add(Row.DESCRIPTOR, 1)
+                    .add(Row.GRANT, 1 + targets)
+                    .add(Row.AGGREGATE, 1 + targets)
+                    .add(Row.DESCRIPTOR, targets);
+        }
+    }
+
     /** One actual assemble invocation. Earlier invocations are discarded plans, never extra committed edits. */
-    private record Assembly(List<Edit> business, int scopeReferences, boolean scopeSource, boolean rootInOverlay) {
+    private record Assembly(
+            List<Edit> business, int scopeReferences, boolean scopeSource, boolean rootInOverlay, GrantCheck grant) {
         private Assembly {
             business = List.copyOf(business);
             if (scopeReferences < 0) {
@@ -718,12 +738,22 @@ public final class TargetSourceOperationEnvelope {
         }
 
         Plan assembly(int references, boolean source, boolean rootOverlay, Edit... business) {
-            assemblies.add(new Assembly(Arrays.asList(business), references, source, rootOverlay));
-            return this;
+            return assembly(references, source, rootOverlay, Arrays.asList(business));
         }
 
         Plan assembly(int references, boolean source, boolean rootOverlay, List<Edit> business) {
-            assemblies.add(new Assembly(business, references, source, rootOverlay));
+            assemblies.add(new Assembly(business, references, source, rootOverlay, null));
+            return this;
+        }
+
+        Plan gated(List<Edit> business) {
+            return gated(business, 0, false);
+        }
+
+        Plan gated(List<Edit> business, int references, boolean rejectedIngress) {
+            // The rejected ingress preflight billed the proposed Target. Its replacement results bill only root.
+            final var gate = rejectedIngress ? new GrantCheck(2, 0) : new GrantCheck(2L * ownerPairs, targets);
+            assemblies.add(new Assembly(business, references, false, false, gate));
             return this;
         }
     }
@@ -1093,7 +1123,7 @@ public final class TargetSourceOperationEnvelope {
                                                 f2TailApplied(c)))
                         .add(Row.DESCRIPTOR, 1)
                         .add(row == Row.ARCHIVE_ROW || row == Row.ARCHIVE_COPY ? f2FullFormat(c) : new Reads());
-            case COUNTER, AGGREGATE, TOTAL, BOOKKEEPING, FENCE, CURSORS ->
+            case COUNTER, AGGREGATE, TOTAL, BOOKKEEPING, FENCE, CURSORS, STORE_SOURCE, STORE_SEQUENCE ->
                 throw new IllegalArgumentException("backend projection is not a business typed-charge row");
         }
         if (after && (row.type == 57 || row.type == 58 || row.type == 59)) {
@@ -1148,7 +1178,7 @@ public final class TargetSourceOperationEnvelope {
                                     new Reads().add(Row.MESSAGE, 1),
                                     retirementPayloadReclaim(c).add(Row.AGGREGATE, 1))),
                     2,
-                    0,
+                    1,
                     1,
                     false,
                     false);
@@ -1178,7 +1208,7 @@ public final class TargetSourceOperationEnvelope {
                                     .add(replacementReads(
                                             edits(replace(Row.RESERVATION, 2), delete(Row.RESERVATION, 2)))),
                             2,
-                            0,
+                            1,
                             1,
                             false,
                             false);
@@ -1311,7 +1341,7 @@ public final class TargetSourceOperationEnvelope {
                     List.of(),
                     commandCancelReads(c, owner).add(Row.TERMINAL, 1),
                     2,
-                    0,
+                    1,
                     1,
                     false,
                     false);
@@ -1330,7 +1360,7 @@ public final class TargetSourceOperationEnvelope {
                                 .add(Row.BINDING, 1)
                                 .add(Row.QUEUE, 1),
                         2,
-                        0,
+                        1,
                         1,
                         false,
                         false);
@@ -1572,7 +1602,7 @@ public final class TargetSourceOperationEnvelope {
                 .reads(reads)
                 .reads(replacementReads(input))
                 .reads(headReads(input, 1, TargetQueueState.MAX_DOMAIN_SLOTS, false))
-                .assembly(0, false, false, rows);
+                .gated(rows);
         expiry.nativeClaim = claimed && path != 1;
         plans.add(expiry);
         final var barrier = commandBarrierBusiness(input);
@@ -1587,7 +1617,7 @@ public final class TargetSourceOperationEnvelope {
                     .reads(commandBarrierReads(reads, input))
                     .reads(replacementReads(barrier))
                     .reads(headReads(barrier, 1, TargetQueueState.MAX_DOMAIN_SLOTS, false))
-                    .assembly(0, false, false, barrier));
+                    .gated(barrier));
         }
     }
 
@@ -1766,9 +1796,9 @@ public final class TargetSourceOperationEnvelope {
         inactive.nativeClaim =
                 count(business, TargetClaimRecord.VALUE_TYPE) > 0 && count(business, TargetOrderState.VALUE_TYPE) == 0;
         for (var previous : prior) {
-            inactive.assembly(0, false, false, previous);
+            inactive.gated(previous);
         }
-        inactive.assembly(0, false, false, business);
+        inactive.gated(business, 0, rejected);
         plans.add(inactive);
         if (!c.slo) {
             return;
@@ -1783,9 +1813,9 @@ public final class TargetSourceOperationEnvelope {
                 .reads(sampleReads);
         empty.nativeClaim = inactive.nativeClaim;
         for (var previous : prior) {
-            empty.assembly(0, false, false, previous);
+            empty.gated(previous);
         }
-        empty.assembly(0, false, false, business);
+        empty.gated(business, 0, rejected);
         plans.add(empty);
         for (int samples = 1; samples <= (due ? 2 : 1); samples++) {
             final var additions =
@@ -1811,9 +1841,9 @@ public final class TargetSourceOperationEnvelope {
             final var plan = new Plan(label + "/samples-" + samples, frame, owners, targets, domains).reads(reads);
             plan.nativeClaim = inactive.nativeClaim;
             for (var previous : prior) {
-                plan.assembly(0, false, false, previous);
+                plan.gated(previous);
             }
-            plan.assembly(0, false, false, business).assembly(c.scoped ? 1 : 0, false, false, observed);
+            plan.gated(business, 0, rejected).gated(observed, c.scoped ? 1 : 0, rejected);
             plans.add(plan);
         }
     }
@@ -1966,7 +1996,7 @@ public final class TargetSourceOperationEnvelope {
             projected.add(
                     replace(Row.ORDER, 1)); // Both exact barriers are nonempty, so no serviceable head is written.
         }
-        return plan.reads(reads).reads(headReads(projected, 0, 0, false)).assembly(0, false, false, projected);
+        return plan.reads(reads).reads(headReads(projected, 0, 0, false)).gated(projected);
     }
 
     private static Row attemptPayload(Capabilities c) {
@@ -2091,7 +2121,7 @@ public final class TargetSourceOperationEnvelope {
         if (affected != 0) {
             projected.add(replace(Row.QUEUE, 1));
         }
-        return plan.reads(reads).assembly(0, false, false, projected);
+        return plan.reads(reads).gated(projected);
     }
 
     /** Definitive phases 0..3: terminalize, retry, already terminal, historical.
@@ -2209,7 +2239,7 @@ public final class TargetSourceOperationEnvelope {
         if (affected != 0) {
             projected.add(replace(Row.QUEUE, 1));
         }
-        return plan.reads(reads).assembly(0, false, false, projected);
+        return plan.reads(reads).gated(projected);
     }
 
     private static Reads attemptGenerationReads(boolean strict, boolean terminal, boolean historical) {
@@ -4112,8 +4142,8 @@ public final class TargetSourceOperationEnvelope {
             } else if (plan.source.startsWith("f2/copy") || plan.source.startsWith("f2/takeover")) {
                 assemblyReads.add(Row.MIGRATION, 1).add(f2HeadRow(c), 1);
             }
-            final var actualAssembly =
-                    new Assembly(business, original.scopeReferences, original.scopeSource, original.rootInOverlay);
+            final var actualAssembly = new Assembly(
+                    business, original.scopeReferences, original.scopeSource, original.rootInOverlay, original.grant);
             assemblyReads.add(scopeReads(actualAssembly, plan, c));
             if (original.scopeReferences > 0) {
                 business.add(replace(Row.SCOPE, original.scopeReferences));
@@ -4141,12 +4171,22 @@ public final class TargetSourceOperationEnvelope {
             TargetSourceAccounting.envelopeProjectionReads(
                     (type, count) -> assemblyReads.add(projectionRow(type), count),
                     original.rootInOverlay,
+                    last,
                     touchedCounters,
-                    last ? changedCounters : 0,
+                    changedCounters,
                     touchedTargets,
-                    last ? changedTargets : 0);
-            if (!last) {
-                assemblyReads.add(Row.TOTAL, changedTargets);
+                    changedTargets);
+            // SourceAccounting calls sourceSequence for the stamp, then reads sequence/source for the delta.
+            // Only the last pass enters Backend.prepare. Root bootstrap has no applied Source yet.
+            final boolean bootstrap = original.rootInOverlay;
+            final long pairs = last ? 2L : 1L;
+            assemblyReads.add(Row.STORE_SEQUENCE, pairs + 1, !bootstrap).add(Row.STORE_SOURCE, pairs, !bootstrap);
+            if (bootstrap) {
+                // Absent bookkeeping and each genesis aggregate lookup verify both empty frontier keys.
+                assemblyReads.add(Row.STORE_SEQUENCE, pairs + 1, false).add(Row.STORE_SOURCE, pairs + 1, false);
+            }
+            if (original.grant != null) {
+                original.grant.addReads(assemblyReads);
             }
             // SourceAccounting checks B before images; backend.prepare later checks E=B+bookkeeping.
             assemblyReads.add(beforeChecks(business));
@@ -4180,6 +4220,17 @@ public final class TargetSourceOperationEnvelope {
                 }
             }
             pass = pass.temporary(sourceAccessorMaterial(business, frame, c, last, ownReplay));
+            if (original.grant != null) {
+                final var gate = original.grant;
+                pass = pass.temporary(
+                        Material.typed(TargetRecordAccounting.envelopeQuotaGateMaterial(gate.counters, gate.targets)));
+                // Grant replacement is forbidden: the gate inspects each META key, including bookkeeping.
+                for (var edit : complete) {
+                    if (metadataRow(edit.row)) {
+                        pass = pass.temporary(editAccessors(List.of(edit), frame, 1, 0, 0));
+                    }
+                }
+            }
             if (assemblyReads.retirementRangeCalls != 0) {
                 pass = pass.temporary(
                         editAccessors(business, frame, 1, 1, 1).repeat(assemblyReads.retirementRangeCalls));

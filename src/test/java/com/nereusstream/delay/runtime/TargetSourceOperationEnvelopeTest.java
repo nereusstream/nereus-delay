@@ -90,10 +90,79 @@ class TargetSourceOperationEnvelopeTest {
                             defaults));
             final var unchanged = plans.get("command/reservation-unchanged/" + payload + "/no-sample");
             assertEquals(2, historyReads(unchanged, defaults));
-            assertEquals(3, countReads(planReads(unchanged, defaults), "TOTAL"));
+            assertEquals(4, countReads(planReads(unchanged, defaults), "TOTAL"));
         }
         // The phase claim is local to the Commit edit. An unclassified payload edit retains its allowance.
         assertTrue(historyReads(plans.get("command/cancel/PAYLOAD/1/true/true/no-sample"), defaults) >= 2);
+    }
+
+    @Test
+    void sourceFrontiersAndGrantChecksFollowTheActualAccountingPasses() throws ReflectiveOperationException {
+        final var envelope = TargetSourceOperationEnvelope.class;
+        final var type = Class.forName(envelope.getName() + "$Capabilities");
+        final var constructor = type.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        final var capabilities = constructor.newInstance();
+        final var slo = type.getDeclaredField("slo");
+        slo.setAccessible(true);
+        slo.setBoolean(capabilities, true);
+        final var plans = new HashMap<String, Object>();
+        for (var name : List.of("commandFamilies", "attemptFamilies", "sourceReplayFamilies", "controlFamilies")) {
+            final var family = envelope.getDeclaredMethod(name, type);
+            family.setAccessible(true);
+            for (var plan : (List<?>) family.invoke(null, capabilities)) {
+                plans.put((String) member(plan, "source"), plan);
+            }
+        }
+        // One sequence to stamp each projection, one frontier pair for its Delta, an independent pair
+        // per grant check and one pair on the final backend.prepare. A probe has no accounting pass.
+        for (var label :
+                List.of("command/later-logical-replay", "expiry/rejected-or-unchanged", "source/time-fence/true")) {
+            final var reads = planReads(plans.get(label), capabilities);
+            assertEquals(3, countReads(reads, "STORE_SEQUENCE"), label);
+            assertEquals(2, countReads(reads, "STORE_SOURCE"), label);
+            assertEquals(0, countReads(reads, "GRANT"), label);
+        }
+        final var probe = planReads(plans.get("source/same-system-position"), capabilities);
+        assertEquals(0, countReads(probe, "STORE_SEQUENCE") + countReads(probe, "STORE_SOURCE"));
+        final var bootstrap = planReads(plans.get("control/root-bootstrap-with-initial"), capabilities);
+        assertEquals(0, countReads(bootstrap, "STORE_SOURCE") + countReads(bootstrap, "STORE_SEQUENCE"));
+        assertEquals(6, misses(bootstrap, "STORE_SEQUENCE"));
+        assertEquals(5, misses(bootstrap, "STORE_SOURCE"));
+
+        for (var label : List.of(
+                "command/commit-existing-reservation-result/PAYLOAD/no-sample",
+                "command/commit-strict-rejected-after-reservation-projection/PAYLOAD/no-sample",
+                "command/terminal-current/PAYLOAD/no-sample",
+                "expiry/current/PAYLOAD/1/true/true",
+                "admission-1-strict-false-new-artifacts-0",
+                "outcome-unknown-0-strict-false",
+                "outcome-definitive-0-strict-false-transport-0-recovery-false",
+                "resolution-0-strict-false-transport-0-recovery-false")) {
+            final var reads = planReads(plans.get(label), capabilities);
+            assertEquals(4, countReads(reads, "STORE_SEQUENCE"), label);
+            assertEquals(3, countReads(reads, "STORE_SOURCE"), label);
+            assertEquals(4, countReads(reads, "TOTAL"), label);
+        }
+        final var root = planReads(plans.get("command/rejected-or-not-found/no-sample"), capabilities);
+        assertEquals(1, countReads(root, "GRANT"));
+        assertEquals(0, countReads(root, "TOTAL"));
+        final var sampled = planReads(plans.get("command/schedule/0/false/false/samples-2"), capabilities);
+        assertEquals(7, countReads(sampled, "STORE_SEQUENCE"));
+        assertEquals(5, countReads(sampled, "STORE_SOURCE"));
+        final var rejected =
+                planReads(plans.get("command/schedule/0/false/false/quota-rejected/samples-1"), capabilities);
+        assertEquals(10, countReads(rejected, "STORE_SEQUENCE"));
+        assertEquals(7, countReads(rejected, "STORE_SOURCE"));
+        // The two result-only passes after hard rejection never acquire another Target grant.
+        final var noSample =
+                planReads(plans.get("command/schedule/0/false/false/quota-rejected/no-sample"), capabilities);
+        assertEquals(1, countReads(rejected, "GRANT") - countReads(noSample, "GRANT"));
+    }
+
+    private static long misses(Object reads, String name) throws ReflectiveOperationException {
+        final var rows = (Map<?, ?>) member(reads, "rows");
+        return ((long[]) rows.get(TargetSourceOperationEnvelope.Row.valueOf(name)))[0];
     }
 
     @Test

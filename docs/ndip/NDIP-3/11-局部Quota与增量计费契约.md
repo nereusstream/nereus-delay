@@ -1687,6 +1687,22 @@ Claim/revoke 自动使用 gate；有界 targets/business 数和所有额外点�
 任何 grant/Store 变化均使 Prepared 失效。此 gate 不替代 source 业务角色校验、
 first-seen/dedupe、费用所有权/原 reserve、签名/完整 grant 分配保护或物理权限。
 
+Source 操作上界按实际调用分开计量，所有点读仍共享同一次操作的预算。
+
+- 每轮组装读取两次固定 META 5 序号、一次 META 3 Source。只有最终进入
+  backend.prepare 的投影再读一对前沿和复核当前账本。中间投影不预收这次复核。
+  初始化时还须核空 bookkeeping 和每次缺失 aggregate 对应的空前沿，按未命中的
+  实际键计费。固定前沿与 DEDUPE 的 POSITION 分开计算。
+- 每次逻辑额度检查独立复读一对前沿、aggregate、变动 counter 和 Target total，
+  再读 root descriptor 和 Shard、各受影响 Target 的 activation。命中时各复核一次
+  aggregate，Target 还可能读首次分配 descriptor。未命中仍计一条记录及其键字节。
+  上界覆盖命中情况、实际键值解码、规范比较与临时数组，不给本地 Claim 重加 Source 费用。
+- 首次命令按实际提议、额度拒绝后的结果重组和有样本的 SLO 重组分别检查。拒绝
+  新入口后的替代结果只归 Shard。命中原预约、严格拒绝、已有终态及 RELEASED
+  等仅写结果的命令仍可能由一个 Target 支付 COMMAND 和 RESULT，无需新增队首。
+  实际改变的到期、Admission、Outcome 及证据结算按各自检查计。未改变的到期、
+  控制与重放仅按实有组装或最终复核计，不附加逻辑额度门。
+
 已激活的导入存量可能有原 C 分配和完整 total，却没有普通 grant。此时只有相应 Store
 已核实的本次业务可以按 EXISTING_WORK_DRAIN 结算。凭据只在本次有界 Reader 内生效，
 绑定原 A 和 first/POS、实际绑定与 Native66、适用的 Native68、物理目标、dispatch、

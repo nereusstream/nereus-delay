@@ -393,7 +393,8 @@ public final class TargetRecordAccounting {
         return envelopeChoice(envelopeSourceBounded(false), envelopeSourceBounded(true));
     }
 
-    private static EnvelopeMaterial envelopeSourceDecode(boolean pulsar) {
+    /** ShardStore META 3 uses SourcePositionCodec directly, including its canonical recheck. */
+    private static EnvelopeMaterial envelopeStoreSourceDecode(boolean pulsar) {
         final long text = pulsar
                 ? com.nereusstream.delay.protocol.TargetSourcePosition.MAX_TOPIC_UTF8_BYTES
                 : com.nereusstream.delay.protocol.TargetSourcePosition.MAX_CLUSTER_UTF8_BYTES;
@@ -412,9 +413,11 @@ public final class TargetRecordAccounting {
         } // Pulsar position owns its resource clone
         final long owned = pulsar ? 48 : 16;
         frame = envelopeReturn(frame, owned);
-        frame = envelopeTemporary(frame, envelopeSourceCanonical(pulsar));
-        frame = envelopeTemporary(frame, envelopeSourceBounded(pulsar));
-        return frame;
+        return envelopeTemporary(frame, envelopeSourceCanonical(pulsar));
+    }
+
+    private static EnvelopeMaterial envelopeSourceDecode(boolean pulsar) {
+        return envelopeTemporary(envelopeStoreSourceDecode(pulsar), envelopeSourceBounded(pulsar));
     }
 
     private static EnvelopeMaterial envelopeSourceDecode() {
@@ -452,9 +455,17 @@ public final class TargetRecordAccounting {
     }
 
     private static EnvelopeMaterial envelopeIdentityFields() {
-        return envelopeWritten(
-                envelopeDrop(envelopeShardCanonical(), envelopeArray(32)),
-                TargetQuotaIdentity.MAX_CANONICAL_BYTES - 34L);
+        return envelopeIdentityFields(TargetQuotaIdentity.Kind.TENANT_TARGET);
+    }
+
+    private static EnvelopeMaterial envelopeIdentityFields(TargetQuotaIdentity.Kind kind) {
+        var work = envelopeShardCanonical();
+        if (kind.hasTarget()) {
+            work = envelopeDrop(work, envelopeArray(32));
+        }
+        // Each omitted 32-byte identity field removes its tag, length and contents.
+        final long omitted = (kind.hasTarget() ? 0L : 34L) + (kind.isMirror() ? 0L : 34L);
+        return envelopeWritten(work, TargetQuotaIdentity.MAX_CANONICAL_BYTES - 34L - omitted);
     }
 
     private static EnvelopeMaterial envelopeIdentityCanonical() {
@@ -462,9 +473,16 @@ public final class TargetRecordAccounting {
     }
 
     private static EnvelopeMaterial envelopeIdentityConstruct() {
-        final var assigned = envelopeHold(envelopeAssigned(16), envelopeAssigned(32));
+        return envelopeIdentityConstruct(TargetQuotaIdentity.Kind.TENANT_TARGET);
+    }
+
+    private static EnvelopeMaterial envelopeIdentityConstruct(TargetQuotaIdentity.Kind kind) {
+        var assigned = envelopeAssigned(16);
+        if (kind.isMirror()) {
+            assigned = envelopeHold(assigned, envelopeAssigned(32));
+        }
         return envelopeHold(
-                assigned, envelopeHash(envelopeIdentityFields(), "nereus-delay-target-quota-identity\0".length()));
+                assigned, envelopeHash(envelopeIdentityFields(kind), "nereus-delay-target-quota-identity\0".length()));
     }
 
     private static EnvelopeMaterial envelopeIdentityDecode() {
@@ -490,9 +508,14 @@ public final class TargetRecordAccounting {
     }
 
     private static EnvelopeMaterial envelopeScopeConstruct() {
-        return envelopeHold(
-                envelopeAssigned(32),
-                envelopeHash(envelopeScopeFields(), "nereus-delay-target-quota-scope\0".length()));
+        return envelopeScopeConstruct(true);
+    }
+
+    private static EnvelopeMaterial envelopeScopeConstruct(boolean target) {
+        final var fields = target
+                ? envelopeScopeFields()
+                : envelopeWritten(envelopeShardCanonical(), TargetQuotaScope.MAX_CANONICAL_BYTES - 2L * 34);
+        return envelopeHold(envelopeAssigned(32), envelopeHash(fields, "nereus-delay-target-quota-scope\0".length()));
     }
 
     private static EnvelopeMaterial envelopeScopeDecode() {
@@ -1625,6 +1648,67 @@ public final class TargetRecordAccounting {
         };
     }
 
+    /** Extra local work of one logical quota check. The caller owns the reads, NV decodes and Edit accessors. */
+    static EnvelopeMaterial envelopeQuotaGateMaterial(long changedCounters, long changedTargets) {
+        if (changedCounters < 0 || changedTargets < 0) {
+            throw new IllegalArgumentException("negative quota gate multiplicity");
+        }
+        // requireCurrent compares two independent encodings at a time, even inside each changed-row loop.
+        final var source = envelopeComparison(envelopeSourceCanonical(), envelopeSourceCanonical());
+        final var counters = envelopeComparison(envelopeQuotaSumCanonical(false), envelopeQuotaSumCanonical(false));
+        final var totals = envelopeComparison(envelopeQuotaSumCanonical(true), envelopeQuotaSumCanonical(true));
+        var checks =
+                envelopeDrop(source, envelopeComparison(envelopeAggregateCanonical(), envelopeAggregateCanonical()));
+        checks = envelopeDrop(checks, envelopeRepeat(counters, changedCounters, false));
+        checks = envelopeDrop(checks, envelopeRepeat(totals, changedTargets, false));
+
+        // The root lookup constructs a SHARD identity from the prior aggregate's incarnation getter.
+        final var root = envelopeCall(envelopeArray(16), envelopeIdentityConstruct(TargetQuotaIdentity.Kind.SHARD), 0);
+        final var frontier = envelopeMutationAtOrBefore();
+        var gate = envelopeDrop(checks, root);
+        gate = envelopeTemporary(gate, envelopeArray(32)); // authenticated tenant argument
+        gate = envelopeTemporary(gate, envelopeArray(16)); // root.recoveryLineage()
+        gate = envelopeTemporary(gate, frontier);
+        // Successful SHARD and Target activation reads each check their own aggregate frontier.
+        final var activation = envelopeDrop(envelopeArray(32), frontier);
+        gate = envelopeTemporary(gate, activation);
+        if (changedTargets > 0) {
+            final var accounting = envelopeComparison(envelopeAccountingCanonical(), envelopeAccountingCanonical());
+            // Only the Target activation can carry an allocation. Recheck its actual descriptor and stamp.
+            var target = envelopeDrop(activation, envelopeArray(32));
+            target = envelopeDrop(target, envelopeArray(16));
+            target = envelopeDrop(target, source); // actual.allocation().equals(origin.allocation())
+            target = envelopeDrop(target, accounting);
+            target = envelopeDrop(target, envelopeComparison(envelopeArray(32), envelopeArray(32)));
+            target = envelopeDrop(target, envelopeArray(16));
+            target = envelopeDrop(target, frontier);
+            // evaluate constructs the Target's shard scope and checks both aggregate identities and totals.
+            target = envelopeDrop(target, envelopeScopeConstruct(false));
+            target = envelopeDrop(target, envelopeComparison(envelopeArray(16), envelopeArray(16)));
+            target = envelopeDrop(target, frontier);
+            // A missing prior total uses empty usage for ingress instead of validating its frontier.
+            target = envelopeDrop(target, envelopeChoice(frontier, envelopeUsageEmptyMaterial()));
+            gate = envelopeTemporary(gate, envelopeRepeat(target, changedTargets, false));
+
+            // Ingress compares both measurement artifacts. Imported work instead checks one exact existing
+            // payer, both mirrors and the original root, even when both grant activations are present.
+            final var ingress = envelopeRepeat(envelopeRepeat(accounting, 2, false), changedTargets, false);
+            var imported = envelopeComparison(envelopeIncarnationCanonical(true), envelopeIncarnationCanonical(true));
+            imported = envelopeDrop(imported, source); // exact operation stamp
+            imported = envelopeDrop(imported, envelopeScopeConstruct());
+            imported = envelopeDrop(imported, envelopeRepeat(frontier, 2, false));
+            final var shardMirror = envelopeIdentityConstruct(TargetQuotaIdentity.Kind.TENANT_SHARD);
+            final var targetMirror = envelopeIdentityConstruct(TargetQuotaIdentity.Kind.TENANT_TARGET);
+            imported = envelopeDrop(
+                    imported,
+                    envelopeHold(
+                            envelopeCall(envelopeArray(16), shardMirror, 0),
+                            envelopeCall(envelopeArray(16), targetMirror, 0)));
+            gate = envelopeTemporary(gate, envelopeChoice(ingress, imported));
+        }
+        return envelopeReturn(gate, 0);
+    }
+
     static EnvelopeMaterial envelopeUsageArithmeticMaterial() {
         return envelopeCall(envelopeVectorConstruct(), envelopeUsageConstruct(), 32);
     }
@@ -2244,6 +2328,8 @@ public final class TargetRecordAccounting {
 
     static EnvelopeMaterial envelopeDecodeMaterial(TargetSourceOperationEnvelope.Row row, long genuineFrameBytes) {
         return switch (Objects.requireNonNull(row)) {
+            case STORE_SOURCE -> envelopeChoice(envelopeStoreSourceDecode(false), envelopeStoreSourceDecode(true));
+            case STORE_SEQUENCE -> envelopeEmpty(); // ByteBuffer.wrap(payload).getLong() has no byte-array output.
             case INITIAL -> envelopeInitialDecode();
             case FENCE -> envelopeFenceDecode();
             case CURSORS -> envelopeCursorsDecode();
@@ -2325,6 +2411,8 @@ public final class TargetRecordAccounting {
 
     static EnvelopeMaterial envelopeCanonicalMaterial(TargetSourceOperationEnvelope.Row row, long genuineFrameBytes) {
         return switch (Objects.requireNonNull(row)) {
+            case STORE_SOURCE -> envelopeSourceCanonical();
+            case STORE_SEQUENCE -> envelopeArray(Long.BYTES);
             case INITIAL -> envelopeInitialCanonical();
             case FENCE -> envelopeFenceCanonical();
             case CURSORS -> envelopeCursorsCanonical();

@@ -37,20 +37,23 @@ public final class TargetSourceAccounting implements TargetMessageStore.Accounti
     static void envelopeProjectionReads(
             java.util.function.BiConsumer<Integer, Long> add,
             boolean rootInOverlay,
+            boolean finalPass,
             long touchedCounters,
             long changedCounters,
             long touchedTargets,
             long changedTargets) {
-        add.accept(com.nereusstream.delay.protocol.TargetQuotaAggregate.VALUE_TYPE, 2L);
+        // A discarded projection never reaches backend.prepare's second requireCurrent.
+        add.accept(com.nereusstream.delay.protocol.TargetQuotaAggregate.VALUE_TYPE, finalPass ? 2L : 1L);
         if (!rootInOverlay) {
             add.accept(TargetQuotaIncarnation.VALUE_TYPE, 1L);
         }
         add.accept(TargetQuotaBookkeeping.VALUE_TYPE, 1L);
         add.accept(
-                TargetQuotaCounter.VALUE_TYPE, Math.addExact(Math.multiplyExact(2L, touchedCounters), changedCounters));
+                TargetQuotaCounter.VALUE_TYPE,
+                Math.addExact(Math.multiplyExact(2L, touchedCounters), finalPass ? changedCounters : 0L));
         add.accept(
                 com.nereusstream.delay.protocol.TargetQuotaTotal.VALUE_TYPE,
-                Math.addExact(touchedTargets, Math.multiplyExact(2L, changedTargets)));
+                Math.addExact(touchedTargets, Math.multiplyExact(finalPass ? 2L : 1L, changedTargets)));
     }
 
     /** Backend.measure writes one aggregate plus the Source position and sequence for a Source batch. */
