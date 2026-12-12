@@ -72,6 +72,10 @@ public record TargetMigrationPayloadHistory(
             return record != null;
         }
 
+        public int recordLength() {
+            return Objects.requireNonNull(record, "original migration record bytes").length;
+        }
+
         byte[] canonicalBytes() {
             return CanonicalProtobuf.message(out -> {
                 CanonicalProtobuf.uint32(out, 1, kind.ordinal() + 1);
@@ -321,7 +325,11 @@ public record TargetMigrationPayloadHistory(
     }
 
     public static LegacyCheckpointStateInventory.RawEntry raw(Evidence e) {
-        final var in = ByteBuffer.wrap(e.record());
+        return decodeRaw(e.record());
+    }
+
+    public static LegacyCheckpointStateInventory.RawEntry decodeRaw(byte[] record) {
+        final var in = ByteBuffer.wrap(record);
         if (in.remaining() < 14) {
             throw new IllegalArgumentException("truncated migration raw custody");
         }
@@ -343,7 +351,11 @@ public record TargetMigrationPayloadHistory(
     }
 
     public static LegacyMigrationBundle.ExternalRecord external(Evidence e) {
-        final var in = ByteBuffer.wrap(e.record());
+        return decodeExternal(e.record());
+    }
+
+    public static LegacyMigrationBundle.ExternalRecord decodeExternal(byte[] record) {
+        final var in = ByteBuffer.wrap(record);
         if (!in.hasRemaining()) {
             throw new IllegalArgumentException("not original external custody");
         }

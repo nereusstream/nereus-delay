@@ -2375,9 +2375,9 @@
     "validationPhase": "CENTRAL_VALIDATION_INCOMPLETE",
     "validationBaselineCommit": "0894c4135cc2491a2251ccfe97f1643e91d228cc",
     "validationSourceCommit": "aeb011deb70dc7735bebae5a96826931c95ed834",
-    "requestedValidationModel": "gpt-6.1-sol",
+    "requestedValidationModel": "gpt-6.3-astra",
     "requestedValidationReasoningEffort": "xhigh",
-    "requestedImplementationModel": "gpt-6.1-sol",
+    "requestedImplementationModel": "gpt-6.3-astra",
     "requestedImplementationReasoningEffort": "xhigh",
     "fastModeRequested": false,
     "singleAgent": false,
@@ -2394,8 +2394,8 @@
       3,
       4
     ],
-    "decisionThreadId": "01a13046-4fcd-7e90-8a56-dc2c3828fe23",
-    "implementationThreadId": "01a132f1-3697-7341-b4b8-7f04d57c5650",
+    "decisionThreadId": "01a269da-cf48-7a12-b599-543c74f6d1ea",
+    "implementationThreadId": "01a269db-81b3-7c01-9ddf-472c9f2bff48",
     "developmentEndpoint": "All four package code conditions hold and no known required writer/provider/integration remains; then freeze source and hand off the finite validation/environment matrix, without open-ended follow-on development.",
     "developmentKafkaSourceLock": {
       "branch": "codex/k1-source-custody-window",

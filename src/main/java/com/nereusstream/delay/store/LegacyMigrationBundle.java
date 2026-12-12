@@ -2210,6 +2210,26 @@ public final class LegacyMigrationBundle {
             CheckpointResource mapping,
             CheckpointResource custody,
             CheckpointResource conservation) {
+        return verifyRecoveredCompanions(
+                material, held, limits, objects, () -> maximumRetainedBytes, mapping, custody, conservation, null);
+    }
+
+    /** Raw rows and external records only, after exact comparison with the protected original. */
+    @FunctionalInterface
+    interface VerifiedCustodyRecord {
+        void accept(TargetMigrationObjectReference object, int ordinal, byte[] record, long buffers);
+    }
+
+    static VerifiedCompanions verifyRecoveredCompanions(
+            Material material,
+            Held held,
+            Limits limits,
+            ImmutableObjects objects,
+            java.util.function.LongSupplier availableBytes,
+            CheckpointResource mapping,
+            CheckpointResource custody,
+            CheckpointResource conservation,
+            VerifiedCustodyRecord visitor) {
         final var manifests = List.of(mapping, custody, conservation);
         final var indices = new ArrayList<LoadedIndex>(manifests.size());
         long retained = material.retainedBytes();
@@ -2217,16 +2237,14 @@ public final class LegacyMigrationBundle {
             final var manifest = manifests.get(section.ordinal());
             // Encoded manifest, Reader and field copies, and resource decode scratch.
             requireRecoveryBuffers(
-                    Math.addExact(retained, Math.multiplyExact(INDEX_PARSE_COPIES, manifest.manifestLength())),
-                    maximumRetainedBytes,
-                    held);
+                    Math.addExact(retained, companionIndexParseBytes(manifest)), availableBytes.getAsLong(), held);
             final var index = loadCompanionIndex(manifest, section, material, held, limits, objects);
             if (index.companion().records() != originalRecordCount(material, section)) {
                 throw new IllegalStateException("fixed migration companion changed its complete original records");
             }
             indices.add(index);
             // Keep decoded resource names/identities, chunk descriptors and list slots charged.
-            retained = Math.addExact(retained, Math.multiplyExact(INDEX_RETAINED_COPIES, manifest.manifestLength()));
+            retained = Math.addExact(retained, companionIndexRetainedBytes(manifest));
         }
         long declaredRecordBytes = 0;
         long peak = retained;
@@ -2247,7 +2265,7 @@ public final class LegacyMigrationBundle {
         final long complete = Math.addExact(
                 Math.addExact(material.retainedBytes(), Math.multiplyExact(2, declaredRecordBytes)),
                 material.companionRecordBytes);
-        requireRecoveryBuffers(Math.max(peak, complete), maximumRetainedBytes, held);
+        requireRecoveryBuffers(Math.max(peak, complete), availableBytes.getAsLong(), held);
         for (var loaded : indices) {
             loaded.reserveChunks(held, objects);
             final var index = loaded.companion();
@@ -2255,16 +2273,24 @@ public final class LegacyMigrationBundle {
             for (int chunkIndex = 0; chunkIndex < index.chunks().size(); chunkIndex++) {
                 final var chunk = index.chunks().get(chunkIndex);
                 final long buffers = recoveryChunkBuffers(retained, comparisonBytes, chunk);
-                requireRecoveryBuffers(buffers, maximumRetainedBytes, held);
+                requireRecoveryBuffers(buffers, availableBytes.getAsLong(), held);
                 final var records = readCompanionChunk(index, chunkIndex, held, limits, objects);
+                final var object = visitor != null && index.section() == Section.CUSTODY
+                        ? new TargetMigrationObjectReference(chunk.object())
+                        : null;
                 for (int record = 0; record < records.size(); record++) {
-                    requireRecoveryBuffers(buffers, maximumRetainedBytes, held);
+                    requireRecoveryBuffers(buffers, availableBytes.getAsLong(), held);
+                    final byte[] bytes = records.get(record);
                     if (!Arrays.equals(
-                            records.get(record),
+                            bytes,
                             originalRecord(
                                     material, index.section(), Math.toIntExact(chunk.firstOrdinal() + record)))) {
                         throw new IllegalStateException(
                                 "fixed migration companion differs from protected original C material");
+                    }
+                    // C tags 2 and 3 are dispositions and entities. Prefix inventories use different tags.
+                    if (object != null && (bytes[0] == 1 || bytes[0] == 4)) {
+                        visitor.accept(object, record, bytes, buffers);
                     }
                 }
             }
@@ -2277,11 +2303,23 @@ public final class LegacyMigrationBundle {
     }
 
     private static long recoveryChunkBuffers(long retained, long comparisonBytes, Chunk chunk) {
+        return Math.addExact(Math.addExact(retained, comparisonBytes), companionChunkReadBytes(chunk));
+    }
+
+    static long companionIndexParseBytes(CheckpointResource manifest) {
+        return Math.multiplyExact(INDEX_PARSE_COPIES, manifest.manifestLength());
+    }
+
+    static long companionIndexRetainedBytes(CheckpointResource manifest) {
+        return Math.multiplyExact(INDEX_RETAINED_COPIES, manifest.manifestLength());
+    }
+
+    static long companionChunkReadBytes(Chunk chunk) {
         // Raw chunk plus decoded bytes, individual byte arrays and the transient decoded list.
         final long decoded = Math.addExact(
                 Math.multiplyExact(2, chunk.object().manifestLength()),
                 Math.multiplyExact(DECODED_RECORD_OVERHEAD, chunk.records()));
-        return Math.addExact(Math.addExact(retained, comparisonBytes), Math.addExact(CHUNK_FIXED_SCRATCH, decoded));
+        return Math.addExact(CHUNK_FIXED_SCRATCH, decoded);
     }
 
     private static long recoveryComparisonBuffers(Material material, Section section) {
