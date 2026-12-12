@@ -9,7 +9,9 @@ import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.byte
 import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.guard;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.ownership.TargetWorkerOrdinaryDrr;
 import com.nereusstream.delay.ownership.TargetWorkerOrdinaryDrrTestBridge;
@@ -17,13 +19,18 @@ import com.nereusstream.delay.protocol.CanonicalTargetPartition;
 import com.nereusstream.delay.protocol.ControlAuthorizationContext;
 import com.nereusstream.delay.protocol.ControlRole;
 import com.nereusstream.delay.protocol.ControlRoleSet;
+import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.OwnerIdentity;
+import com.nereusstream.delay.protocol.PreparedCommand;
+import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.TargetQuotaAggregate;
 import com.nereusstream.delay.protocol.TargetQuotaScope;
 import com.nereusstream.delay.protocol.TargetQuotaTotal;
 import com.nereusstream.delay.protocol.TargetQuotaUsage;
 import com.nereusstream.delay.scheduler.SchedulerBudget;
+import com.nereusstream.delay.store.BoundedReadBudget;
 import com.nereusstream.delay.store.ColumnFamily;
+import com.nereusstream.delay.store.ReadIncompleteException;
 import com.nereusstream.delay.store.ShardStore;
 import com.nereusstream.delay.store.ShardStoreConfig;
 import com.nereusstream.delay.store.TargetKeyCodec;
@@ -31,6 +38,9 @@ import com.nereusstream.delay.store.TargetStoreBackend;
 import com.nereusstream.delay.store.TargetValueEnvelope;
 import com.nereusstream.delay.store.WorkerRuntimeTestSupport;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -38,6 +48,159 @@ import org.junit.jupiter.api.io.TempDir;
 class TargetStoreFairnessTest {
     @TempDir
     Path root;
+
+    @Test
+    void registeredTargetWakesBeforeAndAfterFirstScheduleOnSecondShard() throws Exception {
+        final var x = new TargetProtocolStoreTestFixture(400, 500, 1);
+        final var y = new TargetProtocolStoreTestFixture(400, 500, 2);
+        final var physical = CanonicalTargetPartition.decode(
+                TargetBaselinePublicationFixture.vector("target-compatibility", "kafka.target"));
+        final var id = physical.id();
+        final var config = ShardStoreConfig.defaults(root);
+        final var writes = new TargetStoreBackend.WriteLimits(128, 4 << 20);
+        final TargetStoreBackend.ReadAuthority reads = (metadata, scope) -> guard();
+        try (var resources = WorkerRuntimeTestSupport.openWithSyntheticObservation(config);
+                var first = ShardStore.createTarget(config, x.scope.shard(), resources);
+                var second = ShardStore.createTarget(config, y.scope.shard(), resources)) {
+            final var left = x.bootstrap(first, writes).backend();
+            final var right = y.bootstrap(second, writes).backend();
+            final var signal = new TargetStoreBackend.TargetQueueChangeSignal();
+            signal.configureTargetLimit(1);
+            left.bindTargetQueueChangeSignal(signal);
+            right.bindTargetQueueChangeSignal(signal);
+            final var cache = new TargetQueueHeadCache();
+            cache.configure(1);
+            right.bindTargetQueueHeadCache(cache);
+            final var xQueues = new TargetQueueSnapshotReader(left, 1);
+            final var yQueues = new TargetQueueSnapshotReader(right, 1, cache);
+            final var readers = Map.of(x.scope.shard(), xQueues, y.scope.shard(), yQueues);
+            final var scheduled = register(x, left, first, physical, () -> {});
+            final var initial = TargetWorkerOrdinaryDrrTestBridge.sharedTarget(
+                    readers, reads, TargetProtocolStoreTestFixture::budget);
+            assertEquals(physical, initial.physical());
+            assertEquals(1, initial.sources().size());
+            assertEquals(x.scope.shard(), initial.sources().getFirst().shard());
+            signal.registerTargets(List.of(initial.id()));
+            assertTrue(signal.drainChanges().inventoryDirty());
+            final var empty = budget();
+            assertTrue(yQueues.readTarget(empty, id, reads).isEmpty());
+            assertEquals(2, empty.actualRecords());
+            assertTrue(cache.lookup(id, 1).hit());
+            final long unchanged = first.latestSequenceNumber();
+
+            final var bound = register(y, right, second, physical, () -> {
+                final var membership = signal.drainChanges();
+                assertFalse(membership.inventoryDirty());
+                assertEquals(Set.of(id), membership.dirtyTargets());
+                assertFalse(cache.lookup(id, 1).hit());
+                final var total =
+                        accounting(right, y.scope.forTarget(id), reads).total();
+                assertEquals(0, total.usage().targets());
+                assertEquals(0, total.usage().executionDomains());
+                assertFalse(total.usage().resources().isZero());
+                assertNull(second.get(ColumnFamily.META, TargetKeyCodec.state(id)));
+                final long sequence = second.latestSequenceNumber();
+                final var current = xQueues.readTarget(budget(), id, reads).orElseThrow();
+                final var xHead = current.queue().domains().getFirst().ordinaryHead();
+                assertEquals(scheduled.command().delayMessageId(), xHead.messageId());
+                new TargetHeadCostProbe(left, x.scope, 1).probe(budget(), xHead, reads);
+                final var shortRead = new BoundedReadBudget(3, 1 << 20, 30_000_000_000L, System::nanoTime);
+                final var incomplete =
+                        assertThrows(ReadIncompleteException.class, () -> yQueues.readTarget(shortRead, id, reads));
+                assertEquals(BoundedReadBudget.Exhaustion.RECORDS, incomplete.reason());
+                assertEquals(3, shortRead.actualRecords());
+                assertFalse(cache.lookup(id, 1).hit());
+                final var before = new BoundedReadBudget(4, 1 << 20, 30_000_000_000L, System::nanoTime);
+                assertTrue(yQueues.readTarget(before, id, reads).isEmpty());
+                assertEquals(4, before.actualRecords());
+                assertTrue(cache.lookup(id, 1).hit());
+                final var hit = budget();
+                assertTrue(yQueues.readTarget(hit, id, reads).isEmpty());
+                assertEquals(0, hit.actualRecords());
+                assertEquals(sequence, second.latestSequenceNumber());
+            });
+
+            final var change = signal.drainChanges();
+            assertFalse(change.inventoryDirty());
+            assertEquals(Set.of(id), change.dirtyTargets());
+            assertFalse(cache.lookup(id, 1).hit());
+            final var cold = budget();
+            final var entry = yQueues.readTarget(cold, id, reads).orElseThrow();
+            assertEquals(2, cold.actualRecords());
+            final var head = entry.queue().domains().getFirst().ordinaryHead();
+            assertEquals(bound.command().delayMessageId(), head.messageId());
+            new TargetHeadCostProbe(right, y.scope, 1).probe(budget(), head, reads);
+            final var refreshed = TargetWorkerOrdinaryDrrTestBridge.sharedTarget(
+                    readers, reads, TargetProtocolStoreTestFixture::budget);
+            assertEquals(initial.physical(), refreshed.physical());
+            assertEquals(
+                    Set.of(x.scope.shard(), y.scope.shard()),
+                    refreshed.sources().stream()
+                            .map(source -> source.shard())
+                            .collect(java.util.stream.Collectors.toSet()));
+            final var hot = budget();
+            assertEquals(entry, yQueues.readTarget(hot, id, reads).orElseThrow());
+            assertEquals(0, hot.actualRecords());
+            assertEquals(unchanged, first.latestSequenceNumber());
+
+            // Inject a missing STATE after the legitimate first binding in this disposable Store.
+            assertEquals(
+                    1,
+                    accounting(right, y.scope.forTarget(id), reads)
+                            .total()
+                            .usage()
+                            .targets());
+            second.write(batch -> batch.delete(ColumnFamily.META, TargetKeyCodec.state(id)));
+            final var uncached = new TargetQueueSnapshotReader(right, 1);
+            final var lost = assertThrows(IllegalStateException.class, () -> uncached.readTarget(budget(), id, reads));
+            assertEquals("Target quota still charges a missing queue or domain", lost.getMessage());
+        }
+    }
+
+    private static TargetBaselinePublicationFixture.Queue register(
+            TargetProtocolStoreTestFixture fixture,
+            TargetStoreBackend backend,
+            ShardStore store,
+            CanonicalTargetPartition physical,
+            Runnable beforeSchedule)
+            throws Exception {
+        final var actor = new ControlAuthorizationContext(
+                fixture.actor.actorIdHash(),
+                ControlRoleSet.of(ControlRole.TENANT_POLICY_ADMINISTRATOR, ControlRole.PLATFORM_OPERATOR),
+                fixture.actor.tenantResourceScopeHash());
+        final var profiles = TargetBaselinePublicationFixture.queueProfiles(physical, fixture.scope.shard(), null);
+        final var source = new TargetBaselinePublicationFixture.Source() {
+            private long next;
+
+            @Override
+            public KafkaSourcePosition append(SystemMutation mutation) {
+                return TargetBaselinePublicationFixture.source(fixture, next++);
+            }
+
+            @Override
+            public KafkaSourcePosition append(PreparedCommand command) {
+                beforeSchedule.run();
+                return TargetBaselinePublicationFixture.source(fixture, next++);
+            }
+        };
+        return TargetBaselinePublicationFixture.createQueue(
+                fixture,
+                backend,
+                store,
+                actor,
+                physical,
+                profiles.dispatch(),
+                profiles.controls(),
+                profiles.destination(),
+                profiles.capability(),
+                source,
+                fixture.earlier,
+                TargetBaselinePublicationFixture.source(fixture, 2).brokerPersistenceTimeEpochMs(),
+                1000,
+                100,
+                2000,
+                null);
+    }
 
     @Test
     void creditWaitFeedsNextDurableClaimWithoutWritingFairness() throws Exception {

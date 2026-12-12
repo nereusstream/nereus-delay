@@ -18,6 +18,7 @@ import com.nereusstream.delay.protocol.ControlTargetRef;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.PreparedControlOperation;
 import com.nereusstream.delay.protocol.ProtocolTuple;
+import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
@@ -65,11 +66,43 @@ public final class TargetProtocolStoreTestFixture {
     }
 
     TargetProtocolStoreTestFixture(long registrationRetryUntil, long sourceRetryUntil) throws Exception {
+        this(registrationRetryUntil, sourceRetryUntil, null);
+    }
+
+    TargetProtocolStoreTestFixture(long registrationRetryUntil, long sourceRetryUntil, Integer partition)
+            throws Exception {
         this.registrationRetryUntil = registrationRetryUntil;
         this.sourceRetryUntil = sourceRetryUntil;
         template = TargetQuotaGrantActivation.decode(raw("target.initial.activation"));
-        request = template.request();
-        origin = (KafkaSourcePosition) template.mutation().source();
+        final var original = (KafkaSourcePosition) template.mutation().source();
+        if (partition == null) {
+            request = template.request();
+            origin = original;
+        } else {
+            final var shard = new ShardId(original.shardId().routeIncarnation(), partition);
+            origin = new KafkaSourcePosition(
+                    shard,
+                    original.authenticatedClusterId(),
+                    original.nativeTopicUuid(),
+                    original.offset(),
+                    original.leaderEpoch(),
+                    original.brokerLogAppendTimeEpochMs());
+            final var initial = template.request().next();
+            request = new TargetQuotaGrantControlRequest(
+                    new TargetQuotaGrant(
+                            new TargetQuotaScope(
+                                    shard,
+                                    initial.scope().tenantScope(),
+                                    initial.scope().target()),
+                            initial.grantId(),
+                            initial.version(),
+                            initial.accounting(),
+                            initial.limit(),
+                            initial.tenantPolicyVersion(),
+                            initial.tenantPolicyHash()),
+                    null,
+                    null);
+        }
         earlier = source(origin, origin.offset() - 1, origin.brokerLogAppendTimeEpochMs() - 1);
         scope = request.next().scope().shardScope();
         final var grant = request.next();

@@ -145,20 +145,25 @@ public final class TargetQueueSnapshotReader {
                     final byte[] queueRaw = reader.get(ColumnFamily.META, queueKey);
                     final byte[] identityKey = TargetKeyCodec.identity(target);
                     final byte[] identityRaw = reader.get(ColumnFamily.META, identityKey);
-                    if (queueRaw == null && identityRaw == null) {
+                    final var physical = identityRaw == null
+                            ? null
+                            : CanonicalTargetPartition.decodeForStore(
+                                    identityKey,
+                                    TargetValueEnvelope.decode(identityRaw, CanonicalTargetPartition.VALUE_TYPE)
+                                            .payload());
+                    if (queueRaw == null) {
+                        if (physical != null) {
+                            reader.requireNoQueueCharge(physical.id());
+                        }
                         reader.requireWithinElapsedBudget();
                         if (headCache != null) {
                             headCache.cache(target, maximumDomains, Optional.empty());
                         }
                         return Optional.empty();
                     }
-                    if (queueRaw == null || identityRaw == null) {
-                        throw new IllegalStateException("Target queue and physical identity must coexist");
+                    if (physical == null) {
+                        throw new IllegalStateException("Target state lacks its physical identity");
                     }
-                    final var physical = CanonicalTargetPartition.decodeForStore(
-                            identityKey,
-                            TargetValueEnvelope.decode(identityRaw, CanonicalTargetPartition.VALUE_TYPE)
-                                    .payload());
                     final var queue = TargetQueueState.decodeForStore(
                             queueKey,
                             TargetValueEnvelope.decode(queueRaw, TargetQueueState.VALUE_TYPE)

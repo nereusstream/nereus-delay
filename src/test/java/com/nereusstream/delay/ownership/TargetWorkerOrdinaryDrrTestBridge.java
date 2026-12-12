@@ -11,6 +11,7 @@ import com.nereusstream.delay.runtime.TargetQueueSnapshotReader;
 import com.nereusstream.delay.scheduler.SchedulerBudget;
 import com.nereusstream.delay.store.BoundedReadBudget;
 import com.nereusstream.delay.store.TargetStoreBackend;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -20,6 +21,39 @@ import java.util.function.Supplier;
 /** Binds the package-local DRR selection entry to one real Store without constructing a Host. */
 public final class TargetWorkerOrdinaryDrrTestBridge {
     private TargetWorkerOrdinaryDrrTestBridge() {}
+
+    /** Reads both actual Store cuts, including the cut of a Shard with no registered queue yet. */
+    public static TargetWorkerTargetInventory.Target sharedTarget(
+            Map<ShardId, TargetQueueSnapshotReader> queues,
+            TargetStoreBackend.ReadAuthority authority,
+            Supplier<BoundedReadBudget> budgets) {
+        final var sources = new ArrayList<TargetWorkerTargetInventory.ShardSource>();
+        queues.forEach((shard, reader) -> sources.add(new TargetWorkerTargetInventory.ShardSource() {
+            @Override
+            public ShardId shardId() {
+                return shard;
+            }
+
+            @Override
+            public TargetQueueSnapshotReader.Page scan(BoundedReadBudget budget, TargetPartitionId after, int count) {
+                return reader.scan(budget, after, count, authority);
+            }
+
+            @Override
+            public TargetQueueSnapshotReader.Cut readCut(BoundedReadBudget budget) {
+                return reader.readCut(budget, authority);
+            }
+        }));
+        final var result = TargetWorkerTargetInventory.rebuild(
+                sources,
+                new TargetWorkerTargetInventory.Limits(2, 1, 1, 2, 16, 1 << 20, 30_000_000_000L),
+                budgets,
+                () -> true);
+        assertEquals(TargetWorkerTargetInventory.Stop.COMPLETE, result.stop());
+        assertEquals(queues.keySet(), result.snapshot().cuts().keySet());
+        assertEquals(1, result.snapshot().targets().size());
+        return result.snapshot().targets().getFirst();
+    }
 
     public static Supplier<TargetWorkerOrdinaryDrr.Turn<TargetClaimRecord>> claimTurns(
             final ShardId shard,

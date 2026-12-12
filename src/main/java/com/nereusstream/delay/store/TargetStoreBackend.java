@@ -691,6 +691,19 @@ public final class TargetStoreBackend {
             return readTotal(targetScope);
         }
 
+        /** Membership may install the identity before first binding. Even a paused or empty queue costs one Target. */
+        public void requireNoQueueCharge(final TargetPartitionId target) {
+            requireActive();
+            final var total = readTotal(scope.forTarget(Objects.requireNonNull(target, "target")));
+            if (total == null) {
+                throw new IllegalStateException("Target identity lacks its quota total");
+            }
+            total.requireAggregate(aggregate());
+            if (total.usage().targets() != 0 || total.usage().executionDomains() != 0) {
+                throw new IllegalStateException("Target quota still charges a missing queue or domain");
+            }
+        }
+
         /** Reads the durable active-message count for one exact Target without enumerating its records. */
         public OptionalLong activeTargetMessages(final TargetPartitionId target) {
             requireActive();
