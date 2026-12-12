@@ -3,8 +3,10 @@ package com.nereusstream.delay.runtime;
 import static com.nereusstream.delay.runtime.TargetBaselinePublicationRealKafkaTest.required;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.adapter.BoundedDestinationPublishAdapter;
 import com.nereusstream.delay.adapter.DestinationPhysicalAdmission;
@@ -77,6 +79,16 @@ class TargetNativePulsarPublicationRealTest {
     @Test
     @Tag("real-service")
     void sourceAppliedNativeAdmissionHandsOffThroughAuthenticatedPulsar() throws Exception {
+        exercise(false);
+    }
+
+    @Test
+    @Tag("real-service")
+    void successorSettlesNativeHandoffFromReopenedJournal() throws Exception {
+        exercise(true);
+    }
+
+    private void exercise(boolean interruptHandoff) throws Exception {
         TargetBaselinePublicationRealKafkaTest.requireSdk();
         TargetBaselinePulsarPublicationRealTest.requirePulsarSdk();
         final var shard = new TargetProtocolStoreTestFixture().scope.shard();
@@ -90,71 +102,102 @@ class TargetNativePulsarPublicationRealTest {
                 Objects.requireNonNull(System.getenv("NEREUS_DELAY_OXIA_ENDPOINT"), "actual Oxia endpoint");
         final var namespace = "default";
         final String prefix = "target-native-positive/" + UUID.randomUUID();
+        if (interruptHandoff) {
+            tls.requireJournalRetention(capability.minimumEvidenceRetentionMs());
+        }
+        final var sends = new AtomicInteger();
         final var activated = new AtomicReference<OwnerLease>();
         final var loaded = new AtomicReference<PublishingCredential>();
         try (var source = new TargetBaselineKafkaBroker(
-                        required("kafkaBootstrap"), required("kafkaSourceTopic"), required("kafkaTargetTopic"), shard);
-                var session =
-                        TargetNativeRecoveryRealKafkaTest.connect(endpoint, namespace, "native-positive", prefix);
-                var policy = new TargetNativePublicationTestPolicy(artifacts, endpoint, namespace)) {
-            final var owners = new OxiaOwnerLeaseStore(session.backend());
-            final var originalSource = new TargetBaselinePublicationFixture.Source() {
-                @Override
-                public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
-                    final var lease = activated.get();
-                    if (mutation.type() == SystemMutationType.TARGET_PUBLISH_ADMISSION
-                            || mutation.type() == SystemMutationType.PUBLISH_OUTCOME) {
-                        TargetNativeRecoveryRealKafkaTest.requirePublishWriter(owners, lease, mutation);
-                    } else if (lease != null) {
-                        TargetNativeRecoveryRealKafkaTest.requireCurrent(owners, lease);
+                required("kafkaBootstrap"), required("kafkaSourceTopic"), required("kafkaTargetTopic"), shard)) {
+            final TargetNativeRecoveryRealKafkaTest.PriorAdmission prior;
+            try (var session =
+                            TargetNativeRecoveryRealKafkaTest.connect(endpoint, namespace, "native-positive", prefix);
+                    var policy = new TargetNativePublicationTestPolicy(artifacts, endpoint, namespace)) {
+                final var owners = new OxiaOwnerLeaseStore(session.backend());
+                final var originalSource = new TargetBaselinePublicationFixture.Source() {
+                    @Override
+                    public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
+                        final var lease = activated.get();
+                        if (mutation.type() == SystemMutationType.TARGET_PUBLISH_ADMISSION
+                                || mutation.type() == SystemMutationType.PUBLISH_OUTCOME) {
+                            TargetNativeRecoveryRealKafkaTest.requirePublishWriter(owners, lease, mutation);
+                        } else if (lease != null) {
+                            TargetNativeRecoveryRealKafkaTest.requireCurrent(owners, lease);
+                        }
+                        return source.append(mutation);
                     }
-                    return source.append(mutation);
-                }
 
-                @Override
-                public KafkaSourcePosition append(PreparedCommand command) throws Exception {
-                    TargetNativeRecoveryRealKafkaTest.requireCurrent(owners, activated.get());
-                    return source.append(command);
-                }
-            };
-            try (var state = TargetBaselinePublicationFixture.open(
-                    directory,
-                    tls.physical(),
-                    artifacts,
-                    originalSource,
-                    capability,
-                    policy,
-                    (store, root, image, at) -> {
-                        final var barrier = source.requireOriginalAndCaptureBarrier(image, at);
-                        assertEquals(at.offset() + 1, barrier.exclusiveOffset());
-                        final var assignment =
-                                new SourceAssignment(shard, TargetProtocolStoreTestFixture.bytes(32, 0xa7), 1, barrier);
-                        final var lease = owners.acquire(
-                                        assignment,
-                                        "native-positive",
-                                        session.sessionIdentity(),
-                                        System.currentTimeMillis(),
-                                        150_000)
-                                .orElseThrow();
-                        activated.set(TargetWorkerOwnerActivation.activate(
-                                root, store, assignment, lease, owners, System::currentTimeMillis));
-                        return TargetNativeRecoveryRealKafkaTest.identity(activated.get(), 0xbc);
-                    },
-                    (channel, profile, until) -> {
-                        final var actual = tls.authorize(channel, profile, until);
-                        loaded.set(actual);
-                        return actual.channel();
-                    })) {
-                final Runnable currentOwner = () -> {
-                    TargetNativeRecoveryRealKafkaTest.requireCurrent(owners, activated.get());
-                    source.requireOpen();
+                    @Override
+                    public KafkaSourcePosition append(PreparedCommand command) throws Exception {
+                        TargetNativeRecoveryRealKafkaTest.requireCurrent(owners, activated.get());
+                        return source.append(command);
+                    }
                 };
-                try {
-                    publish(state, source, tls, loaded.get(), artifacts, currentOwner);
-                } finally {
-                    assertTrue(owners.release(activated.get()));
+                try (var state = TargetBaselinePublicationFixture.open(
+                        directory,
+                        tls.physical(),
+                        artifacts,
+                        originalSource,
+                        capability,
+                        policy,
+                        (store, root, image, at) -> {
+                            final var barrier = source.requireOriginalAndCaptureBarrier(image, at);
+                            assertEquals(at.offset() + 1, barrier.exclusiveOffset());
+                            final var assignment = new SourceAssignment(
+                                    shard, TargetProtocolStoreTestFixture.bytes(32, 0xa7), 1, barrier);
+                            final var lease = owners.acquire(
+                                            assignment,
+                                            "native-positive",
+                                            session.sessionIdentity(),
+                                            System.currentTimeMillis(),
+                                            150_000)
+                                    .orElseThrow();
+                            activated.set(TargetWorkerOwnerActivation.activate(
+                                    root, store, assignment, lease, owners, System::currentTimeMillis));
+                            return TargetNativeRecoveryRealKafkaTest.identity(activated.get(), 0xbc);
+                        },
+                        (channel, profile, until) -> {
+                            final var actual = tls.authorize(channel, profile, until);
+                            loaded.set(actual);
+                            return actual.channel();
+                        })) {
+                    final Runnable currentOwner = () -> {
+                        TargetNativeRecoveryRealKafkaTest.requireCurrent(owners, activated.get());
+                        source.requireOpen();
+                    };
+                    try {
+                        publish(state, source, tls, loaded.get(), artifacts, currentOwner, sends, interruptHandoff);
+                        if (!interruptHandoff) {
+                            return;
+                        }
+                        currentOwner.run();
+                        source.closeSourceWriter();
+                        prior = new TargetNativeRecoveryRealKafkaTest.Prior(
+                                        state.fixture(),
+                                        state.retryPolicy(),
+                                        state.admission(),
+                                        state.admissionSource(),
+                                        state.attemptBudget(),
+                                        activated.get(),
+                                        state.store().metadata().storeIncarnation())
+                                .evidence();
+                    } finally {
+                        assertTrue(owners.release(activated.get()));
+                    }
                 }
             }
+            NativePulsarResolution.recover(
+                    directory,
+                    endpoint,
+                    namespace,
+                    prefix,
+                    source,
+                    tls,
+                    loaded.get(),
+                    prior,
+                    capability.minimumEvidenceRetentionMs(),
+                    sends);
         }
     }
 
@@ -164,7 +207,9 @@ class TargetNativePulsarPublicationRealTest {
             PublishingTls tls,
             PublishingCredential credential,
             ArtifactGenerationSet artifacts,
-            Runnable currentOwner)
+            Runnable currentOwner,
+            AtomicInteger sends,
+            boolean interruptHandoff)
             throws Exception {
         final var admitted = state.admit(System.currentTimeMillis());
         assertEquals(5, admitted.body().bodyVersion());
@@ -190,7 +235,7 @@ class TargetNativePulsarPublicationRealTest {
         physical.registerTargetChannel(new DestinationPhysicalAdmission.TargetChannelSpec(
                 credential.channel(), tls.physical(), 1, 1 << 20, 1, 1 << 20));
         physical.openTargetReady(credential.channel());
-        final var sends = new AtomicInteger();
+        final var interrupted = new IllegalStateException("stopped between Journal PUBLISHED and Source handoff");
         final var branch = new CompletableFuture<SystemMutation>();
         final var started = new CompletableFuture<TargetPulsarPublishExecutor.Submission>();
         final var actual = new AtomicReference<DestinationPublishResult>();
@@ -298,7 +343,12 @@ class TargetNativePulsarPublicationRealTest {
                     },
                     new TargetPublishOutcomeMutationFactory(
                             1, state.fixture().keys.getPrivate()),
-                    branch::complete,
+                    proposal -> {
+                        branch.complete(proposal);
+                        if (interruptHandoff) {
+                            throw interrupted;
+                        }
+                    },
                     io);
             final var bytes = state.message().inlinePayload();
             final var submission = engine.submit(PayloadForPublish.inline(bytes), ResolvedPayload.of(bytes));
@@ -317,6 +367,21 @@ class TargetNativePulsarPublicationRealTest {
                     records.stream()
                             .map(PulsarAttemptJournal.JournalRecord::kind)
                             .toList());
+            if (interruptHandoff) {
+                assertSame(interrupted, submission.failure().orElseThrow());
+                assertFalse(submission.handedOff());
+                assertNull(state.outcome());
+                assertEquals(
+                        TargetQuotaAttemptBudget.Phase.ADMITTED,
+                        state.attemptBudget().phase());
+                assertArrayEquals(
+                        initial.canonicalBytes(), state.attemptBudget().canonicalBytes());
+                assertEquals(
+                        state.admissionSource().offset() + 1,
+                        source.requireOriginalAndCaptureBarrier(state.admission(), state.admissionSource())
+                                .exclusiveOffset());
+                return;
+            }
             final var applied = state.applyOutcome(outcome, actual.get());
             assertEquals(StableCode.OK, applied.stableCode());
             assertEquals(
@@ -353,7 +418,7 @@ class TargetNativePulsarPublicationRealTest {
                 records.size());
     }
 
-    private static PulsarClientArtifactAttemptJournal openJournal(
+    static PulsarClientArtifactAttemptJournal openJournal(
             PulsarClient client, PublishingTls tls, TargetNativePublicationBinding publication, Runnable currentOwner)
             throws Exception {
         final var resource = tls.journalResource();

@@ -6,6 +6,17 @@ e2e_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 cd "${e2e_dir}/.."
 sdk="${NEREUS_DELAY_PULSAR_CHECKOUT:-${e2e_dir}/../../pulsar-worktrees/nereus-delay-p1-exposure-custody}"
 dist="${NEREUS_DELAY_PULSAR_TARBALL:?set the locked P1 server distribution path}"
+native="${NEREUS_DELAY_PULSAR_TARGET_NATIVE_ONLY:-0}"
+resolution="${NEREUS_DELAY_PULSAR_NATIVE_RESOLUTION:-0}"
+if [[ "$resolution" != 0 && ( "$resolution" != 1 || "$native" != 1 ) ]]; then
+    echo 'Native resolution requires the isolated Native P1 test' >&2
+    exit 1
+fi
+case "${native}" in
+    0|1) ;;
+    *) echo 'NEREUS_DELAY_PULSAR_TARGET_NATIVE_ONLY must be 0 or 1' >&2; exit 1 ;;
+esac
+
 work="$(mktemp -d "${TMPDIR:-/tmp}/nereus-delay-p1-mtls.XXXXXX")"
 work="$(cd "${work}" && pwd -P)"
 project="nereus-delay-p1-mtls-$(date +%s)-$$"
@@ -14,12 +25,6 @@ web_port=$((20500 + $$ % 500))
 role=delay-p1-target
 topic="credential-${project}"
 image="${project}:local"
-native="${NEREUS_DELAY_PULSAR_TARGET_NATIVE_ONLY:-0}"
-case "${native}" in
-    0|1) ;;
-    *) echo 'NEREUS_DELAY_PULSAR_TARGET_NATIVE_ONLY must be 0 or 1' >&2; exit 1 ;;
-esac
-
 cleanup() {
     local status=$?
     if (( status != 0 )); then
@@ -151,11 +156,17 @@ actions='["consume"]'
 journal=""
 test_class=com.nereusstream.delay.transport.TargetPulsarMtlsRealTest
 report_name=testRealPulsarTargetMtls
+selection=(--select-class "${test_class}")
 gradle_args=("-PpulsarMtlsNative=${native}")
 if [[ "${native}" == "1" ]]; then
     actions='["consume","produce"]'
     test_class=com.nereusstream.delay.runtime.TargetNativePulsarPublicationRealTest
     report_name=testRealPulsarTargetNative
+    selection=(--select-method "${test_class}#sourceAppliedNativeAdmissionHandsOffThroughAuthenticatedPulsar")
+    if [[ "$resolution" == 1 ]]; then
+        report_name=testRealPulsarNativeResolution
+        selection=(--select-method "${test_class}#successorSettlesNativeHandoffFromReopenedJournal")
+    fi
     gradle_args+=("-PkafkaClientJar=${NEREUS_DELAY_KAFKA_CLIENT_JAR}")
     "${admin[@]}" -X POST -H 'Content-Type: application/json' --data true "${topic_url}/deduplicationEnabled"
     test "$("${admin[@]}" "${topic_url}/deduplicationEnabled")" = true
@@ -166,6 +177,31 @@ if [[ "${native}" == "1" ]]; then
         "${admin_url}/persistent/public/default/${journal_parent}/partitions"
     "${admin[@]}" -X PUT -H 'Content-Type: application/json' --data "$(guard_properties)" "${journal_url}/resourceGuard"
     "${admin[@]}" -X POST -H 'Content-Type: application/json' --data "${actions}" "${journal_url}/permissions/${role}"
+    if [[ "$resolution" == 1 ]]; then
+        # Only the launcher has admin credentials. Protect this disposable Journal across Owner exit.
+        parent_url="${admin_url}/persistent/public/default/${journal_parent}"
+        "${admin[@]}" -X POST -H 'Content-Type: application/json' \
+            --data '{"retentionTimeInMinutes":1440,"retentionSizeInMB":-1}' "${parent_url}/retention"
+        "${admin[@]}" -X POST "${parent_url}/messageTTL?messageTTL=0"
+        retention_applied() {
+            "${admin[@]}" "${parent_url}/retention?applied=true" >"${work}/retention.json" &&
+                "${admin[@]}" "${parent_url}/messageTTL?applied=true" >"${work}/ttl.json" &&
+                python3 - "${work}" <<'PY_POLICY'
+import json, pathlib, sys
+base = pathlib.Path(sys.argv[1])
+policy = json.loads((base / "retention.json").read_text())
+if not policy or policy["retentionTimeInMinutes"] < 1440 or policy["retentionSizeInMB"] != -1:
+    sys.exit(1)
+sys.exit(0 if json.loads((base / "ttl.json").read_text()) == 0 else 1)
+PY_POLICY
+        }
+        for (( attempt=0; attempt<40; attempt++ )); do
+            if retention_applied; then break; fi
+            sleep 0.25
+        done
+        retention_applied
+        cp "${work}/retention.json" "${work}/ttl.json" "${fixture}/"
+    fi
     "${admin[@]}" "${journal_url}/properties" >"${fixture}/journal-properties.json"
     "${admin[@]}" "${journal_url}/permissions" >"${fixture}/journal-permissions.json"
 fi
@@ -209,9 +245,13 @@ docker run --rm --network "container:${project}" --memory 1g --pids-limit 256 \
     --env NEREUS_DELAY_P1_MTLS_REFERENCE='nd-local-mtls-v1://'"${id}/${version}" \
     --entrypoint java "${image}" "${java_args[@]}" \
     -cp "/test/console.jar:$(cat "${work}/test/classpath")" org.junit.platform.console.ConsoleLauncher execute \
-    --select-class "${test_class}" \
+    "${selection[@]}" \
     --reports-dir /reports --disable-ansi-colors --fail-if-no-tests
 
+if [[ "$resolution" == 1 ]]; then
+    retention_applied
+    echo 'Native Journal retention and zero TTL confirmed through settlement'
+fi
 docker logs "${project}" 2>&1 | awk -v native="${native}" '
     /ServerCnx - connected/ && /authMethod=tls, authRole=delay-p1-target,/ { print; authenticated++ }
     /PulsarDecoder - TLS handshake failed/ && /PEER_DID_NOT_RETURN_A_CERTIFICATE/ { print; rejected++ }

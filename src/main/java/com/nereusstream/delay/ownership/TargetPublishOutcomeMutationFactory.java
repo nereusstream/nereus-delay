@@ -12,6 +12,7 @@ import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
+import com.nereusstream.delay.protocol.TargetNativePublicationBinding;
 import com.nereusstream.delay.protocol.TargetPublishAdmissionBody;
 import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
 import com.nereusstream.delay.runtime.TargetPublishAdmissionStore;
@@ -202,7 +203,63 @@ public final class TargetPublishOutcomeMutationFactory {
                 PublishEvidence evidence);
     }
 
-    /** Signs only positive ordinary Managed settlement from the original durable UNKNOWN and Journal replay. */
+    /** Explicit, separately authorized Native resolution. It grants no ordinary settlement permission. */
+    @FunctionalInterface
+    public interface NativePulsarResolutionAuthority extends PulsarResolutionAuthority {
+        void requireNativeCurrent(
+                TargetPublishOutcomeStore.PulsarUnknown unknown,
+                TargetNativePublicationBinding publication,
+                AuthorIdentity service,
+                PulsarAttemptJournal.Mapping mapping,
+                EvidenceCursor cursor,
+                PublishEvidence evidence);
+
+        @Override
+        default void requireCurrent(
+                TargetPublishOutcomeStore.PulsarUnknown unknown,
+                AuthorIdentity service,
+                PulsarAttemptJournal.Mapping mapping,
+                EvidenceCursor cursor,
+                PublishEvidence evidence) {
+            throw new IllegalStateException("Native SERVICE authority cannot settle an ordinary Pulsar attempt");
+        }
+    }
+
+    static void requirePulsarAuthority(
+            TargetPublishOutcomeStore.PulsarUnknown unknown,
+            TargetPublishAdmissionBody admission,
+            AuthorIdentity service,
+            PulsarAttemptJournal.Mapping mapping,
+            EvidenceCursor cursor,
+            PublishEvidence evidence,
+            PulsarResolutionAuthority authority) {
+        if (admission.nativePublication() == null) {
+            authority.requireCurrent(unknown, service, mapping, cursor, evidence);
+        } else if (authority instanceof NativePulsarResolutionAuthority nativeAuthority) {
+            nativeAuthority.requireNativeCurrent(
+                    unknown, admission.nativePublication(), service, mapping, cursor, evidence);
+        } else {
+            throw new IllegalStateException("Native Pulsar settlement requires independent Native SERVICE authority");
+        }
+    }
+
+    private static void requirePublishedMember(
+            TargetPublishOutcomeStore.PulsarUnknown unknown,
+            TargetPublishAdmissionBody admission,
+            PulsarAttemptJournal journal,
+            PulsarAttemptJournal.Mapping mapping,
+            EvidenceCursor cursor,
+            PublishEvidence evidence) {
+        if (admission.nativePublication() != null) {
+            journal.requireTargetPublishedEvidence(
+                    mapping, admission.nativePublication(), unknown.admissionSource(), cursor, evidence);
+        } else {
+            journal.requireTargetPublishedEvidence(
+                    mapping, admission.publication(), unknown.admissionSource(), cursor, evidence);
+        }
+    }
+
+    /** Signs only positive settlement from the original durable UNKNOWN and Journal replay. */
     public SystemMutation createPulsarResolution(
             TargetPublishOutcomeStore.PulsarUnknown unknown,
             PulsarAttemptJournal journal,
@@ -212,7 +269,6 @@ public final class TargetPublishOutcomeMutationFactory {
         final var original = Objects.requireNonNull(unknown, "actual Target UNKNOWN");
         final var admission =
                 TargetPublishAdmissionBody.decode(original.admission().canonicalBody());
-        final var publication = admission.publication();
         if (Objects.requireNonNull(service, "actual SERVICE author").kind() != AuthorIdentity.Kind.SERVICE
                 || context.disposition() != 0
                 || !Arrays.equals(context.transfer(), admission.outcomeTransfer())) {
@@ -222,12 +278,18 @@ public final class TargetPublishOutcomeMutationFactory {
         final var actual = Objects.requireNonNull(journal, "original replayed Journal");
         final var mapping = actual.targetMapping(admission.publishAttemptId())
                 .orElseThrow(() -> new IllegalStateException("original Target Journal has no retained mapping"));
-        final long generation = publication.channel().context().evidenceGeneration();
+        final long generation = admission.channel().context().evidenceGeneration();
         final var cursor = actual.evidenceCursor(mapping.producer(), generation).orElseThrow();
         final var evidence = actual.publishedEvidence(mapping, generation, null);
-        actual.requireTargetPublishedEvidence(mapping, publication, original.admissionSource(), cursor, evidence);
-        Objects.requireNonNull(authority, "independent Journal and SERVICE authorization")
-                .requireCurrent(original, service, mapping, cursor, evidence);
+        requirePublishedMember(original, admission, actual, mapping, cursor, evidence);
+        requirePulsarAuthority(
+                original,
+                admission,
+                service,
+                mapping,
+                cursor,
+                evidence,
+                Objects.requireNonNull(authority, "independent Journal and SERVICE authorization"));
         final byte[] body = PublishOutcomeBody.encodeEvidenceResolution(
                 admission.shard(),
                 context.retryUntilEpochMs(),
@@ -248,8 +310,8 @@ public final class TargetPublishOutcomeMutationFactory {
                 body,
                 service.canonicalBytes(),
                 context.observedAt());
-        actual.requireTargetPublishedEvidence(mapping, publication, original.admissionSource(), cursor, evidence);
-        authority.requireCurrent(original, service, mapping, cursor, evidence);
+        requirePublishedMember(original, admission, actual, mapping, cursor, evidence);
+        requirePulsarAuthority(original, admission, service, mapping, cursor, evidence, authority);
         return signed;
     }
 
@@ -277,8 +339,7 @@ public final class TargetPublishOutcomeMutationFactory {
         }
         final var mapping = journal.targetMapping(admission.publishAttemptId()).orElseThrow();
         final var evidence = PublishEvidence.decode(body.evidence());
-        journal.requireTargetPublishedEvidence(
-                mapping, admission.publication(), unknown.admissionSource(), cursor, evidence);
+        requirePublishedMember(unknown, admission, journal, mapping, cursor, evidence);
         return body;
     }
 

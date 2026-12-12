@@ -620,40 +620,22 @@ class TargetManagedPulsarRecoveryRealTest {
                             scope.equals(s) && service.identity().equals(w) && at.equals(p) && observed.equals(t),
                     new TargetPublishOutcomeVerifier.RetryContext(prior.admission(), prior.admission(), prior.policy()),
                     evidenceContext);
-            final var prepared = outcomes.prepareFirst(budget(), decoded, at, (requested, author, image, position) -> {
-                assertEquals(scope, requested);
-                service.requireCurrent(author);
-                assertEquals(at, position);
-                assertArrayEquals(decoded.encodeFrame(), image.encodeFrame());
-                return authorization;
-            });
-            final long sequence = store.shardMutationSequence();
-            final var first = outcomes.commit(prepared, (metadata, requested, mutation) -> {
-                assertEquals(scope, requested);
-                assertEquals(at, mutation.quota().counters().mutation().source());
-                return leaseGuard(leases, active, store, true);
-            });
-            assertEquals(ApplyStatus.APPLIED, first.applyStatus());
-            assertEquals(sequence + 1, store.shardMutationSequence());
-            assertEquals(at, store.appliedShardLogPosition());
-            assertSystemResult(store, hold.mutation(), hold.source(), StableCode.RECOVERY_FIRST_SEND_UNCERTAIN);
-            assertSystemResult(store, decoded, at);
-            assertEquals(List.of(cursor), store.runtimeMetadata().evidenceCursors());
-            final byte[] cursorSeed = store.get(ColumnFamily.META, KeyCodec.metaFixed(6));
-            assertEquals(
-                    List.of(cursor),
-                    StoreRuntimeMetadata.decodeEvidenceCursors(
-                            TargetValueEnvelope.decode(cursorSeed, 1).payload()));
-            requireSettled(store, unknown, at);
-            final long after = store.latestSequenceNumber();
-            final var repeated = replay.commit(
-                    replay.prepareIfPresent(budget(), decoded, at).orElseThrow(),
-                    (metadata, requested, mutation) -> {
-                        throw new AssertionError("same position cannot write");
-                    },
-                    reads);
-            assertArrayEquals(first.encode(), repeated.encode());
-            assertEquals(after, store.latestSequenceNumber());
+            commitAndVerify(
+                    store,
+                    leases,
+                    active,
+                    prior,
+                    hold,
+                    unknown,
+                    outcomes,
+                    replay,
+                    reads,
+                    decoded,
+                    at,
+                    cursor,
+                    service,
+                    authorization,
+                    GenerationAggregateState.PUBLISHED);
             assertEquals(1, sends.get());
             if (!migrated) {
                 System.out.printf(
@@ -673,8 +655,64 @@ class TargetManagedPulsarRecoveryRealTest {
         }
     }
 
+    static void commitAndVerify(
+            ShardStore store,
+            OxiaOwnerLeaseStore leases,
+            OwnerLease active,
+            TargetNativeRecoveryRealKafkaTest.PriorAdmission prior,
+            TargetNativeRecoveryRealKafkaTest.RecoveryHold hold,
+            TargetPublishOutcomeStore.PulsarUnknown unknown,
+            TargetPublishOutcomeStore outcomes,
+            TargetSystemReplayStore replay,
+            TargetStoreBackend.ReadAuthority reads,
+            SystemMutation decoded,
+            KafkaSourcePosition at,
+            com.nereusstream.delay.protocol.EvidenceCursor cursor,
+            Service service,
+            TargetPublishOutcomeVerifier.Authorization authorization,
+            GenerationAggregateState terminal) {
+        final var scope = prior.scope();
+        final var prepared = outcomes.prepareFirst(budget(), decoded, at, (requested, author, image, position) -> {
+            assertEquals(scope, requested);
+            service.requireCurrent(author);
+            assertEquals(at, position);
+            assertArrayEquals(decoded.encodeFrame(), image.encodeFrame());
+            return authorization;
+        });
+        final long sequence = store.shardMutationSequence();
+        final var first = outcomes.commit(prepared, (metadata, requested, mutation) -> {
+            assertEquals(scope, requested);
+            assertEquals(at, mutation.quota().counters().mutation().source());
+            return leaseGuard(leases, active, store, true);
+        });
+        assertEquals(ApplyStatus.APPLIED, first.applyStatus());
+        assertEquals(sequence + 1, store.shardMutationSequence());
+        assertEquals(at, store.appliedShardLogPosition());
+        assertSystemResult(store, hold.mutation(), hold.source(), StableCode.RECOVERY_FIRST_SEND_UNCERTAIN);
+        assertSystemResult(store, decoded, at);
+        assertEquals(List.of(cursor), store.runtimeMetadata().evidenceCursors());
+        final byte[] cursorSeed = store.get(ColumnFamily.META, KeyCodec.metaFixed(6));
+        assertEquals(
+                List.of(cursor),
+                StoreRuntimeMetadata.decodeEvidenceCursors(
+                        TargetValueEnvelope.decode(cursorSeed, 1).payload()));
+        requireSettled(store, unknown, at, terminal);
+        final long after = store.latestSequenceNumber();
+        final var repeated = replay.commit(
+                replay.prepareIfPresent(budget(), decoded, at).orElseThrow(),
+                (metadata, requested, mutation) -> {
+                    throw new AssertionError("same position cannot write");
+                },
+                reads);
+        assertArrayEquals(first.encode(), repeated.encode());
+        assertEquals(after, store.latestSequenceNumber());
+    }
+
     private static void requireSettled(
-            ShardStore store, TargetPublishOutcomeStore.PulsarUnknown unknown, KafkaSourcePosition at) {
+            ShardStore store,
+            TargetPublishOutcomeStore.PulsarUnknown unknown,
+            KafkaSourcePosition at,
+            GenerationAggregateState terminal) {
         final var budget = unknown.budget();
         final byte[] key = Bytes.concat(
                 new byte[] {TargetKeyCodec.QUOTA_ATTEMPT_BUDGET_TAG, TargetKeyCodec.KEY_FORMAT},
@@ -698,7 +736,7 @@ class TargetManagedPulsarRecoveryRealTest {
                 TargetValueEnvelope.decode(store.get(ColumnFamily.ID, messageKey), TargetMessageRecord.VALUE_TYPE)
                         .payload(),
                 at.shardId());
-        assertEquals(GenerationAggregateState.PUBLISHED, message.aggregateState());
+        assertEquals(terminal, message.aggregateState());
         assertEquals(CurrentSendWorkKind.NONE, message.runtime().currentWorkKind());
         assertTrue(message.runtime().attemptObligations().isEmpty());
     }
@@ -716,7 +754,9 @@ class TargetManagedPulsarRecoveryRealTest {
                     out,
                     5,
                     Math.min(
-                            admission.publication().expireAtEpochMs(),
+                            admission.nativePublication() == null
+                                    ? admission.publication().expireAtEpochMs()
+                                    : admission.nativePublication().expireAtEpochMs(),
                             Math.addExact(first, policy.maxRetryDurationMs())));
             CanonicalProtobuf.uint32(out, 7, 1);
             CanonicalProtobuf.uint32(out, 8, StableCode.OK.wireValue());

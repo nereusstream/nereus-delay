@@ -235,7 +235,7 @@ public final class TargetPublishOutcomeStore {
         }
     }
 
-    /** Exact retained ordinary Managed Pulsar UNKNOWN. It grants neither SEND nor SERVICE authority. */
+    /** Exact retained Managed or Native Pulsar UNKNOWN. It grants neither SEND nor SERVICE authority. */
     public static final class PulsarUnknown {
         private final SystemMutation admission;
         private final TargetQuotaAttemptBudget budget;
@@ -277,12 +277,15 @@ public final class TargetPublishOutcomeStore {
             BoundedReadBudget reads, SystemMutation admission, TargetStoreBackend.ReadAuthority authority) {
         final var body = TargetPublishAdmissionBody.decode(
                 Objects.requireNonNull(admission, "original Admission").canonicalBody());
+        final boolean ordinary = body.bodyVersion() == TargetPublishAdmissionBody.MATERIALIZED_BODY_VERSION
+                && body.publication() != null;
+        final boolean nativeHandoff = body.bodyVersion() == TargetPublishAdmissionBody.NATIVE_MATERIALIZED_BODY_VERSION
+                && body.nativePublication() != null;
         if (admission.type() != SystemMutationType.TARGET_PUBLISH_ADMISSION
-                || body.bodyVersion() != TargetPublishAdmissionBody.MATERIALIZED_BODY_VERSION
-                || body.publication() == null
+                || !ordinary && !nativeHandoff
                 || body.channel().context().kind() != ChannelKind.PULSAR_DEDUP_PRODUCER
                 || !scope.shard().equals(body.shard())) {
-            throw new IllegalArgumentException("Pulsar resolution requires the original ordinary Managed Admission");
+            throw new IllegalArgumentException("Pulsar resolution requires the original Managed or Native Admission");
         }
         return backend.guardedRead(
                 reads,

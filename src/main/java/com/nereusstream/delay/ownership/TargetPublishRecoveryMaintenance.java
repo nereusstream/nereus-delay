@@ -4,7 +4,6 @@ import com.nereusstream.delay.adapter.PulsarAttemptJournal;
 import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.ChannelKind;
-import com.nereusstream.delay.protocol.DeliveryContract;
 import com.nereusstream.delay.protocol.OwnerIdentity;
 import com.nereusstream.delay.protocol.PublishEvidence;
 import com.nereusstream.delay.protocol.SystemMutation;
@@ -62,6 +61,12 @@ public final class TargetPublishRecoveryMaintenance {
     public interface PulsarHistory {
         Optional<PulsarInput> load(
                 TargetPublishRecoveryDiscovery.Reference reference, PulsarAttemptJournal.Mapping published);
+
+        /** Native Journal settlement needs explicit history and SERVICE authority for the original handoff. */
+        default Optional<PulsarInput> loadNative(
+                TargetPublishRecoveryDiscovery.Reference reference, PulsarAttemptJournal.Mapping published) {
+            return Optional.empty();
+        }
     }
 
     /**
@@ -127,21 +132,32 @@ public final class TargetPublishRecoveryMaintenance {
                 Runnable guard) {
             final var mapping = journal.targetMapping(reference.attempt().publishAttemptId())
                     .orElse(null);
-            if (mapping == null
-                    || mapping.deliveryContract() != DeliveryContract.NEREUS_MANAGED_NOT_BEFORE
-                    || journal.state(mapping.mappingId()) != PulsarAttemptJournal.AttemptState.PUBLISHED) {
+            if (mapping == null || journal.state(mapping.mappingId()) != PulsarAttemptJournal.AttemptState.PUBLISHED) {
                 // Absence or an unfinished mapping leaves the Source UNKNOWN untouched. A later sweep will recheck it.
                 return Optional.empty();
             }
-            final var input = history.load(reference, mapping).orElse(null);
+            final var loaded =
+                    switch (mapping.deliveryContract()) {
+                        case NEREUS_MANAGED_NOT_BEFORE -> history.load(reference, mapping);
+                        case PULSAR_NATIVE_DELIVERY -> history.loadNative(reference, mapping);
+                    };
+            final var input = loaded.orElse(null);
             if (input == null) {
                 return Optional.empty();
             }
             final var image = reference.requireImage(input.admission(), reference.source());
             final var admission = TargetPublishAdmissionBody.decode(image.canonicalBody());
-            if (admission.bodyVersion() != TargetPublishAdmissionBody.MATERIALIZED_BODY_VERSION
-                    || admission.channel().context().kind() != ChannelKind.PULSAR_DEDUP_PRODUCER) {
-                return Optional.empty();
+            final boolean exact =
+                    switch (mapping.deliveryContract()) {
+                        case NEREUS_MANAGED_NOT_BEFORE ->
+                            admission.bodyVersion() == TargetPublishAdmissionBody.MATERIALIZED_BODY_VERSION
+                                    && admission.publication() != null;
+                        case PULSAR_NATIVE_DELIVERY ->
+                            admission.bodyVersion() == TargetPublishAdmissionBody.NATIVE_MATERIALIZED_BODY_VERSION
+                                    && admission.nativePublication() != null;
+                    };
+            if (!exact || admission.channel().context().kind() != ChannelKind.PULSAR_DEDUP_PRODUCER) {
+                throw new IllegalStateException("Pulsar Journal contract differs from the retained Admission");
             }
             guard.run();
             final var unknown = guardedRead.apply(image);
@@ -172,13 +188,14 @@ public final class TargetPublishRecoveryMaintenance {
                     || !mutation.verifySignature(input.writerKey())) {
                 throw new IllegalStateException("retained Pulsar proposal lost its authorized SERVICE signer");
             }
-            input.authority()
-                    .requireCurrent(
-                            unknown,
-                            input.service(),
-                            mapping,
-                            body.evidenceCursor(),
-                            PublishEvidence.decode(body.evidence()));
+            TargetPublishOutcomeMutationFactory.requirePulsarAuthority(
+                    unknown,
+                    admission,
+                    input.service(),
+                    mapping,
+                    body.evidenceCursor(),
+                    PublishEvidence.decode(body.evidence()),
+                    input.authority());
             return Optional.of(new PreparedPulsar(unknown, mutation));
         }
     }

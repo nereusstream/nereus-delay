@@ -376,6 +376,19 @@ public class TargetPulsarMtlsRealTest {
             return journal.resource();
         }
 
+        public void requireJournalRetention(long minimumMs) throws IOException {
+            final var policy = JsonParser.parseString(Files.readString(root.resolve("retention.json")))
+                    .getAsJsonObject();
+            assertTrue(TimeUnit.MINUTES.toMillis(
+                            policy.get("retentionTimeInMinutes").getAsLong())
+                    >= minimumMs);
+            assertEquals(-1L, policy.get("retentionSizeInMB").getAsLong());
+            assertEquals(
+                    0,
+                    JsonParser.parseString(Files.readString(root.resolve("ttl.json")))
+                            .getAsInt());
+        }
+
         public PublishingCredential authorize(
                 TargetChannelIdentity.Context template, ProfileSemanticEnvelope profile, long validUntil)
                 throws Exception {
