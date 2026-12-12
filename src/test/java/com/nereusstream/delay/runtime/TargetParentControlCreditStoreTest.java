@@ -6,6 +6,7 @@ import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.guar
 import static com.nereusstream.delay.runtime.TargetProtocolStoreTestFixture.source;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -53,13 +54,16 @@ import com.nereusstream.delay.protocol.TargetQuotaIncarnation;
 import com.nereusstream.delay.protocol.TargetQuotaUsage;
 import com.nereusstream.delay.protocol.TargetResourceReclaimBody;
 import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
+import com.nereusstream.delay.store.BoundedReadBudget;
 import com.nereusstream.delay.store.ColumnFamily;
 import com.nereusstream.delay.store.KeyCodec;
+import com.nereusstream.delay.store.ReadIncompleteException;
 import com.nereusstream.delay.store.ShardStore;
 import com.nereusstream.delay.store.ShardStoreConfig;
 import com.nereusstream.delay.store.SharedRocksDbResources;
 import com.nereusstream.delay.store.TargetKeyCodec;
 import com.nereusstream.delay.store.TargetStoreBackend;
+import com.nereusstream.delay.store.TargetStoreBackendFailureTestBridge;
 import com.nereusstream.delay.store.TargetValueEnvelope;
 import java.nio.file.Path;
 import java.util.List;
@@ -367,19 +371,71 @@ class TargetParentControlCreditStoreTest {
 
     private static void assertSummaryEnvelope(ShardStore store, TargetStoreBackend backend) {
         final long sequence = store.latestSequenceNumber();
-        final var bounds = backend.guardedRead(
-                budget(),
-                reader -> {
-                    final var computed = TargetSourceOperationEnvelope.required(reader);
-                    reader.requireWithinElapsedBudget();
-                    return computed;
-                },
-                (metadata, scope) -> guard());
-        assertEquals(sequence, store.latestSequenceNumber());
+        class Physical implements TargetStoreBackend.CommitGuard {
+            private final BoundedReadBudget reads;
+            private final Runnable afterRead;
+            private boolean checkedAfterRead;
+            private int exits;
+
+            Physical(BoundedReadBudget reads, Runnable afterRead) {
+                this.reads = reads;
+                this.afterRead = afterRead;
+            }
+
+            @Override
+            public void requireCurrent() {
+                assertFalse(Thread.holdsLock(store), "physical service check under the Store monitor");
+                assertEquals(0, exits);
+                if (reads.actualRecords() > 0) {
+                    checkedAfterRead = true;
+                    afterRead.run();
+                }
+            }
+
+            @Override
+            public void close() {
+                assertFalse(Thread.holdsLock(store));
+                assertEquals(1, ++exits);
+            }
+        }
+        final var physical = new Physical(budget(), () -> assertEquals(sequence, store.latestSequenceNumber()));
+        final TargetStoreBackend.ReadPlan<TargetSourceOperationEnvelope.Bounds> plan;
+        try (physical) {
+            plan = TargetStoreBackendFailureTestBridge.fixedServicePlan(backend, physical.reads, physical);
+        }
+        assertTrue(physical.checkedAfterRead);
+        assertEquals(1, physical.exits);
+        assertThrows(
+                IllegalStateException.class,
+                () -> backend.completeRead(plan, (metadata, scope) -> {
+                    throw new AssertionError("already consumed service plan reacquired a read guard");
+                }));
+        final var bounds = plan.value();
         assertEquals(TargetResourceReclaimBody.MAX_OPERATIONS, bounds.maximumTargets());
         assertTrue(bounds.requiresSourceFrameQualification());
         assertThrows(TargetSourceAuthorityPreparation.InputUnavailable.class, bounds::retainedBytes);
         assertThrows(TargetSourceAuthorityPreparation.InputUnavailable.class, bounds::allocatedBytes);
+        final var nanos = new java.util.concurrent.atomic.AtomicLong();
+        final var expired =
+                new Physical(new BoundedReadBudget(2048, 32L << 20, 1000, nanos::get), () -> nanos.set(1000));
+        try (expired) {
+            assertEquals(
+                    BoundedReadBudget.Exhaustion.ELAPSED,
+                    assertThrows(
+                                    ReadIncompleteException.class,
+                                    () -> TargetStoreBackendFailureTestBridge.fixedServicePlan(
+                                            backend, expired.reads, expired))
+                            .reason());
+        }
+        assertTrue(expired.checkedAfterRead);
+        assertEquals(1, expired.exits);
+        assertThrows(
+                TargetSourceAuthorityPreparation.InputUnavailable.class,
+                () -> backend.verifySourceOperationEnvelope(budget(), (metadata, scope) -> {
+                    throw new AssertionError("unbound Source acquired service authority");
+                }));
+        assertFalse(backend.sourceOperationEnvelopeReady());
+        assertEquals(sequence, store.latestSequenceNumber());
     }
 
     private Activation activation(TargetProtocolStoreTestFixture fixture, ShardStore store, int version) {

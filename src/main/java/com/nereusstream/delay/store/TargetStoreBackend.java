@@ -1,5 +1,7 @@
 package com.nereusstream.delay.store;
 
+import com.nereusstream.delay.ownership.TargetWorkerProcessRuntime.SourcePlanInputs;
+import com.nereusstream.delay.ownership.TargetWorkerSourceRuntimeFactory.SourceFrameContract;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CapacityDimension;
 import com.nereusstream.delay.protocol.EvidenceCursor;
@@ -15,6 +17,7 @@ import com.nereusstream.delay.runtime.TargetQuotaTotalsDelta;
 import com.nereusstream.delay.runtime.TargetRecordAccounting;
 import com.nereusstream.delay.runtime.TargetResultLedgerAudit;
 import com.nereusstream.delay.runtime.TargetResultRecord;
+import com.nereusstream.delay.runtime.TargetSourceOperationEnvelope;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -839,21 +842,69 @@ public final class TargetStoreBackend {
             throw new com.nereusstream.delay.ownership.TargetSourceAuthorityPreparation.InputUnavailable(
                     "Source lacks its original Process Native-plan reservation");
         }
+        if (Thread.holdsLock(store)) {
+            throw new IllegalStateException("Source service qualification must run outside the Store monitor");
+        }
         actual.requireStore(store);
         actual.prepareSourceFrames();
-        final var required = guardedRead(
-                budget,
-                reader -> {
-                    final var frames = actual.sourceFrameContract();
-                    final var computed =
-                            com.nereusstream.delay.runtime.TargetSourceOperationEnvelope.required(reader, frames);
-                    frames.requireService(reader, computed);
-                    return computed;
-                },
-                reads);
-        actual.acquire(required);
+        final var frames = actual.sourceFrameContract();
+        final ReadPlan<TargetSourceOperationEnvelope.Bounds> plan;
+        requireServiceTime(budget);
+        try (var physical = Objects.requireNonNull(reads.acquire(store.metadata(), scope), "service read guard")) {
+            plan = readServicePlan(budget, physical, reader -> {
+                final var computed = TargetSourceOperationEnvelope.required(reader, frames);
+                frames.requireService(reader, computed);
+                return computed;
+            });
+            // The Process owns any added capacity until normal release, including on a late refusal.
+            actual.acquire(plan.value);
+            physical.requireCurrent();
+            store.withReadView(plan.view, () -> {
+                requireServiceCoverage(actual, frames, plan.value, budget);
+                return null;
+            });
+        }
+        // Close may fail or race another Native write. Do not publish until it has actually succeeded.
+        store.withReadView(plan.view, () -> {
+            requireServiceCoverage(actual, frames, plan.value, budget);
+            sourceOperationEnvelopeReady = true;
+            return null;
+        });
+    }
+
+    /** Only hands off a consumed read plan. Neither the computation nor the physical checks grant service. */
+    ReadPlan<TargetSourceOperationEnvelope.Bounds> readServicePlan(
+            BoundedReadBudget budget,
+            CommitGuard physical,
+            Function<Reader, TargetSourceOperationEnvelope.Bounds> planner) {
+        physical.requireCurrent();
+        final var plan = prepareRead(budget, planner);
+        plan.completed = true;
+        requireServiceTime(budget);
+        physical.requireCurrent();
+        return store.withReadView(plan.view, () -> {
+            requireServiceTime(budget);
+            return plan;
+        });
+    }
+
+    private void requireServiceCoverage(
+            SourcePlanInputs actual,
+            SourceFrameContract frames,
+            TargetSourceOperationEnvelope.Bounds computed,
+            BoundedReadBudget budget) {
         actual.requireStore(store);
-        sourceOperationEnvelopeReady = true;
+        // sourceFrameContract rechecks the original local Owner, writer protection and prepaid codec window.
+        if (actual != sourceOperationInputs || actual.sourceFrameContract() != frames || !actual.includes(computed)) {
+            throw new IllegalStateException("Source service lost its original frame qualification or reservation");
+        }
+        requireServiceTime(budget);
+    }
+
+    private static void requireServiceTime(BoundedReadBudget budget) {
+        if (!budget.beforeTimedWork()) {
+            throw budget.incomplete();
+        }
     }
 
     /** A process-local continuation for prospective APPLIED work; it cannot be restored by serialization. */
