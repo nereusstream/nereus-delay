@@ -630,6 +630,49 @@ class TargetWorkerOrdinaryDrrTest {
     }
 
     @Test
+    void joiningShardDoesNotDisplaceWaitingLargeHeadDuringFrozenPass() {
+        final var x = shard(1);
+        final var y = shard(2);
+        final var small = target(0);
+        final var waiting = target(1);
+        final var first = head(small, x, 50);
+        final var large = head(waiting, x, 200);
+        final var added = head(waiting, y, 50);
+        final var reads = new FakeReads(first, large, added);
+        final var drr =
+                recoverySchedule(List.of(targetState(small, first), targetState(waiting, large)), reads, ONE_VISIT);
+        final var turn = new SchedulerBudget(1, 200, 1_000_000_000L);
+        final TargetWorkerOrdinaryDrr.Selector<Service> selector =
+                (source, cost) -> Optional.of(() -> new Service(cost.head().target(), source));
+        assertEquals(
+                TargetWorkerOrdinaryDrr.FreezeStop.VISIT_BUDGET,
+                drr.freezeFirstPass(100, turn, selector).stop());
+        assertEquals(
+                TargetWorkerOrdinaryDrr.FreezeStop.READY,
+                drr.freezeFirstPass(100, turn, selector).stop());
+        assertEquals(
+                List.of(new Service(small.id(), x)),
+                drr.runOrdinary(100, turn, selector).claims());
+        assertEquals(
+                TargetWorkerOrdinaryDrr.Stop.CREDIT_WAIT,
+                drr.runOrdinary(100, turn, selector).stop());
+
+        reads.advanceCut(y);
+        drr.refreshSnapshot(new TargetWorkerTargetInventory.Snapshot(
+                List.of(targetState(small, first), targetState(waiting, added, large)), reads.cuts()));
+        assertTrue(drr.runOrdinary(100, turn, selector).claims().isEmpty(), "already served Target must wait");
+        final var next = drr.runOrdinary(100, turn, selector);
+        assertEquals(List.of(new Service(waiting.id(), x)), next.claims());
+        assertEquals(200, next.schedulingBytes());
+        assertEquals(
+                List.of(new Service(small.id(), x)),
+                drr.runOrdinary(100, turn, selector).claims());
+        assertEquals(
+                List.of(new Service(waiting.id(), y)),
+                drr.runOrdinary(100, turn, selector).claims());
+    }
+
+    @Test
     void recoveryFirstPassRemovesBlockedTargetAndYieldsOnIncompleteFreezeRead() {
         final ShardId shard = shard(1);
         final var physicalA = target(0);
@@ -898,6 +941,85 @@ class TargetWorkerOrdinaryDrrTest {
         drr.refreshSnapshot(new TargetWorkerTargetInventory.Snapshot(List.of(target), reads.cuts()));
         assertEquals(
                 List.of(secondShard), drr.runOrdinary(100, budget, selector).claims());
+    }
+
+    @Test
+    void refreshRotatesAfterLastClaimAndPreservesOnlyThePhysicalTargetsRemainingCredit() {
+        final var x = shard(1);
+        final var y = shard(2);
+        final var physical = target(0);
+        final var first = head(physical, x, 50);
+        final var second = head(physical, y, 150);
+        final var reads = new FakeReads(first, second);
+        final var drr = schedule(List.of(targetState(physical, first)), reads, ONE_VISIT);
+        final var turn = new SchedulerBudget(1, 200, 1_000_000_000L);
+        final TargetWorkerOrdinaryDrr.Selector<ShardId> eligible = (source, cost) -> Optional.of(() -> source);
+        assertEquals(List.of(x), drr.runOrdinary(100, turn, eligible).claims());
+        drr.refreshSnapshot(
+                new TargetWorkerTargetInventory.Snapshot(List.of(targetState(physical, first, second)), reads.cuts()));
+        final var next = drr.runOrdinary(100, turn, eligible);
+        assertEquals(List.of(y), next.claims());
+        assertEquals(150, next.schedulingBytes());
+        drr.refreshSnapshot(
+                new TargetWorkerTargetInventory.Snapshot(List.of(targetState(physical, second, first)), reads.cuts()));
+        assertEquals(List.of(x), drr.runOrdinary(100, turn, eligible).claims());
+    }
+
+    @Test
+    void waitingSourceIsSampledAgainAfterJoinAndCannotBlockAnotherWithAStalePermit() {
+        final var x = shard(1);
+        final var y = shard(2);
+        final var physical = target(0);
+        final var old = head(physical, x, 200);
+        final var added = head(physical, y, 50);
+        final var reads = new FakeReads(old, added);
+        final var drr = schedule(List.of(targetState(physical, old)), reads, ONE_VISIT);
+        final var turn = new SchedulerBudget(1, 200, 1_000_000_000L);
+        assertEquals(
+                TargetWorkerOrdinaryDrr.Stop.CREDIT_WAIT,
+                drr.runOrdinary(100, turn, (shard, cost) -> Optional.of(() -> shard))
+                        .stop());
+        drr.refreshSnapshot(
+                new TargetWorkerTargetInventory.Snapshot(List.of(targetState(physical, added, old)), reads.cuts()));
+        final var checked = new ArrayList<ShardId>();
+        final var claimed = drr.runOrdinary(100, turn, (shard, cost) -> {
+            checked.add(shard);
+            return shard.equals(x) ? Optional.empty() : Optional.of(() -> shard);
+        });
+        assertEquals(List.of(x, y), checked);
+        assertEquals(List.of(y), claimed.claims());
+    }
+
+    @Test
+    void removingOneSourceRetiresOldPendingMembershipAndCredit() {
+        final var x = shard(1);
+        final var y = shard(2);
+        final var small = target(0);
+        final var waiting = target(1);
+        final var first = head(small, x, 50);
+        final var old = head(waiting, x, 200);
+        final var remaining = head(waiting, y, 200);
+        final var reads = new FakeReads(first, old, remaining);
+        final var drr = recoverySchedule(
+                List.of(targetState(small, first), targetState(waiting, old, remaining)), reads, ONE_VISIT);
+        final var turn = new SchedulerBudget(1, 200, 1_000_000_000L);
+        final TargetWorkerOrdinaryDrr.Selector<ShardId> eligible = (source, cost) -> Optional.of(() -> source);
+        assertEquals(
+                TargetWorkerOrdinaryDrr.FreezeStop.VISIT_BUDGET,
+                drr.freezeFirstPass(100, turn, eligible).stop());
+        assertEquals(
+                TargetWorkerOrdinaryDrr.FreezeStop.READY,
+                drr.freezeFirstPass(100, turn, eligible).stop());
+        assertEquals(List.of(x), drr.runOrdinary(100, turn, eligible).claims());
+        assertEquals(
+                TargetWorkerOrdinaryDrr.Stop.CREDIT_WAIT,
+                drr.runOrdinary(100, turn, eligible).stop());
+        drr.refreshSnapshot(new TargetWorkerTargetInventory.Snapshot(
+                List.of(targetState(small, first), targetState(waiting, remaining)), reads.cuts()));
+        assertEquals(List.of(x), drr.runOrdinary(100, turn, eligible).claims());
+        assertEquals(
+                TargetWorkerOrdinaryDrr.Stop.CREDIT_WAIT,
+                drr.runOrdinary(100, turn, eligible).stop());
     }
 
     @Test

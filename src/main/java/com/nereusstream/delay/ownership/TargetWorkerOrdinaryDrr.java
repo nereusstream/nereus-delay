@@ -445,15 +445,11 @@ public final class TargetWorkerOrdinaryDrr {
                             old.physical.canonicalBytes(), incoming.physical().canonicalBytes())) {
                 throw new IllegalStateException("Target DRR physical identity changed during refresh");
             }
-            final TargetState current;
-            if (old != null && old.sameSources(incoming, exact.cuts(), workers)) {
-                current = old;
-                current.updateQueueSnapshots(incoming);
-                retained.add(old.id);
-            } else {
-                current = new TargetState(incoming, exact.cuts(), workers);
+            final var current = old == null ? null : old.retainFor(incoming, exact.cuts(), workers);
+            if (current != null) {
+                retained.add(current.id);
             }
-            refreshed.add(current);
+            refreshed.add(current != null ? current : new TargetState(incoming, exact.cuts(), workers));
         }
         refreshed.sort((left, right) -> Arrays.compareUnsigned(left.id.bytes(), right.id.bytes()));
         int nextCursor = 0;
@@ -575,16 +571,17 @@ public final class TargetWorkerOrdinaryDrr {
             return true;
         }
         final var incoming = new TargetWorkerTargetInventory.Target(previous.physical, sources);
-        if (!previous.sameSources(incoming, inventoryCuts, workers)) {
-            final TargetState refreshed = new TargetState(incoming, inventoryCuts, workers);
+        final var retained = previous.retainFor(incoming, inventoryCuts, workers);
+        final var refreshed = retained != null ? retained : new TargetState(incoming, inventoryCuts, workers);
+        if (retained == null) {
+            firstPassPending.remove(exactId);
+        }
+        if (refreshed != previous) {
             final var updated = new ArrayList<>(ring);
             updated.set(targetIndex, refreshed);
             ring = List.copyOf(updated);
-            replaceOrdinaryWake(refreshed);
-        } else {
-            previous.updateQueueSnapshots(incoming);
-            replaceOrdinaryWake(previous);
         }
+        replaceOrdinaryWake(refreshed);
         return true;
     }
 
@@ -1176,25 +1173,7 @@ public final class TargetWorkerOrdinaryDrr {
             final long remainingBytes,
             final Selector<T> selector,
             final TurnReadCounts readCounts) {
-        final Selection<T> selection = selectCandidate(target, nowEpochMs, remainingBytes, selector, readCounts);
-        if (selection.candidate().isPresent()) {
-            final Candidate<T> candidate = selection.candidate().orElseThrow();
-            final long credited = addQuantum(target.credit);
-            if (candidate.cost() > credited) {
-                target.credit = credited;
-                return new Visit<>(VisitKind.CREDIT_WAIT, null, null);
-            }
-            final T claimed = Objects.requireNonNull(candidate.action().commit(), "Claim result");
-            target.credit = credited - candidate.cost();
-            target.sourceCursor = (candidate.sourceIndex() + 1) % target.sources.size();
-            target.sources.get(candidate.sourceIndex()).domainCursor =
-                    (candidate.domainIndex() + 1) % candidate.domainCount();
-            return new Visit<>(VisitKind.CLAIMED, new Claimed<>(claimed, candidate.cost()), null);
-        }
-        if (!selection.due() || !selection.budgetBlocked()) {
-            target.credit = 0;
-        }
-        return new Visit<>(selection.budgetBlocked() ? VisitKind.BUDGET_WAIT : VisitKind.UNAVAILABLE, null, null);
+        return settleVisit(target, selectCandidate(target, nowEpochMs, remainingBytes, selector, readCounts));
     }
 
     private <T> Visit<T> visitNative(
@@ -1202,16 +1181,22 @@ public final class TargetWorkerOrdinaryDrr {
             final long nowEpochMs,
             final long remainingBytes,
             final NativeSelector<T> selector) {
-        final Selection<T> selection = selectNativeCandidate(target, nowEpochMs, remainingBytes, selector);
+        return settleVisit(target, selectNativeCandidate(target, nowEpochMs, remainingBytes, selector));
+    }
+
+    private <T> Visit<T> settleVisit(final TargetState target, final Selection<T> selection) {
         if (selection.candidate().isPresent()) {
             final Candidate<T> candidate = selection.candidate().orElseThrow();
             final long credited = addQuantum(target.credit);
             if (candidate.cost() > credited) {
                 target.credit = credited;
+                target.waitingSource = candidate.sourceIndex();
                 return new Visit<>(VisitKind.CREDIT_WAIT, null, selection.nextWakeEpochMs());
             }
-            final T claimed = Objects.requireNonNull(candidate.action().commit(), "Native Claim result");
+            final T claimed = Objects.requireNonNull(candidate.action().commit(), "Claim result");
             target.credit = credited - candidate.cost();
+            target.waitingSource = -1;
+            target.lastClaimedSource = candidate.sourceIndex();
             target.sourceCursor = (candidate.sourceIndex() + 1) % target.sources.size();
             target.sources.get(candidate.sourceIndex()).domainCursor =
                     (candidate.domainIndex() + 1) % candidate.domainCount();
@@ -1220,6 +1205,8 @@ public final class TargetWorkerOrdinaryDrr {
         }
         if (!selection.due() || !selection.budgetBlocked()) {
             target.credit = 0;
+            target.waitingSource = -1;
+            target.sourceCursor = (target.lastClaimedSource + 1) % target.sources.size();
         }
         return new Visit<>(
                 selection.budgetBlocked() ? VisitKind.BUDGET_WAIT : VisitKind.UNAVAILABLE,
@@ -1449,6 +1436,8 @@ public final class TargetWorkerOrdinaryDrr {
         private final CanonicalTargetPartition physical;
         private final List<SourceState> sources = new ArrayList<>();
         private int sourceCursor;
+        private int lastClaimedSource = -1;
+        private int waitingSource = -1;
         private long credit;
         private Long nextOrdinaryWakeEpochMs;
         private long lastOrdinaryServiceNanos;
@@ -1495,6 +1484,48 @@ public final class TargetWorkerOrdinaryDrr {
             return earliest;
         }
 
+        /** A new or reordered source does not retire the physical Target or add a second quantum. */
+        private TargetState retainFor(
+                final TargetWorkerTargetInventory.Target incoming,
+                final Map<ShardId, TargetQueueSnapshotReader.Cut> cuts,
+                final Map<ShardId, TargetWorkerShardRuntime> workers) {
+            if (sameSources(incoming, cuts, workers)) {
+                updateQueueSnapshots(incoming);
+                return this;
+            }
+            if (incoming.sources().size() < sources.size()) {
+                return null;
+            }
+            final Map<ShardId, Integer> indices = new HashMap<>();
+            for (int i = 0; i < incoming.sources().size(); i++) {
+                if (indices.put(incoming.sources().get(i).shard(), i) != null) {
+                    throw new IllegalStateException("Target DRR refresh contains a duplicate source");
+                }
+            }
+            for (var source : sources) {
+                if (!indices.containsKey(source.shard) || !source.current(cuts, workers)) {
+                    return null;
+                }
+            }
+            final var next = new TargetState(incoming, cuts, workers);
+            for (var source : sources) {
+                next.sources.get(indices.get(source.shard)).domainCursor = source.domainCursor;
+            }
+            next.credit = credit;
+            next.lastOrdinaryServiceNanos = lastOrdinaryServiceNanos;
+            next.ordinaryServiceObserved = ordinaryServiceObserved;
+            if (lastClaimedSource >= 0) {
+                next.lastClaimedSource = indices.get(sources.get(lastClaimedSource).shard);
+                next.sourceCursor = (next.lastClaimedSource + 1) % next.sources.size();
+            }
+            // Re-probe the waiting source first. No head, cost, Claim action or permit survives a visit.
+            if (waitingSource >= 0) {
+                next.waitingSource = indices.get(sources.get(waitingSource).shard);
+                next.sourceCursor = next.waitingSource;
+            }
+            return next;
+        }
+
         private boolean sameSources(
                 final TargetWorkerTargetInventory.Target incoming,
                 final Map<ShardId, TargetQueueSnapshotReader.Cut> cuts,
@@ -1505,11 +1536,7 @@ public final class TargetWorkerOrdinaryDrr {
             for (int index = 0; index < sources.size(); index++) {
                 final var prior = sources.get(index);
                 final var source = incoming.sources().get(index);
-                final var cut = cuts.get(source.shard());
-                if (!prior.shard.equals(source.shard())
-                        || cut == null
-                        || !Arrays.equals(prior.storeIncarnation, cut.storeIncarnation())
-                        || prior.worker != workers.get(source.shard())) {
+                if (!prior.shard.equals(source.shard()) || !prior.current(cuts, workers)) {
                     return false;
                 }
             }
@@ -1527,6 +1554,15 @@ public final class TargetWorkerOrdinaryDrr {
             this.shard = shard;
             this.storeIncarnation = storeIncarnation;
             this.worker = worker;
+        }
+
+        private boolean current(
+                final Map<ShardId, TargetQueueSnapshotReader.Cut> cuts,
+                final Map<ShardId, TargetWorkerShardRuntime> workers) {
+            final var cut = cuts.get(shard);
+            return cut != null
+                    && Arrays.equals(storeIncarnation, cut.storeIncarnation())
+                    && worker == workers.get(shard);
         }
     }
 }

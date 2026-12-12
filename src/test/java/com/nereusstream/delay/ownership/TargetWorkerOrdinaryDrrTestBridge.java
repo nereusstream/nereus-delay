@@ -18,12 +18,12 @@ import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-/** Binds the package-local DRR selection entry to one real Store without constructing a Host. */
+/** Binds the package-local DRR selection entry to real Stores without constructing a Host. */
 public final class TargetWorkerOrdinaryDrrTestBridge {
     private TargetWorkerOrdinaryDrrTestBridge() {}
 
     /** Reads both actual Store cuts, including the cut of a Shard with no registered queue yet. */
-    public static TargetWorkerTargetInventory.Target sharedTarget(
+    public static TargetWorkerTargetInventory.Snapshot sharedSnapshot(
             Map<ShardId, TargetQueueSnapshotReader> queues,
             TargetStoreBackend.ReadAuthority authority,
             Supplier<BoundedReadBudget> budgets) {
@@ -52,7 +52,7 @@ public final class TargetWorkerOrdinaryDrrTestBridge {
         assertEquals(TargetWorkerTargetInventory.Stop.COMPLETE, result.stop());
         assertEquals(queues.keySet(), result.snapshot().cuts().keySet());
         assertEquals(1, result.snapshot().targets().size());
-        return result.snapshot().targets().getFirst();
+        return result.snapshot();
     }
 
     public static Supplier<TargetWorkerOrdinaryDrr.Turn<TargetClaimRecord>> claimTurns(
@@ -95,38 +95,70 @@ public final class TargetWorkerOrdinaryDrrTestBridge {
                 List.of(new TargetWorkerTargetInventory.Target(
                         entry.physical(), List.of(new TargetWorkerTargetInventory.Source(shard, entry)))),
                 Map.of(shard, page.cut()));
+        return openTurns(
+                view, Map.of(shard, queues), Map.of(shard, costs), authority, budgets, now, limits, turnBudget, select);
+    }
+
+    public interface ClaimTurns extends Supplier<TargetWorkerOrdinaryDrr.Turn<TargetClaimRecord>> {
+        void refresh(TargetWorkerTargetInventory.Snapshot snapshot);
+    }
+
+    public static ClaimTurns openTurns(
+            final TargetWorkerTargetInventory.Snapshot view,
+            final Map<ShardId, TargetQueueSnapshotReader> queues,
+            final Map<ShardId, TargetHeadCostProbe> costs,
+            final TargetStoreBackend.ReadAuthority authority,
+            final Supplier<BoundedReadBudget> budgets,
+            final long now,
+            final TargetWorkerOrdinaryDrr.Limits limits,
+            final SchedulerBudget turnBudget,
+            final Function<TargetHeadCostProbe.Cost, Optional<Supplier<TargetClaimRecord>>> select) {
+        assertEquals(queues.keySet(), costs.keySet());
         final var reads = new TargetWorkerOrdinaryDrr.Reads() {
             @Override
             public boolean membershipCurrent() {
-                return true; // The single Store is owned by the test for both turns.
+                return queues.keySet().equals(view.cuts().keySet());
             }
 
             @Override
             public boolean cutsCurrent(final Map<ShardId, TargetQueueSnapshotReader.Cut> expected) {
-                return expected.equals(Map.of(shard, queues.readCut(budgets.get(), authority)));
+                return expected.keySet().equals(queues.keySet())
+                        && queues.entrySet().stream().allMatch(entry -> entry.getValue()
+                                .readCut(budgets.get(), authority)
+                                .equals(expected.get(entry.getKey())));
             }
 
             @Override
             public Optional<TargetQueueSnapshotReader.Entry> refresh(
                     final ShardId source, final TargetPartitionId target) {
-                assertEquals(shard, source);
-                return queues.readTarget(budgets.get(), target, authority);
+                return queues.get(source).readTarget(budgets.get(), target, authority);
             }
 
             @Override
             public TargetHeadCostProbe.Cost probe(final ShardId source, final TargetHeadRef head) {
-                assertEquals(shard, source);
-                return costs.probe(budgets.get(), head, authority);
+                assertEquals(source, head.messageId().routingId().shardId());
+                return costs.get(source).probe(budgets.get(), head, authority);
             }
         };
         final var drr = new TargetWorkerOrdinaryDrr(view, limits, reads, System::nanoTime, true);
         final TargetWorkerOrdinaryDrr.Selector<TargetClaimRecord> selector = (source, cost) -> {
-            assertEquals(shard, source);
+            assertEquals(source, cost.head().messageId().routingId().shardId());
             return select.apply(cost).map(action -> action::get);
         };
         final var frozen = drr.freezeFirstPass(now, turnBudget, selector);
         assertEquals(TargetWorkerOrdinaryDrr.FreezeStop.READY, frozen.stop());
         assertEquals(1, frozen.eligibleTargets());
-        return () -> drr.runOrdinary(now, turnBudget, selector);
+        return new ClaimTurns() {
+            @Override
+            public void refresh(TargetWorkerTargetInventory.Snapshot snapshot) {
+                drr.refreshSnapshot(snapshot);
+                assertEquals(1, drr.targetCount());
+            }
+
+            @Override
+            public TargetWorkerOrdinaryDrr.Turn<TargetClaimRecord> get() {
+                return drr.runOrdinary(now, turnBudget, selector);
+            }
+        };
     }
 }

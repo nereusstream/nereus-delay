@@ -40,6 +40,7 @@ import com.nereusstream.delay.store.WorkerRuntimeTestSupport;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -75,8 +76,9 @@ class TargetStoreFairnessTest {
             final var yQueues = new TargetQueueSnapshotReader(right, 1, cache);
             final var readers = Map.of(x.scope.shard(), xQueues, y.scope.shard(), yQueues);
             final var scheduled = register(x, left, first, physical, () -> {});
-            final var initial = TargetWorkerOrdinaryDrrTestBridge.sharedTarget(
+            final var initialSnapshot = TargetWorkerOrdinaryDrrTestBridge.sharedSnapshot(
                     readers, reads, TargetProtocolStoreTestFixture::budget);
+            final var initial = initialSnapshot.targets().getFirst();
             assertEquals(physical, initial.physical());
             assertEquals(1, initial.sources().size());
             assertEquals(x.scope.shard(), initial.sources().getFirst().shard());
@@ -87,6 +89,59 @@ class TargetStoreFairnessTest {
             assertEquals(2, empty.actualRecords());
             assertTrue(cache.lookup(id, 1).hit());
             final long unchanged = first.latestSequenceNumber();
+            final var xHead = initial.sources()
+                    .getFirst()
+                    .entry()
+                    .queue()
+                    .domains()
+                    .getFirst()
+                    .ordinaryHead();
+            final var probes = Map.of(
+                    x.scope.shard(),
+                    new TargetHeadCostProbe(left, x.scope, 1),
+                    y.scope.shard(),
+                    new TargetHeadCostProbe(right, y.scope, 1));
+            final long cost =
+                    probes.get(x.scope.shard()).probe(budget(), xHead, reads).schedulingCost();
+            final long quantum = cost / 2 + cost % 2;
+            final long elapsed = TimeUnit.SECONDS.toNanos(30);
+            final var source = first.appliedShardLogPosition();
+            final var quota = accounting(left, x.scope.forTarget(id), reads);
+            final var owner = new OwnerIdentity(bytes(16, 0xd1), bytes(16, 0xd2), 1, bytes(32, 0xd3));
+            final var claims = new TargetClaimStore(left, x.scope, x.lineage, 1, (kind, delta) -> {
+                assertEquals(TargetQuotaDelta.LocalClaimKind.CLAIM, kind);
+                assertEquals(source, delta.mutation().source());
+            });
+            final long now = xHead.timeEpochMs();
+            final var turns = TargetWorkerOrdinaryDrrTestBridge.openTurns(
+                    initialSnapshot,
+                    readers,
+                    probes,
+                    reads,
+                    TargetProtocolStoreTestFixture::budget,
+                    now,
+                    new TargetWorkerOrdinaryDrr.Limits(quantum, cost, cost, 1, 4096, 32L << 20, elapsed),
+                    new SchedulerBudget(1, cost, elapsed),
+                    selected -> Optional.of(() -> {
+                        assertEquals(xHead, selected.head());
+                        final var prepared = claims.prepareClaim(
+                                budget(),
+                                selected.head(),
+                                owner,
+                                now,
+                                now + 1_000,
+                                selected.executionBytes(),
+                                bytes(32, 0x95));
+                        claims.commit(prepared, (metadata, scope, position) -> guard());
+                        return prepared.claim();
+                    }));
+            final long beforeWait = second.latestSequenceNumber();
+            final var waiting = turns.get();
+            assertEquals(TargetWorkerOrdinaryDrr.Stop.CREDIT_WAIT, waiting.stop());
+            assertEquals(0, waiting.schedulingBytes());
+            assertEquals(1, waiting.targetVisits());
+            assertEquals(unchanged, first.latestSequenceNumber());
+            assertEquals(beforeWait, second.latestSequenceNumber());
 
             final var bound = register(y, right, second, physical, () -> {
                 final var membership = signal.drainChanges();
@@ -101,9 +156,9 @@ class TargetStoreFairnessTest {
                 assertNull(second.get(ColumnFamily.META, TargetKeyCodec.state(id)));
                 final long sequence = second.latestSequenceNumber();
                 final var current = xQueues.readTarget(budget(), id, reads).orElseThrow();
-                final var xHead = current.queue().domains().getFirst().ordinaryHead();
+                assertEquals(xHead, current.queue().domains().getFirst().ordinaryHead());
                 assertEquals(scheduled.command().delayMessageId(), xHead.messageId());
-                new TargetHeadCostProbe(left, x.scope, 1).probe(budget(), xHead, reads);
+                probes.get(x.scope.shard()).probe(budget(), xHead, reads);
                 final var shortRead = new BoundedReadBudget(3, 1 << 20, 30_000_000_000L, System::nanoTime);
                 final var incomplete =
                         assertThrows(ReadIncompleteException.class, () -> yQueues.readTarget(shortRead, id, reads));
@@ -129,19 +184,40 @@ class TargetStoreFairnessTest {
             assertEquals(2, cold.actualRecords());
             final var head = entry.queue().domains().getFirst().ordinaryHead();
             assertEquals(bound.command().delayMessageId(), head.messageId());
-            new TargetHeadCostProbe(right, y.scope, 1).probe(budget(), head, reads);
-            final var refreshed = TargetWorkerOrdinaryDrrTestBridge.sharedTarget(
+            final var yCost = probes.get(y.scope.shard()).probe(budget(), head, reads);
+            assertEquals(now, yCost.deliverAtEpochMs());
+            assertEquals(cost, yCost.schedulingCost());
+            final long boundSequence = second.latestSequenceNumber();
+            final var refreshedSnapshot = TargetWorkerOrdinaryDrrTestBridge.sharedSnapshot(
                     readers, reads, TargetProtocolStoreTestFixture::budget);
+            final var refreshed = refreshedSnapshot.targets().getFirst();
             assertEquals(initial.physical(), refreshed.physical());
             assertEquals(
                     Set.of(x.scope.shard(), y.scope.shard()),
                     refreshed.sources().stream()
-                            .map(source -> source.shard())
+                            .map(member -> member.shard())
                             .collect(java.util.stream.Collectors.toSet()));
             final var hot = budget();
             assertEquals(entry, yQueues.readTarget(hot, id, reads).orElseThrow());
             assertEquals(0, hot.actualRecords());
             assertEquals(unchanged, first.latestSequenceNumber());
+
+            turns.refresh(refreshedSnapshot);
+            assertEquals(unchanged, first.latestSequenceNumber());
+            assertEquals(boundSequence, second.latestSequenceNumber());
+            final var beforeClaim = first.operationStatistics();
+            final var served = turns.get();
+            assertEquals(1, served.targetVisits());
+            assertEquals(cost, served.schedulingBytes());
+            assertEquals(1, served.claims().size());
+            final var claim = served.claims().getFirst();
+            assertEquals(xHead, claim.selected());
+            requireWrites(1, beforeClaim, first.operationStatistics());
+            assertEquals(source, first.appliedShardLogPosition());
+            final var after = accounting(left, x.scope.forTarget(id), reads);
+            requireClaimCharge(quota.total().usage(), after.total().usage(), claim.executionBytes());
+            assertEquals(boundSequence, second.latestSequenceNumber());
+            assertEquals(entry, yQueues.readTarget(budget(), id, reads).orElseThrow());
 
             // Inject a missing STATE after the legitimate first binding in this disposable Store.
             assertEquals(
