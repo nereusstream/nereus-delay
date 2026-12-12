@@ -1717,16 +1717,16 @@ public final class TargetWorkerSourceStartup {
                 content.reads(),
                 owner.clock());
         final long sequence = store.latestSequenceNumber();
-        TargetStoreBootstrap.reopenForRecovery(
+        reads.reopen(
                 store,
                 scope,
                 new TargetStoreBackend.WriteLimits(
                         graph.config().source().records(),
                         graph.config().source().bytes()),
                 graph.config().checkpoint().newReadBudget(nanos),
-                reads,
                 graph.config().checkpoint().ledger(),
-                TargetRecoveryOutcomeHistory.forAudit(recoveryHistory(), store, assignment, lease));
+                TargetRecoveryOutcomeHistory.forAudit(recoveryHistory(), store, assignment, lease),
+                false);
         final var cut = Objects.requireNonNull(store.appliedShardLogPosition());
         if (!assignment.activationBarrier().reachedBy(cut)) {
             return Optional.empty();
@@ -3124,22 +3124,16 @@ public final class TargetWorkerSourceStartup {
         final var config = graph.config();
         final var writes = new com.nereusstream.delay.store.TargetStoreBackend.WriteLimits(
                 config.source().records(), config.source().bytes());
-        final var audited = retainArchiveDependencies
-                ? com.nereusstream.delay.runtime.TargetStoreBootstrap.reopenForArchiveRecovery(
-                        store,
-                        scope,
-                        writes,
-                        config.checkpoint().newReadBudget(nanos),
-                        reads,
-                        config.checkpoint().ledger())
-                : TargetStoreBootstrap.reopenForRecovery(
-                        store,
-                        scope,
-                        writes,
-                        config.checkpoint().newReadBudget(nanos),
-                        reads,
-                        config.checkpoint().ledger(),
-                        TargetRecoveryOutcomeHistory.forAudit(recoveryHistory(), store, assignment, lease));
+        final var audited = reads.reopen(
+                store,
+                scope,
+                writes,
+                config.checkpoint().newReadBudget(nanos),
+                config.checkpoint().ledger(),
+                retainArchiveDependencies
+                        ? null
+                        : TargetRecoveryOutcomeHistory.forAudit(recoveryHistory(), store, assignment, lease),
+                retainArchiveDependencies);
         requireRecoveryReaderCurrent();
         return audited;
     }

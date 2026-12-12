@@ -50,7 +50,8 @@ gradle.projectsEvaluated {
                     : selection.toString()
             if (![
                 'com.nereusstream.delay.ownership.OxiaRealManagedRegistryLifecycleTest',
-                'com.nereusstream.delay.ownership.OxiaRealFailedSourceStartupTest'
+                'com.nereusstream.delay.ownership.OxiaRealFailedSourceStartupTest',
+                'com.nereusstream.delay.ownership.OxiaRealSourceReopenTest'
             ].contains(selection)) {
                 throw new GradleException('managed lifecycle preparation requires one exact approved test class')
             }

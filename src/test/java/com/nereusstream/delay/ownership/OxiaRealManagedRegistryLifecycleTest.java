@@ -440,7 +440,7 @@ class OxiaRealManagedRegistryLifecycleTest {
         }
     }
 
-    private static Map<String, String> workerValues(Path root) {
+    static Map<String, String> workerValues(Path root) {
         final var values = TargetWorkerRuntimeConfigTest.values(root);
         // Keep the original finite Source/checkpoint/WorkClass recipe; override only this Linux resource envelope.
         values.put("worker.heapBytes", Long.toString(512 * MIB));

@@ -342,8 +342,7 @@ class OxiaRealFailedSourceStartupTest {
         }
     }
 
-    private static RouteWorkerAssignmentCoordinator.PlacementRequest placement(
-            String workerId, KafkaSourcePosition at) {
+    static RouteWorkerAssignmentCoordinator.PlacementRequest placement(String workerId, KafkaSourcePosition at) {
         final long[] capacity = new long[CapacityDimension.COUNT];
         capacity[CapacityDimension.DB_INSTANCES.wireValue() - 1] = 1;
         final var available = new CapacityVector(capacity);
@@ -375,7 +374,7 @@ class OxiaRealFailedSourceStartupTest {
                 0);
     }
 
-    private static RouteSnapshot route(
+    static RouteSnapshot route(
             KeyPair keys, TargetWorkerSourceStartup.Initial initial, AuthenticatedTenantContext tenant, long now) {
         final var at = (KafkaSourcePosition) initial.entry().position();
         final var resource = BrokerResourceIdentity.kafka(

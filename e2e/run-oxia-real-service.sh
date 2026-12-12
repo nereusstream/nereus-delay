@@ -15,6 +15,7 @@ native_policy_restart=${NEREUS_DELAY_OXIA_NATIVE_POLICY_RESTART:-0}
 route_restart_pause_seconds=${NEREUS_DELAY_OXIA_ROUTE_RESTART_PAUSE_SECONDS:-5}
 managed_lifecycle_only=${NEREUS_DELAY_OXIA_MANAGED_LIFECYCLE_ONLY:-0}
 failed_source_startup_only=${NEREUS_DELAY_OXIA_FAILED_SOURCE_STARTUP_ONLY:-0}
+source_reopen_only=${NEREUS_DELAY_OXIA_SOURCE_REOPEN_ONLY:-0}
 oxia_lifecycle_test_class=""
 managed_jdk_image=${NEREUS_DELAY_OXIA_TEST_JDK_IMAGE:-eclipse-temurin:21-jdk}
 managed_dir=""
@@ -41,14 +42,20 @@ if [[ "$failed_source_startup_only" != 0 && "$failed_source_startup_only" != 1 ]
     echo "NEREUS_DELAY_OXIA_FAILED_SOURCE_STARTUP_ONLY must be 0 or 1" >&2
     exit 1
 fi
-if [[ "$managed_lifecycle_only" == 1 && "$failed_source_startup_only" == 1 ]]; then
-    echo "managed lifecycle-only and failed Source startup-only modes are mutually exclusive" >&2
+if [[ "$source_reopen_only" != 0 && "$source_reopen_only" != 1 ]]; then
+    echo "NEREUS_DELAY_OXIA_SOURCE_REOPEN_ONLY must be 0 or 1" >&2
+    exit 1
+fi
+if (( managed_lifecycle_only + failed_source_startup_only + source_reopen_only > 1 )); then
+    echo "single-class lifecycle modes are mutually exclusive" >&2
     exit 1
 fi
 if [[ "$managed_lifecycle_only" == 1 ]]; then
     oxia_lifecycle_test_class="com.nereusstream.delay.ownership.OxiaRealManagedRegistryLifecycleTest"
 elif [[ "$failed_source_startup_only" == 1 ]]; then
     oxia_lifecycle_test_class="com.nereusstream.delay.ownership.OxiaRealFailedSourceStartupTest"
+elif [[ "$source_reopen_only" == 1 ]]; then
+    oxia_lifecycle_test_class="com.nereusstream.delay.ownership.OxiaRealSourceReopenTest"
 fi
 if [[ -n "$oxia_lifecycle_test_class" ]] && [[ "$route_restart" != 0 || "$route_restart_only" != 0 \
     || "$route_restart_notifications" != 0 || "$native_policy_restart" != 0 ]]; then

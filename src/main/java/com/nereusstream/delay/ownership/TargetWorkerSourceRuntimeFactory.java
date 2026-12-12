@@ -8,8 +8,11 @@ import com.nereusstream.delay.protocol.TargetQuotaScope;
 import com.nereusstream.delay.runtime.TargetStoreBootstrap;
 import com.nereusstream.delay.scheduler.WorkClassExecutionRegistry;
 import com.nereusstream.delay.semantic.AuthenticatedTenantContext;
+import com.nereusstream.delay.store.BoundedReadBudget;
 import com.nereusstream.delay.store.ShardStore;
 import com.nereusstream.delay.store.SharedRocksDbResources;
+import com.nereusstream.delay.store.StoreMetadata;
+import com.nereusstream.delay.store.TargetCheckpointRootVerifier;
 import com.nereusstream.delay.store.TargetStoreBackend;
 import java.time.Duration;
 import java.util.Objects;
@@ -710,15 +713,15 @@ public final class TargetWorkerSourceRuntimeFactory {
         try {
             var guardedReads = startupReads(
                     oxia, tenant, publication, workerId, store, assignment, lease, content.reads(), ownerClock);
-            var reopened = TargetStoreBootstrap.reopenForRecovery(
+            var reopened = guardedReads.reopen(
                     store,
                     scope,
                     new TargetStoreBackend.WriteLimits(
                             config.source().records(), config.source().bytes()),
                     config.checkpoint().newReadBudget(nanos),
-                    guardedReads,
                     config.checkpoint().ledger(),
-                    TargetRecoveryOutcomeHistory.forAudit(history, store, assignment, lease));
+                    TargetRecoveryOutcomeHistory.forAudit(history, store, assignment, lease),
+                    false);
             bindOperationEnvelope(reopened.backend(), store, config, classes, resources, content);
             preparation.bindSourcePlanInputs(content.sourcePlanInputs());
             final var turn = new ReplayTurnBudget(
@@ -896,7 +899,64 @@ public final class TargetWorkerSourceRuntimeFactory {
         return observed.assignment().sourceAssignment();
     }
 
-    static TargetStoreBackend.ReadAuthority startupReads(
+    private interface StartupGuard extends TargetStoreBackend.CommitGuard {
+        void requireLocal();
+    }
+
+    /** The physical and Oxia checks may do I/O. Only the local lease projection enters the Native fold. */
+    interface StartupReads extends TargetStoreBackend.ReadAuthority {
+        @Override
+        StartupGuard acquire(StoreMetadata metadata, TargetQuotaScope scope);
+
+        default TargetStoreBootstrap.Reopened reopen(
+                ShardStore store,
+                TargetQuotaScope scope,
+                TargetStoreBackend.WriteLimits writes,
+                BoundedReadBudget budget,
+                TargetCheckpointRootVerifier.LedgerAuditLimits ledger,
+                TargetStoreBootstrap.RecoveryHistory history,
+                boolean archive) {
+            if (archive && history != null) {
+                throw new IllegalArgumentException("archive dependencies require their own authentication");
+            }
+            final var metadata = store.metadata();
+            try (var held = acquire(metadata, scope)) {
+                held.requireCurrent();
+                final TargetStoreBackend.ReadAuthority local = (actual, root) -> {
+                    if (!metadata.equals(actual) || !scope.equals(root)) {
+                        throw new IllegalStateException("Source reopen changed its original Store or scope");
+                    }
+                    return new TargetStoreBackend.CommitGuard() {
+                        @Override
+                        public void requireCurrent() {
+                            held.requireLocal();
+                        }
+
+                        @Override
+                        public void close() {
+                            // The outer scope owns the single physical hold through final delivery.
+                        }
+                    };
+                };
+                final var audited = archive
+                        ? TargetStoreBootstrap.reopenForArchiveRecovery(store, scope, writes, budget, local, ledger)
+                        : TargetStoreBootstrap.reopenForRecovery(store, scope, writes, budget, local, ledger, history);
+                held.requireCurrent();
+                if (history != null) {
+                    history.localProtection().run();
+                }
+                return store.withReadView(audited.view(), () -> {
+                    held.requireLocal();
+                    if (!budget.beforeTimedWork()) {
+                        throw budget.incomplete();
+                    }
+                    return audited;
+                });
+            }
+        }
+    }
+
+    static StartupReads startupReads(
             TargetWorkerOxiaRuntime oxia,
             AuthenticatedTenantContext tenant,
             WorkerAssignmentAuthority.Publication publication,
@@ -906,40 +966,66 @@ public final class TargetWorkerSourceRuntimeFactory {
             OwnerLease expected,
             TargetStoreBackend.ReadAuthority physical,
             LongSupplier clock) {
-        final TargetStoreBackend.ReadAuthority legacy = (metadata, scope) -> {
-            if (!metadata.equals(store.metadata()) || !scope.shard().equals(assignment.shardId())) {
+        final StartupReads legacy = (metadata, scope) -> {
+            if (Thread.holdsLock(store)) {
+                throw new IllegalStateException("external startup acquisition under the Store monitor");
+            }
+            if (!metadata.equals(store.metadata())
+                    || metadata.storeFormatVersion() != 2
+                    || scope.target() != null
+                    || !scope.shard().equals(metadata.shardId())
+                    || !scope.shard().equals(assignment.shardId())) {
                 throw new IllegalArgumentException("Source reopen changes its actual Store/Shard");
             }
             var actual = Objects.requireNonNull(physical.acquire(metadata, scope), "original physical read guard");
-            return new TargetStoreBackend.CommitGuard() {
+            return new StartupGuard() {
                 private long lastNow = -1;
+                private OwnerLease acquired;
 
                 @Override
                 public synchronized void requireCurrent() {
+                    if (Thread.holdsLock(store)) {
+                        throw new IllegalStateException("external startup read check under the Store monitor");
+                    }
                     actual.requireCurrent();
-                    accept(oxia, tenant, publication, workerId);
+                    if (!assignment.sameIdentity(accept(oxia, tenant, publication, workerId))) {
+                        throw new IllegalStateException("Source reopen changed its accepted assignment");
+                    }
                     requireLeaseContext(oxia, assignment, expected);
                     var current = oxia.providers()
                             .leases()
                             .current(assignment.shardId())
                             .orElseThrow(
                                     () -> new IllegalStateException("original Source Owner disappeared during reopen"));
-                    long now = clock.getAsLong();
-                    if (now < 0
-                            || now < lastNow
-                            || !expected.sameIdentity(current)
-                            || !current.validAt(now)
+                    if (!expected.sameIdentity(current)
                             || current.state() != ShardLifecycleState.ACQUIRING
                                     && current.state() != ShardLifecycleState.CATCHING_UP
-                                    && current.state() != ShardLifecycleState.ACTIVE_FOR_COMMANDS
-                            || store.isCloseStarted()
-                            || Long.compareUnsigned(
-                                            store.runtimeMetadata().lastOpenedOwnerEpoch(), current.ownerEpoch())
-                                    > 0) {
+                                    && current.state() != ShardLifecycleState.ACTIVE_FOR_COMMANDS) {
                         throw new IllegalStateException("Source reopen lost its actual Owner/session/Store");
                     }
-                    lastNow = now;
+                    if (acquired == null) {
+                        acquired = current;
+                    } else if (acquired.state() != current.state()
+                            || current.expiresAtEpochMs() < acquired.expiresAtEpochMs()) {
+                        throw new IllegalStateException("Source reopen crossed its original Owner phase or expiry");
+                    }
+                    requireLocal();
                     actual.requireCurrent();
+                    requireLocal();
+                }
+
+                @Override
+                public synchronized void requireLocal() {
+                    final long now = clock.getAsLong();
+                    if (acquired == null
+                            || now < lastNow
+                            || !acquired.validAt(now)
+                            || store.nativeExposureFenceRaised()
+                            || !metadata.equals(store.metadata())
+                            || Long.compareUnsigned(store.localOpenedOwnerEpoch(), acquired.ownerEpoch()) > 0) {
+                        throw new IllegalStateException("Source reopen lost its held Owner or Store");
+                    }
+                    lastNow = now;
                 }
 
                 @Override
@@ -952,11 +1038,9 @@ public final class TargetWorkerSourceRuntimeFactory {
             return legacy;
         }
         record CheckpointOwnerRead(OwnerLease lease, long now) {}
-        class CheckpointStartupReads
-                implements TargetStoreBackend.ReadAuthority, TargetStoreBackend.CheckpointReadAuthority {
+        class CheckpointStartupReads implements StartupReads, TargetStoreBackend.CheckpointReadAuthority {
             @Override
-            public TargetStoreBackend.CommitGuard acquire(
-                    com.nereusstream.delay.store.StoreMetadata metadata, TargetQuotaScope scope) {
+            public StartupGuard acquire(StoreMetadata metadata, TargetQuotaScope scope) {
                 return legacy.acquire(metadata, scope);
             }
 
