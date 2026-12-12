@@ -172,6 +172,41 @@ public final class TargetCheckpointRootVerifier {
         return auditLiveStoreDependencies(store, proof, limits, budget, null);
     }
 
+    /** Immutable collector input, not proof of history or issuer authority. Freeze it outside the Store. */
+    public static final class CollectedHistory {
+        private final OriginalFrames frames;
+
+        public CollectedHistory(
+                List<com.nereusstream.delay.ownership.TargetCheckpointAdmissionInputs.Input> admissions,
+                List<TargetCheckpointDependencies.OutcomeImage> outcomes,
+                TargetCheckpointSemanticSnapshot.Limits limits) {
+            if ((long) admissions.size() + outcomes.size() > limits.maximumRecords()) {
+                throw new IllegalArgumentException("collected checkpoint history exceeds its input count");
+            }
+            final var admitted = admissions.stream()
+                    .map(input -> new TargetCheckpointDependencies.AdmissionImage(
+                            input.reference().source(), input.image()))
+                    .toList();
+            frames = new OriginalFrames(admitted, outcomes, limits.maximumAdmissionFrameBytes(), limits.maximumBytes());
+            TargetCheckpointOutcomeAuthority.Originals.requireFrozenBounds(
+                    frames.admissions(), frames.outcomes(), limits.maximumRecords(), limits.maximumBytes());
+            long remaining = limits.maximumAdmissionFrameBytes();
+            for (var image : frames.admissions()) {
+                remaining -= image.image().encodeFrame().length;
+                if (remaining < 0) {
+                    throw new IllegalArgumentException(
+                            "collected checkpoint history exceeds its Admission frame bound");
+                }
+            }
+        }
+
+        /** The original complete Native audit is still mandatory before any dependencies can escape. */
+        public TargetCheckpointDependencies audit(
+                ShardStore store, RootProof proof, LedgerAuditLimits limits, BoundedReadBudget budget) {
+            return auditLive(store, proof, limits, budget, frames);
+        }
+    }
+
     /** Local structural fold only. External history/issuer authentication must follow outside the Store lock. */
     public static TargetCheckpointDependencies auditLiveStoreDependencies(
             final ShardStore store,

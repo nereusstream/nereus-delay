@@ -1,5 +1,6 @@
 package com.nereusstream.delay.runtime;
 
+import static com.nereusstream.delay.runtime.TargetBaselinePublicationRealKafkaTest.required;
 import static com.nereusstream.delay.runtime.TargetNativeRecoveryRealKafkaTest.identity;
 import static com.nereusstream.delay.runtime.TargetNativeRecoveryRealKafkaTest.leaseGuard;
 import static com.nereusstream.delay.runtime.TargetNativeRecoveryRealKafkaTest.requireCurrent;
@@ -16,12 +17,15 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.adapter.PulsarAttemptJournal;
+import com.nereusstream.delay.ownership.CheckpointHistoryTestBridge;
 import com.nereusstream.delay.ownership.OwnerLease;
 import com.nereusstream.delay.ownership.OxiaOwnerLeaseStore;
 import com.nereusstream.delay.ownership.SourceReplayMutation;
 import com.nereusstream.delay.ownership.SourceReplayRecord;
+import com.nereusstream.delay.ownership.TargetSourceApplyRuntime;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CheckpointUploadIntent;
 import com.nereusstream.delay.protocol.CheckpointUploadState;
@@ -85,18 +89,15 @@ final class ManagedPulsarCheckpoint {
             TargetNativeRecoveryRealKafkaTest.RecoveryHold unknown,
             TargetManagedPulsarRecoveryRealTest.Settlement settlement,
             TargetManagedPulsarRecoveryRealTest.Service service,
-            Runnable release)
+            Runnable release,
+            TargetSourceApplyRuntime runtime)
             throws Exception {
         final var prior = old.prior();
         final var at = (KafkaSourcePosition) store.appliedShardLogPosition();
         final var end = at.offset() + 1;
         assertTrue(history.store().isClosed());
         assertEquals(unknown.source().offset() + 2, at.offset());
-        final var rejected = (SourceReplayMutation) source.fetchSourceAfterWriterExit(at.offset() - 1, end);
-        final var inputs = List.of(
-                new OutcomeImage(unknown.source(), unknown.mutation()),
-                new OutcomeImage(rejected.position(), rejected.mutation()),
-                new OutcomeImage(at, settlement.mutation()));
+        final long before = store.latestSequenceNumber();
         final var body = PublishOutcomeBody.decodeEvidenceResolution(
                 settlement.mutation().canonicalBody());
         final var admission =
@@ -116,10 +117,31 @@ final class ManagedPulsarCheckpoint {
             final var mapping = actual.targetMapping(body.publishAttemptId()).orElseThrow();
             assertArrayEquals(old.mapping().canonicalBytes(), mapping.canonicalBytes());
             assertEquals(PulsarAttemptJournal.AttemptState.PUBLISHED, actual.state(mapping.mappingId()));
+            final var captured = runtime == null
+                    ? null
+                    : CheckpointHistoryTestBridge.capture(
+                            runtime,
+                            store,
+                            TargetProtocolStoreTestFixture::budget,
+                            LEDGER,
+                            SEMANTIC,
+                            required("kafkaBootstrap"),
+                            required("kafkaSourceTopic"),
+                            external);
+            final List<OutcomeImage> inputs;
+            if (captured == null) {
+                final var rejected = (SourceReplayMutation) source.fetchSourceAfterWriterExit(at.offset() - 1, end);
+                inputs = List.of(
+                        new OutcomeImage(unknown.source(), unknown.mutation()),
+                        new OutcomeImage(rejected.position(), rejected.mutation()),
+                        new OutcomeImage(at, settlement.mutation()));
+            } else {
+                inputs = captured.outcomes();
+            }
             final var permission = new AtomicReference<>(settlement.authorization());
             final var deniedAt = new AtomicReference<SourcePosition>();
             final var originals = new TargetCheckpointOutcomeAuthority.Originals(
-                    history.admissionInputs(),
+                    captured == null ? history.admissionInputs() : captured.admissions(),
                     inputs,
                     4,
                     SEMANTIC.maximumBytes(),
@@ -152,10 +174,12 @@ final class ManagedPulsarCheckpoint {
                         }
                         return authorized;
                     });
-            final var deps = backend.guardedRead(
-                    budget(),
-                    reader -> reader.auditLedger(LEDGER, originals),
-                    (metadata, scope) -> leaseGuard(leases, owner, store, true));
+            final var deps = captured != null
+                    ? captured.dependencies()
+                    : backend.guardedRead(
+                            budget(),
+                            reader -> reader.auditLedger(LEDGER, originals),
+                            (metadata, scope) -> leaseGuard(leases, owner, store, true));
             final var complete = deps.authenticateAdmissionImages(
                     originals.admissions(),
                     SEMANTIC.maximumAdmissionFrameBytes(),
@@ -188,9 +212,37 @@ final class ManagedPulsarCheckpoint {
                             budget(),
                             SEMANTIC,
                             current)
-                    .withControlInputs(complete, history.controlInputs(), budget(), SEMANTIC, controls, current)
+                    .withControlInputs(
+                            complete,
+                            captured == null ? history.controlInputs() : captured.controls(),
+                            budget(),
+                            SEMANTIC,
+                            controls,
+                            current)
                     .withOutcomeInputs(complete, inputs, budget(), SEMANTIC, outcomeAuthority, current);
             assertEquals(3, snapshot.outcomes().size());
+            if (captured != null) {
+                captured.requireCurrent().run();
+                assertEquals(4, snapshot.controls().size());
+                assertEquals(1, snapshot.admissions().size());
+                assertEquals(
+                        List.of(body.evidenceCursor()), store.runtimeMetadata().evidenceCursors());
+                assertEquals(before, store.latestSequenceNumber());
+                final var originalSequence = store.shardMutationSequence();
+                store.recordOpenedOwnerEpoch(owner.ownerEpoch());
+                final var changed = store.latestSequenceNumber();
+                assertTrue(changed > before);
+                captured.requireStale().run();
+                assertEquals(originalSequence, store.shardMutationSequence());
+                assertEquals(at, store.appliedShardLogPosition());
+                assertEquals(changed, store.latestSequenceNumber());
+                release.run();
+                final var unavailable = assertThrows(IllegalStateException.class, captured.requireCurrent()::run);
+                assertTrue(unavailable.getMessage().contains("authoritative lease"));
+                System.out.println("Checkpoint capture: retained Admission=1, original Outcomes=3, Controls=4, "
+                        + "missing frame, changed Native cut at original Source and released Owner rejected");
+                return;
+            }
             final var registry = TargetRootCheckpointIntegrationTest.workClasses();
             final var profile = new ProfileRef(
                     Bytes.utf8("managed-pulsar-objects"),

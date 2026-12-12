@@ -58,6 +58,7 @@ public final class TargetCheckpointOutcomeInputs {
     private final LongSupplier ownerClock;
     private final List<TargetCheckpointDependencies.OutcomeImage> inputs = new ArrayList<>();
     private TargetCheckpointControlInputs.Cut cut;
+    private TargetSourceApplyRuntime.CheckpointOutcomes selectedCut;
     private List<TargetCheckpointDependencies.OutcomeReference> references;
     private CompletableFuture<SystemMutation> loading;
     private long bytes;
@@ -80,15 +81,44 @@ public final class TargetCheckpointOutcomeInputs {
     }
 
     public synchronized Turn runTurn() {
+        return advance(null, null, null);
+    }
+
+    /** The authenticated composition can locate Outcomes before it has the preimages for a full fold. */
+    synchronized Turn collect(
+            TargetCheckpointAdmissionInputs admissions,
+            TargetCheckpointControlInputs controls,
+            TargetCheckpointSemanticInputs.Preparation p) {
+        if (worker != p.worker() || references != null && selectedCut == null) {
+            return fail(new IllegalStateException("checkpoint Outcome collection changed owner or mode"));
+        }
+        return advance(admissions, controls, p);
+    }
+
+    private Turn advance(
+            TargetCheckpointAdmissionInputs admissions,
+            TargetCheckpointControlInputs controls,
+            TargetCheckpointSemanticInputs.Preparation p) {
         if (failure != null) {
             return new Turn(Status.FAILED, failure);
         }
         try {
-            requireCurrent();
+            final var window = requireCurrent();
             if (complete) {
                 return new Turn(Status.COMPLETE, null);
             }
-            if (cut == null) {
+            if (references == null) {
+                if (admissions != null) {
+                    final var located = worker.checkpointOutcomes(
+                            readBudget(),
+                            ledgerLimits,
+                            limits.maximumInputs(),
+                            admissions.completedCursor(worker),
+                            ownerClock);
+                    selectedCut = located;
+                    references = located.references();
+                    return new Turn(Status.CAPTURED, null);
+                }
                 final var captured = worker.captureCheckpointControlInputs(readBudget(), ledgerLimits, ownerClock);
                 if (captured.dependencies().outcomeReferences().size() > limits.maximumInputs()) {
                     throw new IllegalArgumentException("Outcome history input count exceeds its bound");
@@ -97,7 +127,20 @@ public final class TargetCheckpointOutcomeInputs {
                 references = captured.dependencies().outcomeReferences();
                 return new Turn(Status.CAPTURED, null);
             }
+            if (selectedCut != null && admissions == null) {
+                throw new IllegalStateException("checkpoint Outcome collection requires its original Admission inputs");
+            }
             if (inputs.size() == references.size()) {
+                if (selectedCut != null) {
+                    if (admissions.completedCursor(worker) != selectedCut.admissions()) {
+                        throw new IllegalStateException("retained Admission scan changed during Outcome collection");
+                    }
+                    final var history = new TargetCheckpointRootVerifier.CollectedHistory(
+                            admissions.result().orElseThrow(), inputs, p.semanticLimits());
+                    final var audited = controls.auditCollected(worker, ledgerLimits, selectedCut, history, window);
+                    admissions.result(audited).orElseThrow();
+                    cut = audited;
+                }
                 complete = true;
                 return new Turn(Status.COMPLETE, null);
             }
@@ -125,6 +168,10 @@ public final class TargetCheckpointOutcomeInputs {
             loading = null;
             return new Turn(Status.ACCEPTED, null);
         } catch (ReadIncompleteException incomplete) {
+            // A whole-range read cannot make progress by restarting against an identical hard size bound.
+            if (p != null && incomplete.reason() != BoundedReadBudget.Exhaustion.ELAPSED) {
+                return fail(incomplete);
+            }
             return new Turn(Status.READ_YIELD, null);
         } catch (RuntimeException invalid) {
             return fail(invalid.getCause() == null ? invalid : invalid.getCause());
@@ -147,11 +194,18 @@ public final class TargetCheckpointOutcomeInputs {
         }
     }
 
-    private void requireCurrent() {
+    private BoundedReadBudget requireCurrent() {
         worker.requireCheckpointHistoryOwner(ownerClock);
-        if (cut != null) {
-            worker.requireCheckpointControlInputsCurrent(readBudget(), cut, ownerClock);
+        if (cut == null && selectedCut == null) {
+            return null;
         }
+        final var window = readBudget();
+        if (cut != null) {
+            worker.requireCheckpointControlInputsCurrent(window, cut, ownerClock);
+        } else {
+            worker.requireCheckpointInputsCurrent(window, selectedCut.admissions(), ownerClock);
+        }
+        return window;
     }
 
     public synchronized void retryCleanup() {

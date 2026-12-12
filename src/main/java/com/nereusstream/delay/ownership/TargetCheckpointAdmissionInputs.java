@@ -134,6 +134,14 @@ public final class TargetCheckpointAdmissionInputs {
         }
     }
 
+    synchronized TargetPublishRecoveryDiscovery.Cursor completedCursor(TargetWorkerShardRuntime expected) {
+        if (expected != worker || failure != null || !complete || cursor == null) {
+            throw new IllegalStateException("checkpoint references need this Worker's completed retained scan");
+        }
+        requireCurrent();
+        return cursor;
+    }
+
     /** A complete local input set still requires authenticated semantic closure and protected publication cut. */
     public synchronized Optional<List<Input>> result() {
         if (failure != null || !complete) {

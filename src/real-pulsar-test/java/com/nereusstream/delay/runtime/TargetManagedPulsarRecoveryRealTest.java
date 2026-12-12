@@ -22,6 +22,7 @@ import com.nereusstream.delay.ownership.OxiaOwnerLeaseStore;
 import com.nereusstream.delay.ownership.SourceAssignment;
 import com.nereusstream.delay.ownership.TargetPublishOutcomeMutationFactory;
 import com.nereusstream.delay.ownership.TargetPublishRecoveryMaintenance;
+import com.nereusstream.delay.ownership.TargetSourceApplyRuntime;
 import com.nereusstream.delay.ownership.TargetWorkerHostTestBridge;
 import com.nereusstream.delay.ownership.TargetWorkerOwnerActivation;
 import com.nereusstream.delay.ownership.WorkerPublishOutcomeMutationFactory.OutcomeContext;
@@ -91,6 +92,16 @@ class TargetManagedPulsarRecoveryRealTest {
     @Test
     @Tag("real-service")
     void successorResolvesUnknownFromReopenedPublishedJournal() throws Exception {
+        successor(false);
+    }
+
+    @Test
+    @Tag("real-service")
+    void collectsSettledCheckpointHistoryFromActualSourceCut() throws Exception {
+        successor(true);
+    }
+
+    private void successor(boolean historyOnly) throws Exception {
         TargetBaselinePublicationRealKafkaTest.requireSdk();
         TargetBaselinePulsarPublicationRealTest.requirePulsarSdk();
         final String endpoint = System.getenv("NEREUS_DELAY_OXIA_ENDPOINT");
@@ -201,6 +212,16 @@ class TargetManagedPulsarRecoveryRealTest {
                             capability.minimumEvidenceRetentionMs(),
                             sends,
                             false);
+                    final var runtime = historyOnly
+                            ? new TargetSourceApplyRuntime(
+                                    reopened,
+                                    store,
+                                    assignment,
+                                    active,
+                                    TargetSourceObservationMtlsRealKafkaTest.readOnly(leases, active, store),
+                                    new TargetSourceApplyRuntime.Limits(8192, 32L << 20, 60_000_000_000L, 16, 1),
+                                    System::nanoTime)
+                            : null;
                     ManagedPulsarCheckpoint.verify(
                             directory,
                             originalHistory.history(),
@@ -216,7 +237,8 @@ class TargetManagedPulsarRecoveryRealTest {
                             unknown,
                             settlement,
                             service,
-                            release);
+                            release,
+                            runtime);
                     assertEquals(1, sends.get());
                 } finally {
                     release.run();

@@ -3754,18 +3754,18 @@ final class TargetCheckpointLedgerAudit {
         rebuilt.merge(identity, contribution, TargetQuotaUsage::add);
     }
 
-    private static final class Budget {
+    static final class Budget {
         private final TargetCheckpointRootVerifier.LedgerAuditLimits limits;
         private int records;
         private long bytes;
         private int pointReads;
         private long pointBytes;
 
-        private Budget(final TargetCheckpointRootVerifier.LedgerAuditLimits limits) {
+        Budget(final TargetCheckpointRootVerifier.LedgerAuditLimits limits) {
             this.limits = limits;
         }
 
-        private void scan(final int keyBytes, final int valueBytes) {
+        void scan(final int keyBytes, final int valueBytes) {
             final long size = (long) keyBytes + valueBytes;
             if (records >= limits.maxRecords() || size > limits.maxKeyValueBytes() - bytes) {
                 throw new IllegalArgumentException("Target checkpoint ledger scan budget exceeded");
@@ -3774,7 +3774,7 @@ final class TargetCheckpointLedgerAudit {
             bytes += size;
         }
 
-        private void point(final int keyBytes, final int valueBytes) {
+        void point(final int keyBytes, final int valueBytes) {
             final long size = (long) keyBytes + valueBytes;
             if (pointReads >= limits.maxPointReads() || size > limits.maxPointReadBytes() - pointBytes) {
                 throw new IllegalArgumentException("Target checkpoint ledger point-read budget exceeded");

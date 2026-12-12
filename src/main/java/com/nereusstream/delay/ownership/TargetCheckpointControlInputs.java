@@ -100,6 +100,54 @@ public final class TargetCheckpointControlInputs {
         this.ownerClock = Objects.requireNonNull(ownerClock, "ownerClock");
     }
 
+    synchronized Cut auditCollected(
+            TargetWorkerShardRuntime expected,
+            TargetCheckpointRootVerifier.LedgerAuditLimits other,
+            TargetSourceApplyRuntime.CheckpointOutcomes selected,
+            TargetCheckpointRootVerifier.CollectedHistory history,
+            BoundedReadBudget outcomeWindow) {
+        if (worker != expected || cut != null || failure != null) {
+            throw new IllegalStateException(
+                    "checkpoint Control collection already started or belongs to another Worker");
+        }
+        // The full pass uses the original Control read window. Two independently supplied collectors
+        // may have different ledger ceilings, both of which must still hold.
+        final var common = new TargetCheckpointRootVerifier.LedgerAuditLimits(
+                Math.min(ledgerLimits.maxRecords(), other.maxRecords()),
+                Math.min(ledgerLimits.maxKeyValueBytes(), other.maxKeyValueBytes()),
+                Math.min(ledgerLimits.maxPointReads(), other.maxPointReads()),
+                Math.min(ledgerLimits.maxPointReadBytes(), other.maxPointReadBytes()));
+        final var window = readBudget();
+        final long records = window.actualRecords();
+        final long bytes = window.actualBytes();
+        if (!outcomeWindow.beforeTimedWork()) {
+            throw outcomeWindow.incomplete();
+        }
+        final var audited = worker.captureCollectedHistory(window, common, ownerClock, selected, history);
+        // Only Control pays for this physical pass. Check delivery against the Outcome collector's
+        // remaining view-check allowance without charging an aliased window again.
+        if (outcomeWindow != window
+                && (window.actualRecords() - records > outcomeWindow.maxRecords() - outcomeWindow.actualRecords()
+                        || window.actualBytes() - bytes > outcomeWindow.maxBytes() - outcomeWindow.chargedBytes())) {
+            throw new IllegalArgumentException("shared checkpoint cut exceeds the remaining Outcome read window");
+        }
+        if (!outcomeWindow.beforeTimedWork()) {
+            throw outcomeWindow.incomplete();
+        }
+        return audited;
+    }
+
+    synchronized void useCollectedCut(TargetWorkerShardRuntime expected, Cut completeCut) {
+        if (expected != worker || cut != null && cut != completeCut || failure != null) {
+            throw new IllegalStateException("Control collection cannot change Worker or cut");
+        }
+        if (completeCut.references.size() > limits.maximumInputs()) {
+            throw new IllegalArgumentException("Control history input count exceeds its bound");
+        }
+        worker.requireCheckpointControlInputsCurrent(readBudget(), completeCut, ownerClock);
+        cut = completeCut;
+    }
+
     public synchronized Turn runTurn() {
         if (failure != null) {
             return new Turn(Status.FAILED, failure);

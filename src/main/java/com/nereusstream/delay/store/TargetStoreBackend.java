@@ -651,6 +651,15 @@ public final class TargetStoreBackend {
             bookkeeping.mutation().requireAtOrBefore(aggregate.mutation());
             return proof;
         }
+        /** Locators only. No unverified ledger, issuer decision or publication right is returned. */
+        public List<TargetCheckpointDependencies.OutcomeReference> checkpointOutcomeReferences(
+                TargetCheckpointRootVerifier.LedgerAuditLimits limits, int maximumInputs) {
+            final var references = TargetCheckpointDependencies.locateOutcomes(
+                    store, budget, retirementRootProof(), limits, maximumInputs);
+            requireWithinElapsedBudget();
+            return references;
+        }
+
         /** Complete cold-path fold of this exact guarded view, sharing its original finite Native budget. */
         public TargetCheckpointDependencies auditLedger(TargetCheckpointRootVerifier.LedgerAuditLimits auditLimits) {
             return auditLedger(auditLimits, null);

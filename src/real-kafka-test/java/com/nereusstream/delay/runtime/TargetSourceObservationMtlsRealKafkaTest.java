@@ -321,7 +321,7 @@ class TargetSourceObservationMtlsRealKafkaTest {
         return cache.get(shard);
     }
 
-    private static TargetSourceApplyRuntime.Authorities readOnly(
+    static TargetSourceApplyRuntime.Authorities readOnly(
             OxiaOwnerLeaseStore leases, OwnerLease lease, ShardStore store) {
         return new TargetSourceApplyRuntime.Authorities(
                 leases,

@@ -49,6 +49,18 @@ public final class TargetCheckpointOutcomeAuthority implements TargetCheckpointD
             }
             admissions = List.copyOf(admissions);
             outcomes = List.copyOf(outcomes);
+            requireFrozenBounds(admissions, outcomes, maximumRecords, maximumBytes);
+            Objects.requireNonNull(admissionHistory);
+            Objects.requireNonNull(admissionAuthority);
+            Objects.requireNonNull(outcomeHistory);
+            Objects.requireNonNull(outcomeAuthority);
+        }
+
+        static void requireFrozenBounds(
+                List<TargetCheckpointDependencies.AdmissionImage> admissions,
+                List<TargetCheckpointDependencies.OutcomeImage> outcomes,
+                int maximumRecords,
+                long maximumBytes) {
             if ((long) admissions.size() + outcomes.size() > maximumRecords) {
                 throw new IllegalArgumentException("original Source inputs grew beyond their bound");
             }
@@ -59,10 +71,6 @@ public final class TargetCheckpointOutcomeAuthority implements TargetCheckpointD
             for (var input : outcomes) {
                 remaining = charge(remaining, input.canonicalBytes());
             }
-            Objects.requireNonNull(admissionHistory);
-            Objects.requireNonNull(admissionAuthority);
-            Objects.requireNonNull(outcomeHistory);
-            Objects.requireNonNull(outcomeAuthority);
         }
 
         private static long charge(long remaining, byte[] encoded) {

@@ -5074,13 +5074,62 @@ public final class TargetSourceApplyRuntime extends SourceApplyTarget {
         requireGcOwner(clock);
     }
 
+    /** Read-only locators for the retained Admission cut. No partial ledger is exposed. */
+    record CheckpointOutcomes(
+            TargetSourceApplyRuntime owner,
+            TargetQueueSnapshotReader.Cut view,
+            TargetPublishRecoveryDiscovery.Cursor admissions,
+            java.util.List<com.nereusstream.delay.store.TargetCheckpointDependencies.OutcomeReference> references) {}
+
+    CheckpointOutcomes checkpointOutcomes(
+            BoundedReadBudget budget,
+            TargetCheckpointRootVerifier.LedgerAuditLimits limits,
+            int maximum,
+            TargetPublishRecoveryDiscovery.Cursor admissions,
+            LongSupplier clock) {
+        requireCheckpointInputsCurrent(budget, admissions, clock);
+        return checkpointRead(
+                budget,
+                reader -> {
+                    final var view = checkpointView(reader);
+                    admissions.requireSameRetainedCut(view);
+                    return new CheckpointOutcomes(
+                            this, view, admissions, reader.checkpointOutcomeReferences(limits, maximum));
+                },
+                clock);
+    }
+
+    private static TargetQueueSnapshotReader.Cut checkpointView(TargetStoreBackend.Reader reader) {
+        return new TargetQueueSnapshotReader.Cut(reader.metadata().storeIncarnation(), reader.nativeSequence());
+    }
+
     TargetCheckpointControlInputs.Cut captureCheckpointControlInputs(
             final BoundedReadBudget budget,
             final com.nereusstream.delay.store.TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,
             final LongSupplier ownerClock) {
+        return captureCheckpointControlInputs(budget, ledgerLimits, ownerClock, null, null);
+    }
+
+    TargetCheckpointControlInputs.Cut captureCheckpointControlInputs(
+            BoundedReadBudget budget,
+            TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,
+            LongSupplier ownerClock,
+            CheckpointOutcomes selected,
+            TargetCheckpointRootVerifier.CollectedHistory history) {
+        if (selected != null && selected.owner() != this || (selected == null) != (history == null)) {
+            throw new IllegalArgumentException("checkpoint Outcome references belong to another Source");
+        }
         final var captured = checkpointRead(
                 budget,
                 reader -> {
+                    final var view = checkpointView(reader);
+                    if (selected != null) {
+                        // A changed physical view can restart a checkpoint planner under the original hold.
+                        selected.admissions().requireSameRetainedCut(view);
+                        if (!selected.view().equals(view)) {
+                            throw new IllegalStateException("checkpoint Outcome references lost their physical cut");
+                        }
+                    }
                     final var bookkeeping =
                             com.nereusstream.delay.protocol.TargetQuotaBookkeeping.decode(TargetValueEnvelope.decode(
                                             reader.get(
@@ -5117,15 +5166,12 @@ public final class TargetSourceApplyRuntime extends SourceApplyTarget {
                             root,
                             bookkeeping,
                             aggregate);
-                    final var dependencies =
-                            com.nereusstream.delay.store.TargetCheckpointRootVerifier.auditLiveStoreDependencies(
-                                    store, proof, ledgerLimits, budget);
+                    final var dependencies = history == null
+                            ? TargetCheckpointRootVerifier.auditLiveStoreDependencies(
+                                    store, proof, ledgerLimits, budget)
+                            : history.audit(store, proof, ledgerLimits, budget);
                     reader.requireWithinElapsedBudget();
-                    return new TargetCheckpointControlInputs.Cut(
-                            this,
-                            new TargetQueueSnapshotReader.Cut(
-                                    reader.metadata().storeIncarnation(), reader.nativeSequence()),
-                            dependencies);
+                    return new TargetCheckpointControlInputs.Cut(this, view, dependencies);
                 },
                 ownerClock);
         return captured;

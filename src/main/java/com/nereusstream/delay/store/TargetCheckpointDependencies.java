@@ -1169,7 +1169,77 @@ public final class TargetCheckpointDependencies {
         }
     }
 
-    /** Original frame locator from an actual complete ledger fold, including durable rejections. */
+    /** Limited preflight for the checkpoint collector. The later full ledger audit still owns completeness. */
+    static List<OutcomeReference> locateOutcomes(
+            ShardStore store,
+            BoundedReadBudget reads,
+            TargetCheckpointRootVerifier.RootProof proof,
+            TargetCheckpointRootVerifier.LedgerAuditLimits limits,
+            int maximumInputs) {
+        if (maximumInputs <= 0 || maximumInputs == Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("checkpoint Outcome references need a finite count");
+        }
+        final var bounded = new TargetCheckpointLedgerAudit.Budget(limits);
+        final var references = new ArrayList<OutcomeReference>();
+        final var scan = store.visitResult(
+                ColumnFamily.DEDUPE,
+                new byte[] {TargetKeyCodec.RESULT_SYSTEM_TAG},
+                new byte[] {TargetKeyCodec.RESULT_POSITION_TAG},
+                Math.incrementExact(limits.maxRecords()),
+                reads,
+                (row, shared) -> {
+                    final var key = row.key();
+                    final var raw = row.value();
+                    bounded.scan(key.length, raw.length);
+                    final var first = systemResult(proof, key, raw, TargetResultRecord.Kind.SYSTEM);
+                    final var type =
+                            SystemMutationResult.decode(first.typedPayload()).mutationType();
+                    if (type != SystemMutationType.PUBLISH_OUTCOME && type != SystemMutationType.EVIDENCE_RESOLUTION) {
+                        return true;
+                    }
+                    if (references.size() >= maximumInputs) {
+                        throw new IllegalArgumentException("Outcome history input count exceeds its bound");
+                    }
+                    final var posKey = Bytes.concat(
+                            new byte[] {TargetKeyCodec.RESULT_POSITION_TAG, TargetKeyCodec.KEY_FORMAT},
+                            first.mutation().source().canonicalBytes());
+                    final var value = store.get(ColumnFamily.DEDUPE, posKey);
+                    bounded.point(posKey.length, value == null ? 0 : value.length);
+                    final var pos = systemResult(proof, posKey, value, TargetResultRecord.Kind.POSITION_SYSTEM);
+                    pos.requireFirst(first);
+                    if (!pos.mutation().equals(first.mutation())) {
+                        throw new IllegalStateException("checkpoint Outcome POSITION differs from the original stamp");
+                    }
+                    references.add(new OutcomeReference(first));
+                    return true;
+                });
+        if (scan.stop() == ShardStore.VisitStop.INCOMPLETE) {
+            throw reads.incomplete();
+        }
+        if (scan.stop() != ShardStore.VisitStop.RANGE_END) {
+            throw new IllegalArgumentException("checkpoint SYSTEM scan did not reach its exact range end");
+        }
+        return List.copyOf(references);
+    }
+
+    private static TargetResultRecord systemResult(
+            TargetCheckpointRootVerifier.RootProof proof, byte[] key, byte[] raw, TargetResultRecord.Kind kind) {
+        if (raw == null) {
+            throw new IllegalStateException("checkpoint Outcome lacks its original POSITION");
+        }
+        final var bytes =
+                TargetValueEnvelope.decode(raw, TargetResultRecord.VALUE_TYPE).payload();
+        final var result = TargetResultRecord.decode(bytes);
+        result.requireStored(key, TargetResultRecord.VALUE_TYPE, bytes);
+        if (result.kind() != kind) {
+            throw new IllegalStateException("checkpoint SYSTEM namespace has another result kind");
+        }
+        result.requireOwner(proof.root());
+        result.mutation().requireAtOrBefore(proof.mutationSequence(), proof.source());
+        return result;
+    }
+
+    /** Original frame locator from a protected Native first and exact position, including durable rejections. */
     public static final class OutcomeReference {
         private final TargetResultRecord first;
 

@@ -2058,6 +2058,26 @@ public final class TargetWorkerShardRuntime
         cursor.requireSameRetainedCut(expected.view);
     }
 
+    TargetSourceApplyRuntime.CheckpointOutcomes checkpointOutcomes(
+            BoundedReadBudget budget,
+            TargetCheckpointRootVerifier.LedgerAuditLimits limits,
+            int maximum,
+            com.nereusstream.delay.runtime.TargetPublishRecoveryDiscovery.Cursor admissions,
+            LongSupplier clock) {
+        requireCheckpointHistoryOwner(clock);
+        return target.checkpointOutcomes(budget, limits, maximum, admissions, clock);
+    }
+
+    TargetCheckpointControlInputs.Cut captureCollectedHistory(
+            BoundedReadBudget budget,
+            TargetCheckpointRootVerifier.LedgerAuditLimits limits,
+            LongSupplier clock,
+            TargetSourceApplyRuntime.CheckpointOutcomes selected,
+            TargetCheckpointRootVerifier.CollectedHistory history) {
+        requireCheckpointHistoryOwner(clock);
+        return target.captureCheckpointControlInputs(budget, limits, clock, selected, history);
+    }
+
     TargetCheckpointControlInputs.Cut captureCheckpointControlInputs(
             final BoundedReadBudget budget,
             final com.nereusstream.delay.store.TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,

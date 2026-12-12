@@ -331,6 +331,7 @@ public final class TargetCheckpointSemanticInputs
     private final TargetCheckpointControlInputs controls;
     private final TargetCheckpointOutcomeInputs outcomes;
     private final TargetCheckpointAdmissionInputs admissions;
+    private boolean boundHistory;
     private final AsyncSnapshotFactory factory;
 
     public TargetCheckpointSemanticInputs(
@@ -376,6 +377,28 @@ public final class TargetCheckpointSemanticInputs
 
     @Override
     public Optional<TargetCheckpointSemanticSnapshot> get() {
+        if (!boundHistory && factory instanceof RegistrySnapshotFactory registry) {
+            final var p = registry.preparation;
+            p.protection().run();
+            final var admitted = admissions.runTurn();
+            if (admitted.failure() != null) {
+                throw new IllegalStateException("Target checkpoint Admission collection failed", admitted.failure());
+            }
+            if (admitted.status() != TargetCheckpointAdmissionInputs.Status.COMPLETE) {
+                return Optional.empty();
+            }
+            final var loaded = outcomes.collect(admissions, controls, p);
+            if (loaded.failure() != null) {
+                throw new IllegalStateException("Target checkpoint Outcome collection failed", loaded.failure());
+            }
+            if (loaded.status() != TargetCheckpointOutcomeInputs.Status.COMPLETE) {
+                return Optional.empty();
+            }
+            p.protection().run();
+            controls.useCollectedCut(p.worker(), outcomes.result().orElseThrow().cut());
+            boundHistory = true;
+            return Optional.empty();
+        }
         final var controlTurn = controls.runTurn();
         if (controlTurn.failure() != null) {
             throw new IllegalStateException("Target checkpoint Control collection failed", controlTurn.failure());
