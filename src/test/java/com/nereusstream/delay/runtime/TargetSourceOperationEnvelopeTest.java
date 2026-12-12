@@ -141,9 +141,32 @@ class TargetSourceOperationEnvelopeTest {
     }
 
     @Test
+    void expiryVerifiesTheImportedPayerOnceEvenWhenTheQueuePreventsExpiry() throws ReflectiveOperationException {
+        final var ordinary = directReads("commandFamilies", false);
+        final var migrated = directReads("commandFamilies", true);
+        for (var path : List.of(
+                "expiry/current/PAYLOAD/1/true/true",
+                "expiry/retained-other-barrier/PAYLOAD/false",
+                "expiry/rejected-or-unchanged")) {
+            final var reads = migrated.get(path);
+            assertEquals(17, records(reads) - records(ordinary.get(path)), path);
+            assertEquals(6, countReads(reads, "MIGRATION_ORIGIN"), path);
+            assertEquals(1, countReads(reads, "MIGRATION_PREFIX"), path);
+            assertEquals(2, countReads(reads, "BINDING"), path);
+            assertEquals(5, countReads(reads, "AGGREGATE"), path);
+        }
+        final var unchanged = migrated.get("expiry/rejected-or-unchanged");
+        assertEquals(1, countReads(unchanged, "PAYLOAD"));
+        assertEquals(2, countReads(unchanged, "DESCRIPTOR"));
+        assertEquals(1, countReads(unchanged, "QUEUE"));
+        assertEquals(0, countReads(unchanged, "CLAIM"));
+        assertEquals(0, countReads(migrated.get("expiry/later-logical-replay"), "MIGRATION_ORIGIN"));
+    }
+
+    @Test
     void importedOrdinaryAttemptsPayForTheOriginalPayerAndCurrentAdmissionProof() throws ReflectiveOperationException {
-        final var ordinary = attemptReads(false);
-        final var migrated = attemptReads(true);
+        final var ordinary = directReads("attemptFamilies", false);
+        final var migrated = directReads("attemptFamilies", true);
         final String admission = "admission-1-strict-false-new-artifacts-0";
         assertEquals(6, countReads(migrated.get(admission), "MIGRATION_ORIGIN"));
         assertEquals(1, countReads(migrated.get(admission), "MIGRATION_PREFIX"));
@@ -174,7 +197,7 @@ class TargetSourceOperationEnvelopeTest {
         }
     }
 
-    private static Map<String, Object> attemptReads(boolean migrated) throws ReflectiveOperationException {
+    private static Map<String, Object> directReads(String name, boolean migrated) throws ReflectiveOperationException {
         final var envelope = TargetSourceOperationEnvelope.class;
         final var type = Class.forName(envelope.getName() + "$Capabilities");
         final var constructor = type.getDeclaredConstructor();
@@ -186,7 +209,7 @@ class TargetSourceOperationEnvelopeTest {
         final var summary = type.getDeclaredField("payloadV2");
         summary.setAccessible(true);
         summary.setBoolean(capabilities, true);
-        final var families = envelope.getDeclaredMethod("attemptFamilies", type);
+        final var families = envelope.getDeclaredMethod(name, type);
         families.setAccessible(true);
         final var plans = new HashMap<String, Object>();
         for (var plan : (List<?>) families.invoke(null, capabilities)) {

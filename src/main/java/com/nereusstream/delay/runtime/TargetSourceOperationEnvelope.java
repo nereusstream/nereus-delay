@@ -1353,7 +1353,7 @@ public final class TargetSourceOperationEnvelope {
                         0,
                         1)
                 .reads(systemPrelude())
-                .reads(new Reads().add(Row.MESSAGE, 1))
+                .reads(expiryDecisionReads(c, attemptPayload(c)))
                 .reads(replacementReads(expiryResults))
                 .reads(headReads(expiryResults, 0, 0, false))
                 .assembly(0, false, false, expiryResults));
@@ -1529,6 +1529,22 @@ public final class TargetSourceOperationEnvelope {
         return new Reads().add(Row.WORK, 2).add(Row.MESSAGE, 1).add(afterOpen).add(Row.QUEUE, 1);
     }
 
+    private static Reads expiryDecisionReads(Capabilities c, Row owner) {
+        // A closed queue or an outstanding attempt can leave the Message unchanged after all these reads.
+        // Beyond systemPrelude's root lookup, expiry checks both the root and payload mutation frontiers.
+        final var reads = new Reads()
+                .add(Row.AGGREGATE, 2)
+                .add(Row.MESSAGE, 1)
+                .add(owner, 1)
+                .add(Row.DESCRIPTOR, 1)
+                .add(Row.BINDING, 1)
+                .add(Row.QUEUE, 1);
+        if (c.migration) {
+            reads.add(importedBindingReads(true));
+        }
+        return reads;
+    }
+
     private static void commandExpiry(
             Capabilities c,
             List<Plan> plans,
@@ -1539,13 +1555,7 @@ public final class TargetSourceOperationEnvelope {
             List<Edit> commandRows) {
         final var rows = new ArrayList<>(commandRows);
         rows.addAll(systemResults());
-        final var reads = new Reads()
-                .add(Row.MESSAGE, 1)
-                .add(owner, 1)
-                .add(Row.DESCRIPTOR, 1)
-                .add(Row.BINDING, 1)
-                .add(Row.QUEUE, 1)
-                .add(Row.TERMINAL, 1, false);
+        final var reads = expiryDecisionReads(c, owner).add(Row.TERMINAL, 1, false);
         if (claimed) {
             reads.add(commandClaimReads());
         }
@@ -1915,7 +1925,7 @@ public final class TargetSourceOperationEnvelope {
                     .add(Row.CHANNEL_SLOT, 1)
                     .add(Row.QUEUE, 1);
             if (c.migration) {
-                reads.add(attemptImportedBindingReads(transport == 1));
+                reads.add(importedBindingReads(transport == 1));
             }
         }
         if (nativeHandoff) {
@@ -1972,9 +1982,9 @@ public final class TargetSourceOperationEnvelope {
         return new Reads().add(Row.MIGRATION, 1, c.migration).add(Row.MIGRATION_GUARD, 1, c.migration);
     }
 
-    private static Reads attemptImportedBindingReads(boolean verifyPayer) {
-        // A and an imported prefix each read the aggregate. An ordinary materialized attempt also
-        // authenticates the original C payer alongside the binding and four mapped execution objects.
+    private static Reads importedBindingReads(boolean verifyPayer) {
+        // A and an imported prefix each read the aggregate. Existing work can also authenticate
+        // the original C payer alongside the binding and four mapped execution objects.
         return new Reads()
                 .add(Row.AGGREGATE, 2)
                 .add(Row.MIGRATION, 1)
@@ -1991,7 +2001,7 @@ public final class TargetSourceOperationEnvelope {
     private static Reads attemptImportedOutcomeReads() {
         // Retry verification already loaded the binding and Admission first. Verify its POS with
         // the actual shard root, then read the Target payer and prove the imported allocation.
-        return attemptImportedBindingReads(true)
+        return importedBindingReads(true)
                 .add(Row.POSITION, 1)
                 .add(Row.AGGREGATE, 1)
                 .add(Row.DESCRIPTOR, 2);

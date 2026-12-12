@@ -12,6 +12,7 @@ import com.nereusstream.delay.ownership.InMemoryOwnerLeaseStore;
 import com.nereusstream.delay.ownership.LegacyCheckpointTailReplayer;
 import com.nereusstream.delay.ownership.MigrationMinioObjects;
 import com.nereusstream.delay.ownership.MigrationOxiaAdoption;
+import com.nereusstream.delay.ownership.OwnerLease;
 import com.nereusstream.delay.ownership.ReplayTurnBudget;
 import com.nereusstream.delay.ownership.ShardLifecycleState;
 import com.nereusstream.delay.ownership.SourceAssignment;
@@ -97,6 +98,7 @@ import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
 import com.nereusstream.delay.protocol.TargetControlScope;
 import com.nereusstream.delay.protocol.TargetDispatchCompatibility;
+import com.nereusstream.delay.protocol.TargetExpireGenerationBody;
 import com.nereusstream.delay.protocol.TargetHeadRef;
 import com.nereusstream.delay.protocol.TargetMigrationActivateRequest;
 import com.nereusstream.delay.protocol.TargetMigrationActivationAttempt;
@@ -130,6 +132,7 @@ import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
 import com.nereusstream.delay.protocol.UncertainPolicy;
 import com.nereusstream.delay.runtime.AdmissionGate;
 import com.nereusstream.delay.runtime.ApplyStatus;
+import com.nereusstream.delay.runtime.CurrentSendWorkKind;
 import com.nereusstream.delay.runtime.DelayShard;
 import com.nereusstream.delay.runtime.DelayShardConfig;
 import com.nereusstream.delay.runtime.GenerationAggregateState;
@@ -148,6 +151,9 @@ import com.nereusstream.delay.runtime.TargetClaimRecord;
 import com.nereusstream.delay.runtime.TargetClaimStore;
 import com.nereusstream.delay.runtime.TargetCommandReplayStore;
 import com.nereusstream.delay.runtime.TargetCommandStore;
+import com.nereusstream.delay.runtime.TargetExpireGenerationStore;
+import com.nereusstream.delay.runtime.TargetExpireGenerationVerifier;
+import com.nereusstream.delay.runtime.TargetExpiryDiscoveryStore;
 import com.nereusstream.delay.runtime.TargetExpiryRef;
 import com.nereusstream.delay.runtime.TargetHeadCostProbe;
 import com.nereusstream.delay.runtime.TargetMembershipStoreAuthority;
@@ -165,6 +171,7 @@ import com.nereusstream.delay.runtime.TargetResultLedgerAudit;
 import com.nereusstream.delay.runtime.TargetResultRecord;
 import com.nereusstream.delay.runtime.TargetStoreBootstrap;
 import com.nereusstream.delay.runtime.TargetSystemReplayStore;
+import com.nereusstream.delay.runtime.TargetTerminalGenerationRecord;
 import com.nereusstream.delay.runtime.TargetTimelineWorkRef;
 import com.nereusstream.delay.runtime.TerminalGenerationRecord;
 import com.nereusstream.delay.runtime.TimelineEntry;
@@ -495,8 +502,8 @@ class LegacyCheckpointImageInspectorTest {
                         0,
                         1,
                         bytes(32, 46)));
-        if (service == Service.LARGE || service == Service.STRICT_COMMITTED || service == Service.ORDINARY) {
-            final boolean committed = service == Service.STRICT_COMMITTED;
+        final boolean committed = service == Service.STRICT_COMMITTED || service == Service.STRICT_EXPIRY;
+        if (service == Service.LARGE || committed || service == Service.ORDINARY) {
             final var order = committed ? OrderingMode.DELIVERY_TIME_FIFO : OrderingMode.BEST_EFFORT;
             final var shard = log == null ? new ShardId(RouteIncarnation.random(), 0) : log.shard();
             final var prepareAt = log == null
@@ -700,7 +707,13 @@ class LegacyCheckpointImageInspectorTest {
         migrateSchedule(tempDir, Service.ORDINARY, null);
     }
 
+    @Test
+    void expiresImportedStrictClaimBeforeAdmission() throws Exception {
+        migrateSchedule(tempDir, Service.STRICT_EXPIRY, null);
+    }
+
     private enum Service {
+        STRICT_EXPIRY,
         ORDINARY,
         STRICT_COMMITTED,
         LOCAL,
@@ -1113,11 +1126,11 @@ class LegacyCheckpointImageInspectorTest {
                             + (pending.reservedAtC() ? " through COMMIT=" : " through TIME_FENCE=") + entry.position()
                             + " and A=" + activation.position()
                             + ", Target sequence unchanged: " + sequence);
-                    if (service == Service.ORDINARY) {
-                        final var published = requireOrdinaryExecution(
+                    if (service == Service.ORDINARY || service == Service.STRICT_EXPIRY) {
+                        final var terminal = requireOrdinaryExecution(
                                 store, check, activated, keys, (OrdinaryLog) log, old, copy, f.spec());
-                        if (published != null) {
-                            auditRetainedAfterReopen(config, resources, store, check, published);
+                        if (terminal != null) {
+                            auditRetainedAfterReopen(config, resources, store, check, terminal);
                         }
                     } else if (large != null) {
                         final var terminal = requireRetainedCommit(store, check, activated, old, copy);
@@ -1260,6 +1273,9 @@ class LegacyCheckpointImageInspectorTest {
                 assertEquals(
                         initial.amount(CapacityDimension.PENDING_PAYLOAD_BYTES),
                         used.amount(CapacityDimension.PENDING_PAYLOAD_BYTES));
+                if (check.held.pending.committedAtC()) {
+                    return expireStrictClaim(store, check, backend, previous, lease, guard, old, copy);
+                }
             }
             if (log == null) {
                 return null;
@@ -1340,6 +1356,201 @@ class LegacyCheckpointImageInspectorTest {
         } finally {
             assertTrue(leases.release(lease));
         }
+    }
+
+    private static TargetCheckpointDependencies expireStrictClaim(
+            ShardStore store,
+            PreparedImport check,
+            TargetStoreBackend backend,
+            TargetClaimRecord claim,
+            OwnerLease lease,
+            Runnable guard,
+            DelayShard old,
+            ShardStore.LegacyCheckpointReplayCopy copy)
+            throws Exception {
+        final var plan = check.plan;
+        final var scope = plan.scope();
+        final var locator = claim.work().locator();
+        final var id = locator.messageId();
+        final var before = TargetMessageRecord.decodeForStore(
+                TargetKeyCodec.message(id),
+                TargetValueEnvelope.decode(
+                                store.get(ColumnFamily.ID, TargetKeyCodec.message(id)), TargetMessageRecord.VALUE_TYPE)
+                        .payload(),
+                scope.shard());
+        claim.requireCurrent(before);
+        final var orderKey = TargetKeyCodec.orderState(locator.target(), locator.orderingDomain());
+        final var order = TargetOrderState.decode(
+                TargetValueEnvelope.decode(store.get(ColumnFamily.META, orderKey), TargetOrderState.VALUE_TYPE)
+                        .payload());
+        order.requireBarrierProjection(before);
+        assertEquals(TargetOrderState.OrderingContract.LEGACY_DELIVERY_TIME_FIFO, order.orderingContract());
+        assertEquals(id, order.barrier().locator().messageId());
+        assertNull(order.lastAdmittedOrder());
+        assertNull(store.get(ColumnFamily.TIMELINE, claim.work().ordinaryKey()));
+        assertNull(store.get(ColumnFamily.TIMELINE, claim.selected().key()));
+        final var expires = before.expireAtEpochMs();
+        final var discovery = new TargetExpiryDiscoveryStore(backend, scope);
+        final var proof = expiryClock(expires, 2);
+        final long sequence = store.latestSequenceNumber();
+        assertTrue(discovery
+                .discover(importBudget(), null, expiryClock(expires - 1, 1), check::guard)
+                .candidate()
+                .isEmpty());
+        final var candidate = discovery
+                .discover(importBudget(), null, proof, check::guard)
+                .candidate()
+                .orElseThrow();
+        assertEquals(locator, candidate.locator());
+        assertEquals(expires, candidate.expireAtEpochMs());
+        assertEquals(sequence, store.latestSequenceNumber());
+        final var frontier = (KafkaSourcePosition) store.appliedShardLogPosition();
+        final var at = new KafkaSourcePosition(
+                scope.shard(),
+                frontier.authenticatedClusterId(),
+                frontier.nativeTopicUuid(),
+                frontier.offset() + 1,
+                frontier.leaderEpoch(),
+                proof.latestEpochMs());
+        SourceReplaySuccessor.strictKafka().validate(frontier, at);
+        final long retryUntil = at.brokerPersistenceTimeEpochMs() + 10_000;
+        final var body = new TargetExpireGenerationBody(
+                scope.shard(), retryUntil, id, locator.generation(), candidate.expireAtEpochMs(), proof);
+        final Runnable current = () -> {
+            guard.run();
+            assertTrue(lease.validAt(at.brokerPersistenceTimeEpochMs()));
+        };
+        current.run();
+        final var author = AuthorIdentity.owner(
+                claim.owner().deploymentId(),
+                claim.owner().workerRunId(),
+                lease.ownerEpoch(),
+                Bytes.sha256(lease.leaseToken()));
+        final var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        final var mutation = SystemMutation.signed(
+                scope.shard(),
+                SystemMutationType.EXPIRE_GENERATION,
+                retryUntil,
+                body.logicalOperationIdentity(),
+                body.canonicalBytes(),
+                author.canonicalBytes(),
+                1,
+                keys.getPrivate());
+        final var replay = new TargetSystemReplayStore(backend, scope, plan.newLineage(), 16, 1);
+        final var budget = importBudget();
+        current.run();
+        assertTrue(replay.prepareIfPresent(budget, mutation, at).isEmpty());
+        final var expiry = new TargetExpireGenerationStore(backend, scope, plan.newLineage(), 16, 1);
+        final var prepared = expiry.prepareFirst(budget, mutation, at, (actual, writer, image, position) -> {
+            assertEquals(1, image.signingKeyVersion());
+            assertEquals(scope, actual);
+            assertArrayEquals(author.canonicalBytes(), writer.canonicalBytes());
+            assertArrayEquals(mutation.encodeFrame(), image.encodeFrame());
+            assertEquals(at, position);
+            return new TargetExpireGenerationVerifier.Authorization(
+                    keys.getPublic(),
+                    1,
+                    (s, w, p, e) -> s.equals(scope)
+                            && Arrays.equals(w.canonicalBytes(), author.canonicalBytes())
+                            && p.equals(at)
+                            && proof.equals(e));
+        });
+        final var result = expiry.commit(prepared, (metadata, actual, write) -> {
+            current.run();
+            return check.guard(metadata, actual);
+        });
+        assertEquals(ApplyStatus.APPLIED, result.applyStatus());
+        assertEquals(StableCode.OK, result.stableCode());
+        final var applied = TargetMigrationTargetApplied.read(
+                copy, store, plan, new SourceReplayMutation(mutation, at, null, null), importBudget(), current);
+        assertArrayEquals(
+                result.encode(), applied.outcome().systemMutationResult().encode());
+        old.applyMigrationTargetPosition(applied);
+        assertEquals(at, copy.store().appliedShardLogPosition());
+        assertEquals(store.shardMutationSequence(), copy.store().shardMutationSequence());
+        final long settled = store.latestSequenceNumber();
+        assertArrayEquals(
+                result.encode(),
+                replay.commit(
+                                replay.prepareIfPresent(importBudget(), mutation, at)
+                                        .orElseThrow(),
+                                check.commits(),
+                                check::guard)
+                        .encode());
+        final var ledger =
+                backend.guardedRead(importBudget(), reader -> reader.auditLedger(PreparedImport.LEDGER), check::guard);
+        final var after = ledger.messageState(id);
+        assertEquals(before.stateVersion() + 1, after.stateVersion());
+        assertEquals(before.runtime().runtimeRevision() + 1, after.runtime().runtimeRevision());
+        assertEquals(GenerationAggregateState.EXPIRED, after.runtime().aggregateState());
+        assertEquals(CurrentSendWorkKind.NONE, after.runtime().currentWorkKind());
+        assertEquals(0, after.runtime().admissionsUsed());
+        assertTrue(ledger.admissions().isEmpty());
+        final var terminal = TargetTerminalGenerationRecord.decode(TargetValueEnvelope.decode(
+                        store.get(ColumnFamily.TERMINAL, TargetTerminalGenerationRecord.key(locator)),
+                        TargetTerminalGenerationRecord.VALUE_TYPE)
+                .payload());
+        assertEquals(StableCode.ALREADY_EXPIRED, terminal.terminalCode());
+        assertEquals(at, terminal.mutation().source());
+        assertEquals(after.runtime(), terminal.runtime());
+        assertNull(store.get(ColumnFamily.INFLIGHT, claim.key()));
+        assertNull(store.get(ColumnFamily.META, claim.chargeKey()));
+        assertNull(store.get(ColumnFamily.TIMELINE, new TargetExpiryRef(locator, expires).encodedKey()));
+        assertNull(store.get(ColumnFamily.TIMELINE, claim.work().ordinaryKey()));
+        assertNull(store.get(ColumnFamily.TIMELINE, claim.selected().key()));
+        final var queue = TargetQueueState.decode(TargetValueEnvelope.decode(
+                        store.get(ColumnFamily.META, TargetKeyCodec.state(locator.target())),
+                        TargetQueueState.VALUE_TYPE)
+                .payload());
+        assertNull(queue.domains().getFirst().ordinaryHead());
+        final var released = TargetOrderState.decodeForStore(
+                orderKey,
+                TargetValueEnvelope.decode(store.get(ColumnFamily.META, orderKey), TargetOrderState.VALUE_TYPE)
+                        .payload(),
+                scope.shard(),
+                queue);
+        assertNull(released.barrier());
+        assertNull(released.serviceableHead());
+        assertNull(released.lastAdmittedOrder());
+        assertEquals(order.orderingContract(), released.orderingContract());
+        assertEquals(order.controlVersion(), released.controlVersion());
+        final var retained = ledger.payloadOwner(id);
+        retained.requireQualifiedSummary();
+        assertEquals(0, retained.unresolvedCount());
+        assertEquals(TargetQuotaPayloadOwner.Phase.RETAINED, retained.phase());
+        assertEquals(check.held.pending.large().committedPayload(), retained.committedPayload());
+        assertEquals(TargetQuotaAccounting.retainedPayload(retained.length()), retained.payloadCharge());
+        assertEquals(check.ownerAtC.primaryIdentity(), retained.primaryIdentity());
+        terminal.requireOwner(retained);
+        final var reservation = check.reservationAtC;
+        reservation.requireOwner(retained);
+        for (var key : List.of(reservation.key(), reservation.lookupKey())) {
+            assertArrayEquals(
+                    reservation.canonicalBytes(),
+                    TargetValueEnvelope.decode(store.get(ColumnFamily.ID, key), TargetReservationRecord.VALUE_TYPE)
+                            .payload());
+        }
+        final var used = ledger.root().aggregate().usage().resources();
+        assertEquals(0, used.amount(CapacityDimension.INFLIGHT_MESSAGES));
+        assertEquals(0, used.amount(CapacityDimension.INFLIGHT_BYTES));
+        assertEquals(0, used.amount(CapacityDimension.ACTIVE_MESSAGES));
+        assertEquals(0, used.amount(CapacityDimension.PENDING_PAYLOAD_BYTES));
+        assertEquals(settled, store.latestSequenceNumber());
+        return ledger;
+    }
+
+    private static TrustedUtcIntervalEvidence expiryClock(long earliest, long sample) {
+        return new TrustedUtcIntervalEvidence(
+                earliest,
+                earliest + 1,
+                TrustedUtcIntervalEvidence.Source.CERTIFIED_HOST_CLOCK,
+                Bytes.utf8("migration-expiry-clock"),
+                1,
+                sample,
+                1,
+                Bytes.sha256(Bytes.u64beBits(earliest)),
+                0,
+                null);
     }
 
     private static Path payloadFile(PendingImage pending) throws java.io.IOException {
@@ -1624,6 +1835,18 @@ class LegacyCheckpointImageInspectorTest {
                     expected.root().aggregate().canonicalBytes(),
                     after.root().aggregate().canonicalBytes());
             final var id = check.held.pending.command().delayMessageId();
+            assertArrayEquals(
+                    expected.messageState(id).primaryDigest(),
+                    after.messageState(id).primaryDigest());
+            assertEquals(expected.admissions().size(), after.admissions().size());
+            for (var terminal : expected.terminalGenerations()) {
+                assertArrayEquals(
+                        terminal.canonicalBytes(),
+                        TargetValueEnvelope.decode(
+                                        store.get(ColumnFamily.TERMINAL, terminal.key()),
+                                        TargetTerminalGenerationRecord.VALUE_TYPE)
+                                .payload());
+            }
             assertArrayEquals(
                     expected.payloadOwner(id).canonicalBytes(),
                     after.payloadOwner(id).canonicalBytes());

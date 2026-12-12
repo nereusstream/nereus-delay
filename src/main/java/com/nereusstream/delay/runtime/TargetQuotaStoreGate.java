@@ -50,6 +50,7 @@ public final class TargetQuotaStoreGate {
     abstract static sealed class ImportedWork
             permits TargetCommandStore.ImportedCancellation,
                     TargetClaimStore.ImportedClaim,
+                    TargetExpireGenerationStore.ImportedExpiry,
                     TargetPublishAdmissionStore.ImportedAdmission,
                     TargetPublishOutcomeStore.ImportedOutcome {
         private final TargetStoreBackend.Reader original;

@@ -6,6 +6,7 @@ import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
 import com.nereusstream.delay.protocol.TargetExpireGenerationBody;
+import com.nereusstream.delay.protocol.TargetMigrationRoot;
 import com.nereusstream.delay.protocol.TargetQueueState;
 import com.nereusstream.delay.protocol.TargetQuotaClaimCharge;
 import com.nereusstream.delay.protocol.TargetQuotaIdentity;
@@ -43,12 +44,24 @@ public final class TargetExpireGenerationStore {
         }
     }
 
+    static final class ImportedExpiry extends TargetQuotaStoreGate.ImportedWork {
+        private ImportedExpiry(
+                TargetStoreBackend.Reader reader,
+                TargetMigrationRoot root,
+                TargetQuotaIncarnation payer,
+                TargetQuotaMutation stamp) {
+            super(reader, root.owner(), payer, stamp, TargetQuotaGrantGate.Operation.TERMINAL);
+            stamp.requireAfter(root.activatedAt());
+        }
+    }
+
     private record Transition(
             TargetMessageRecord before,
             TargetMessageRecord after,
             StableCode resultCode,
             List<TargetMessageStore.OrderTransition> orders,
-            List<TargetStoreBackend.Edit> edits) {
+            List<TargetStoreBackend.Edit> edits,
+            ImportedExpiry imported) {
         private Transition {
             orders = List.copyOf(orders);
             edits = List.copyOf(edits);
@@ -114,7 +127,7 @@ public final class TargetExpireGenerationStore {
             throw new IllegalArgumentException("Target expiry source/operation mismatch");
         }
         final var result = new SystemMutationResult[1];
-        final var terminalized = new boolean[1];
+        final var terminalized = new Transition[1];
         final var digest = Bytes.sha256(mutation.canonicalEnvelope());
         final var plainAccounting =
                 new TargetSourceAccounting(scope, lineage, source, digest, maximumCounters, 1, maximumDomains);
@@ -155,7 +168,9 @@ public final class TargetExpireGenerationStore {
                         orderTransitions = List.of();
                     } else {
                         final Transition transition = expire(reader, decision.body(), stamp, legacyPrefix);
-                        terminalized[0] = transition.changed();
+                        if (transition.changed()) {
+                            terminalized[0] = transition;
+                        }
                         outcome = SystemMutationResult.from(
                                 mutation, ApplyStatus.APPLIED, transition.resultCode(), source.canonicalBytes());
                         messageTransitions = transition.changed()
@@ -198,8 +213,13 @@ public final class TargetExpireGenerationStore {
                 },
                 (reader, business) -> {
                     final var mutationPlan = accounting.assemble(reader, business);
-                    if (terminalized[0]) {
-                        grants.check(reader, mutationPlan, TargetQuotaGrantGate.Operation.TERMINAL, null);
+                    if (terminalized[0] != null) {
+                        grants.check(
+                                reader,
+                                mutationPlan,
+                                TargetQuotaGrantGate.Operation.TERMINAL,
+                                null,
+                                terminalized[0].imported());
                     }
                     return mutationPlan;
                 });
@@ -254,7 +274,6 @@ public final class TargetExpireGenerationStore {
                 scope.tenantScope());
         payloadOwner.requireMessagePayload(before);
         final var owner = descriptor(reader, payloadOwner.primaryIdentity());
-        owner.requirePayloadOwner(payloadOwner);
         payloadOwner.mutation().requireAtOrBefore(reader.aggregate().mutation());
         final byte[] bindingKey =
                 TargetKeyCodec.scheduleBinding(before.locator().scheduleBindingDigest());
@@ -267,6 +286,17 @@ public final class TargetExpireGenerationStore {
         payloadOwner.requireInitialBinding(binding);
         binding.requireLocator(before.locator());
         binding.requireMessageSource(before.scheduleSource());
+        final var migration = binding.imported()
+                ? TargetMembershipStoreAuthority.requireImportedBinding(reader, scope, lineage, binding, owner)
+                : null;
+        // Only the initial C projection uses the plan digest instead of the original allocation digest.
+        if (migration != null
+                && binding.schemaVersion() == 2
+                && payloadOwner.mutation().sequence() == owner.allocation().sequence()) {
+            owner.requireImportedPayloadOwner(payloadOwner, binding, migration.plan());
+        } else {
+            owner.requirePayloadOwner(payloadOwner);
+        }
         final byte[] queueKey = TargetKeyCodec.state(before.locator().target());
         final var queue = TargetQueueState.decode(
                 TargetValueEnvelope.decode(required(reader, ColumnFamily.META, queueKey), TargetQueueState.VALUE_TYPE)
@@ -352,7 +382,13 @@ public final class TargetExpireGenerationStore {
             edits.add(reader.replace(ColumnFamily.INFLIGHT, claim.key(), TargetClaimRecord.VALUE_TYPE, null));
             edits.add(reader.replace(ColumnFamily.META, claim.chargeKey(), TargetQuotaClaimCharge.VALUE_TYPE, null));
         }
-        return new Transition(before, after, StableCode.OK, releaseOrder(reader, before), edits);
+        return new Transition(
+                before,
+                after,
+                StableCode.OK,
+                releaseOrder(reader, before),
+                edits,
+                migration == null ? null : new ImportedExpiry(reader, migration, owner, stamp));
     }
 
     private List<TargetMessageStore.OrderTransition> releaseOrder(
@@ -453,6 +489,6 @@ public final class TargetExpireGenerationStore {
     }
 
     private static Transition unchanged(final StableCode code) {
-        return new Transition(null, null, code, List.of(), List.of());
+        return new Transition(null, null, code, List.of(), List.of(), null);
     }
 }
