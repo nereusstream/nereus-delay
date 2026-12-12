@@ -9,6 +9,8 @@ import com.nereusstream.delay.adapter.KafkaTargetResource;
 import com.nereusstream.delay.adapter.PinnedKafkaDestinationAdapter;
 import com.nereusstream.delay.adapter.TargetOrdinaryPublishRequest;
 import com.nereusstream.delay.ownership.ShardLogMutationAppender;
+import com.nereusstream.delay.ownership.SourceReplayEntry;
+import com.nereusstream.delay.ownership.TargetSdkArtifactIdentity;
 import com.nereusstream.delay.protocol.BrokerResourceIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalProtobuf;
@@ -25,6 +27,8 @@ import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.TargetKafkaReceiptMapping;
 import com.nereusstream.delay.protocol.TargetKafkaReceiptWire;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -40,6 +44,7 @@ import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerResourceGuard;
 import org.apache.kafka.clients.consumer.GuardedConsumer;
+import org.apache.kafka.clients.producer.GuardedProducer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -188,6 +193,26 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
 
     public void closeSourceWriter() {
         closeWriter(sourceProducer, mutations);
+    }
+
+    public static void requireSourceSdk(Path configuredJar) throws java.io.IOException {
+        final var loaded = KafkaClientArtifactTargetReceiptReader.requireSdkIdentity();
+        assertArrayEquals(Bytes.sha256(Files.readAllBytes(configuredJar)), loaded);
+        TargetSdkArtifactIdentity.requireExact(GuardedProducer.class, loaded);
+        System.out.println("Guarded K1 source " + KafkaClientArtifactTargetReceiptReader.REQUIRED_K1_SOURCE_COMMIT
+                + " SDK SHA-256 " + Bytes.hex(loaded));
+    }
+
+    /** A fresh read-committed Fetch after the writer's native exit, bounded by the original exclusive cut. */
+    public SourceReplayEntry fetchSourceAfterWriterExit(long offset, long exclusiveCut) throws Exception {
+        if (closeStarted || !sourceProducer.guardedResourcesTerminated()) {
+            throw new IllegalStateException("cold Source replay requires an open fixture and a terminated writer");
+        }
+        final var observed = readGuarded(sourceTopic, sourceId, shard.partition(), offset);
+        assertEquals(exclusiveCut, observed.lastStableOffset());
+        final var record = observed.record();
+        return KafkaClientArtifactSourceRecordDecoder.decodeTarget(
+                record.value(), shard, sourcePosition(record), null, null);
     }
 
     private static void closeWriter(
