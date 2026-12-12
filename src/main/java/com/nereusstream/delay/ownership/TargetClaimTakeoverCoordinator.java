@@ -28,6 +28,7 @@ final class TargetClaimTakeoverCoordinator {
     private final byte[] storeIncarnation;
     private final OxiaOwnerLeaseStore leases;
     private final Runnable protection;
+    private final Runnable localProtection;
     private final PulsarAttemptJournal journal;
     private final Runnable journalProtection;
     private final TargetRecoveryOutcomeHistory outcomeHistory;
@@ -50,6 +51,7 @@ final class TargetClaimTakeoverCoordinator {
             OwnerLease lease,
             OxiaOwnerLeaseStore leases,
             Runnable protection,
+            Runnable localProtection,
             PulsarAttemptJournal journal,
             Runnable journalProtection,
             TargetRecoveryOutcomeHistory outcomeHistory,
@@ -65,6 +67,7 @@ final class TargetClaimTakeoverCoordinator {
         this.lease = Objects.requireNonNull(lease, "lease");
         this.leases = Objects.requireNonNull(leases, "leases");
         this.protection = Objects.requireNonNull(protection, "Source/fencing/lineage protection");
+        this.localProtection = localProtection;
         this.journal = journal;
         this.journalProtection = journalProtection;
         this.outcomeHistory = outcomeHistory;
@@ -73,9 +76,12 @@ final class TargetClaimTakeoverCoordinator {
         this.limits = Objects.requireNonNull(limits, "limits");
         this.clock = Objects.requireNonNull(clock, "clock");
         initial.backend().requireStore(store);
+        requireExternal();
         store.withReadView(initial.view(), () -> null);
         expectedNativeSequence = initial.backend()
                 .guardedRead(readBudget(), reader -> reader.nativeSequence(), (metadata, scope) -> heldGuard());
+        requireExternal();
+        store.withReadView(initial.view(), () -> null);
         final TargetQuotaDelta.LocalClaimAuthority quota = (kind, delta) -> {
             if (kind != TargetQuotaDelta.LocalClaimKind.REVOKE) {
                 throw new IllegalStateException("takeover authority cannot create Claims");
@@ -101,7 +107,7 @@ final class TargetClaimTakeoverCoordinator {
                     if (store.latestSequenceNumber() != expectedNativeSequence) {
                         throw new IllegalStateException("takeover range end changed its protected Store cut");
                     }
-                    completed = after == null
+                    final var audited = after == null
                             ? store.withReadView(initial.view(), () -> initial)
                             : TargetStoreBootstrap.reopenForRecovery(
                                     store,
@@ -112,8 +118,15 @@ final class TargetClaimTakeoverCoordinator {
                                     ledgerLimits,
                                     TargetRecoveryOutcomeHistory.forAudit(outcomeHistory, store, assignment, lease));
                     requireExternal();
+                    completed = store.withReadView(audited.view(), () -> {
+                        requireHeld();
+                        return audited;
+                    });
                     return true;
                 }
+            }
+            if (localProtection == null) {
+                throw new IllegalStateException("takeover revoke lacks the original local Source protection");
             }
             if (owner == null
                     || owner.ownerEpoch() != lease.ownerEpoch()
@@ -145,6 +158,9 @@ final class TargetClaimTakeoverCoordinator {
                     owner,
                     initial.root().recoveryLineage(),
                     Bytes.concat(assignment.canonicalBytes(), Bytes.utf8(lease.ownerId()), lease.sessionIdentity()));
+            // Recheck the complete Source/Catalog/lease after the Journal observation. The
+            // observation itself is revalidated under the commit lock by its local revision.
+            requireExternal();
             synchronized (store) {
                 requireHeld();
                 if (store.latestSequenceNumber() != expectedNativeSequence) {
@@ -206,6 +222,7 @@ final class TargetClaimTakeoverCoordinator {
                 after = claim.key();
                 pending = null;
             }
+            requireExternal();
             return false;
         } catch (ReadIncompleteException incomplete) {
             return false;
@@ -234,11 +251,15 @@ final class TargetClaimTakeoverCoordinator {
 
     /** Called under Store monitors; the held providers must expose current fencing snapshots without I/O. */
     private void requireHeld() {
-        protection.run();
+        if (localProtection != null) {
+            localProtection.run();
+        }
         if (journalProtection != null) {
             journalProtection.run();
         }
-        if (store.runtimeMetadata().lastOpenedOwnerEpoch() != lease.ownerEpoch()
+        if (store.nativeExposureFenceRaised()
+                || lease.state() != ShardLifecycleState.ACTIVE_FOR_COMMANDS
+                || store.runtimeMetadata().lastOpenedOwnerEpoch() != lease.ownerEpoch()
                 || !Arrays.equals(lease.sourceAssignmentId(), assignment.assignmentId())
                 || lease.sourceAssignmentEpoch() != assignment.assignmentEpoch()
                 || !assignment.activationBarrier().reachedBy(store.appliedShardLogPosition())

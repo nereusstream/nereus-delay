@@ -1257,7 +1257,8 @@ public final class TargetOwnerRecoveryCoordinator {
                     recoveryOwner,
                     lease,
                     authorities.leases(),
-                    protection,
+                    this::requireCatalog,
+                    takeoverLocalProtection(),
                     recoveryJournal,
                     recoveryJournalProtection,
                     outcomeHistory,
@@ -1273,6 +1274,26 @@ public final class TargetOwnerRecoveryCoordinator {
         completedRoot = claimTakeover.completedRoot();
         finishReplay(true);
         return true;
+    }
+
+    private Runnable takeoverLocalProtection() {
+        final var local = localRecoveryProtection;
+        if (local == null) {
+            if (replayTailReader != null || boundReader != null) {
+                throw new IllegalStateException("configured takeover lost its retained local reader protection");
+            }
+            // The independent no-reader path can still prove an empty range, never a revocation.
+            return null;
+        }
+        if (local.reader != replayTailReader
+                || local.input != sloRecoveryInput
+                || boundReader != null && local.reader != boundReader) {
+            throw new IllegalStateException("Claim takeover changed its original recovery reader or hold");
+        }
+        return () -> {
+            local.requireBinding(store, initial.root().scope(), initial.root().recoveryLineage(), assignment, lease);
+            local.requireCurrent();
+        };
     }
 
     private void finishReplay(boolean active) {

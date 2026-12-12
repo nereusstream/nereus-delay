@@ -380,6 +380,18 @@ public final class TargetBaselinePulsarBroker implements AutoCloseable {
         throw new IllegalStateException("original P1 Target topic creation did not converge");
     }
 
+    /** No destination adapter or business producer is opened for an unadmitted Claim. */
+    public void requireUnpublished() throws Exception {
+        requireOpen();
+        requireTopicProperties();
+        org.junit.jupiter.api.Assertions.assertNull(producerName);
+        final var response = request(adminPath + "/stats", "GET", "");
+        requireStatus(response, "read business topic counters");
+        final var stats = JsonParser.parseString(response.body()).getAsJsonObject();
+        assertEquals(0L, stats.get("msgInCounter").getAsLong());
+        assertEquals(0, stats.getAsJsonArray("publishers").size());
+    }
+
     private void requireTopicProperties() throws Exception {
         final var response = request(adminPath + "/properties", "GET", "");
         if (response.statusCode() != 200) {

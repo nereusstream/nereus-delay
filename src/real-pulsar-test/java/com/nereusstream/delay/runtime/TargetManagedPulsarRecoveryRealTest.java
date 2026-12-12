@@ -92,16 +92,29 @@ class TargetManagedPulsarRecoveryRealTest {
     @Test
     @Tag("real-service")
     void successorResolvesUnknownFromReopenedPublishedJournal() throws Exception {
-        successor(false);
+        successor(Scenario.SETTLEMENT);
     }
 
     @Test
     @Tag("real-service")
     void collectsSettledCheckpointHistoryFromActualSourceCut() throws Exception {
-        successor(true);
+        successor(Scenario.HISTORY);
     }
 
-    private void successor(boolean historyOnly) throws Exception {
+    @Test
+    @Tag("real-service")
+    void recoversClaimBeforeAdmissionFromProtectedJournal() throws Exception {
+        successor(Scenario.CLAIM);
+    }
+
+    private enum Scenario {
+        SETTLEMENT,
+        HISTORY,
+        CLAIM
+    }
+
+    private void successor(Scenario scenario) throws Exception {
+        final boolean historyOnly = scenario == Scenario.HISTORY;
         TargetBaselinePublicationRealKafkaTest.requireSdk();
         TargetBaselinePulsarPublicationRealTest.requirePulsarSdk();
         final String endpoint = System.getenv("NEREUS_DELAY_OXIA_ENDPOINT");
@@ -131,6 +144,11 @@ class TargetManagedPulsarRecoveryRealTest {
             final var capability = TargetManagedPulsarCompletionRealTest.managedCapability(
                     journal.brokerResource(), journal.resource().partition(), artifacts);
             journal.configureResolutionRetention(capability.minimumEvidenceRetentionMs());
+            if (scenario == Scenario.CLAIM) {
+                ManagedClaimTakeover.verify(
+                        config, source, target, journal, artifacts, capability, endpoint, namespace, prefix);
+                return;
+            }
             final FirstOwner originalHistory;
             try (var original = connect(endpoint, namespace, "managed-original", prefix)) {
                 originalHistory = publishAndExit(
@@ -249,18 +267,16 @@ class TargetManagedPulsarRecoveryRealTest {
 
     private record FirstOwner(Abandoned attempt, TargetBaselinePublicationFixture history) {}
 
-    private static FirstOwner publishAndExit(
+    static TargetBaselinePublicationFixture openOriginal(
             ShardStoreConfig config,
             TargetBaselineKafkaBroker source,
             TargetBaselinePulsarBroker target,
-            TargetManagedPulsarJournal journal,
             ArtifactGenerationSet artifacts,
             com.nereusstream.delay.protocol.DeliveryCapabilitySemantic capability,
             OxiaOwnerLeaseStore leases,
             byte[] session,
-            AtomicInteger sends)
+            AtomicReference<OwnerLease> active)
             throws Exception {
-        final var active = new AtomicReference<OwnerLease>();
         final var sourceInputs = new TargetBaselinePublicationFixture.Source() {
             @Override
             public KafkaSourcePosition append(SystemMutation mutation) throws Exception {
@@ -279,25 +295,40 @@ class TargetManagedPulsarRecoveryRealTest {
                 return source.append(command);
             }
         };
+        return TargetBaselinePublicationFixture.open(
+                config.rootPath(),
+                target.target(),
+                artifacts,
+                sourceInputs,
+                capability,
+                null,
+                (store, root, image, at) -> {
+                    final var barrier = source.requireOriginalAndCaptureBarrier(image, at);
+                    final var assignment = new SourceAssignment(at.shardId(), bytes(32, 0xa7), 1, barrier);
+                    final var acquiring = leases.acquire(
+                                    assignment, "managed-original", session, System.currentTimeMillis(), 120_000)
+                            .orElseThrow();
+                    active.set(TargetWorkerOwnerActivation.activate(
+                            root, store, assignment, acquiring, leases, System::currentTimeMillis));
+                    return identity(active.get(), 0xbc);
+                },
+                null);
+    }
+
+    private static FirstOwner publishAndExit(
+            ShardStoreConfig config,
+            TargetBaselineKafkaBroker source,
+            TargetBaselinePulsarBroker target,
+            TargetManagedPulsarJournal journal,
+            ArtifactGenerationSet artifacts,
+            com.nereusstream.delay.protocol.DeliveryCapabilitySemantic capability,
+            OxiaOwnerLeaseStore leases,
+            byte[] session,
+            AtomicInteger sends)
+            throws Exception {
+        final var active = new AtomicReference<OwnerLease>();
         try {
-            try (var state = TargetBaselinePublicationFixture.open(
-                    config.rootPath(),
-                    target.target(),
-                    artifacts,
-                    sourceInputs,
-                    capability,
-                    null,
-                    (store, root, image, at) -> {
-                        final var barrier = source.requireOriginalAndCaptureBarrier(image, at);
-                        final var assignment = new SourceAssignment(at.shardId(), bytes(32, 0xa7), 1, barrier);
-                        final var acquiring = leases.acquire(
-                                        assignment, "managed-original", session, System.currentTimeMillis(), 120_000)
-                                .orElseThrow();
-                        active.set(TargetWorkerOwnerActivation.activate(
-                                root, store, assignment, acquiring, leases, System::currentTimeMillis));
-                        return identity(active.get(), 0xbc);
-                    },
-                    null)) {
+            try (var state = openOriginal(config, source, target, artifacts, capability, leases, session, active)) {
                 final var mapping = TargetManagedPulsarCompletionRealTest.publishBeforeHandoff(
                         state, source, target, journal, artifacts, new AtomicInteger(), sends, false);
                 assertEquals(
