@@ -30,6 +30,17 @@ public sealed interface TargetMigrationSourceOpening
     TargetWorkerSourceStartup.FrameDecodeLoan acquireFrameDecode(
             SourcePosition actual, long bytes, Long generation, byte[] guardAttestation);
 
+    /** Only a replaying opening may borrow against its selected independent reader. */
+    default TargetWorkerSourceStartup.FrameDecodeLoan acquireRecoveryFrameDecode(
+            TargetWorkerRecoverySource reader,
+            Object delivery,
+            SourcePosition actual,
+            long bytes,
+            long generation,
+            byte[] attestation) {
+        throw new IllegalStateException("migration opening has no selected replay reader");
+    }
+
     TargetWorkerSourceRuntimeFactory.SourceFrameContract sourceFrames();
 
     TargetDestinationSdkBudget sdkBudget();

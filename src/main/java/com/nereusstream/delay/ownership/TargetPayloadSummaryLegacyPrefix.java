@@ -152,9 +152,9 @@ public final class TargetPayloadSummaryLegacyPrefix implements CheckpointInputFu
     private long turns;
     private TargetWorkerRecoverySource originalReader;
     private TargetWorkerRecoverySource replayReader;
-    private SourceReplayCursor<SourceReplayEntry> captureCursor;
+    private PrefixDelivery captureDelivery;
     private SourceReplaySuccessor captureSuccessor;
-    private SourcePosition delivered, r;
+    private SourcePosition r;
     private QualifiedSource source;
     private boolean tailCaptured, stopping, closed;
     private Throwable failure;
@@ -185,7 +185,6 @@ public final class TargetPayloadSummaryLegacyPrefix implements CheckpointInputFu
             throw new IllegalArgumentException("prefix changed its original Process-reserved limits");
         }
         c = Objects.requireNonNull(store.appliedShardLogPosition());
-        delivered = c;
         originalOwner = opening.ownerLease();
         budget = carried == null
                 ? new BoundedReadBudget(
@@ -265,7 +264,7 @@ public final class TargetPayloadSummaryLegacyPrefix implements CheckpointInputFu
                     opening.graph().resources());
             reader.requireReaderBinding(opening.assignment(), c);
             originalReader = reader;
-            captureCursor = reader.replayCursor();
+            captureDelivery = new PrefixDelivery(reader, c, budget);
             captureSuccessor = reader.successorAfter(c);
         } else if (originalReader != reader) {
             throw new IllegalStateException("prefix changed its actual captured SDK reader");
@@ -279,16 +278,8 @@ public final class TargetPayloadSummaryLegacyPrefix implements CheckpointInputFu
                 reader.captureReplayTail();
                 tailCaptured = true;
             }
-            if (captureCursor.hasNext()) {
-                final var entry = captureCursor.next();
-                reader.requireReaderEntry(entry, opening.assignment(), c);
-                captureSuccessor.validate(delivered, entry.position());
-                final byte[] raw = frame(entry);
-                if (!budget.tryCharge(entry.position().canonicalBytes().length, raw.length)) {
-                    throw new IllegalStateException(
-                            "captured old prefix exceeds its original cumulative frame/read budget");
-                }
-                delivered = entry.position();
+            if (captureDelivery.cursor.hasNext()) {
+                captureDelivery.captureOne(opening.assignment(), captureSuccessor);
             } else {
                 final var through = reader.capturedTailReadThrough();
                 if (through.isEmpty()) {
@@ -298,7 +289,7 @@ public final class TargetPayloadSummaryLegacyPrefix implements CheckpointInputFu
                     return;
                 }
                 final var actual = through.orElseThrow();
-                if (!same(actual, delivered)) {
+                if (!same(actual, captureDelivery.delivered())) {
                     throw new SourceReplayGapException("captured prefix lost the exact native final Source frame");
                 }
                 hold.requireRange(opening, c, actual);
@@ -593,8 +584,8 @@ public final class TargetPayloadSummaryLegacyPrefix implements CheckpointInputFu
 
     private void requireExpected(SourceReplayEntry entry) {
         if (source == null
-                || source.current == null
-                || !SourceApplyCoordinator.sameEntry(source.current, entry)
+                || source.delivery.current == null
+                || !SourceApplyCoordinator.sameEntry(source.delivery.current, entry)
                 || entry.position().compareTo(c) <= 0
                 || entry.position().compareTo(r) > 0) {
             throw new TargetSourceAuthorityPreparation.InputUnavailable(
@@ -859,10 +850,79 @@ public final class TargetPayloadSummaryLegacyPrefix implements CheckpointInputFu
         }
     }
 
+    /** One decoded frame remains charged and owned by the native cursor until its release succeeds. */
+    static final class PrefixDelivery {
+        private final TargetWorkerRecoverySource reader;
+        private final SourceReplayCursor<SourceReplayEntry> cursor;
+        private final SourcePosition start;
+        private final BoundedReadBudget budget;
+        private SourcePosition delivered;
+        private SourceReplayEntry current;
+
+        PrefixDelivery(TargetWorkerRecoverySource reader, SourcePosition start, BoundedReadBudget budget) {
+            this.reader = reader;
+            this.cursor = reader.replayCursor();
+            cursor.requireLocalReader(reader);
+            this.start = start;
+            this.delivered = start;
+            this.budget = budget;
+        }
+
+        SourcePosition delivered() {
+            return delivered;
+        }
+
+        void captureOne(SourceAssignment assignment, SourceReplaySuccessor successor) {
+            final var entry = peek(assignment, Objects.requireNonNull(successor));
+            try {
+                consume(entry);
+            } catch (TargetWorkerSourceStartup.FrameCapacityUnavailable pending) {
+                // Only this already charged frame's release may yield to the next bounded capture turn.
+                if (cursor.peek() != entry) {
+                    throw pending;
+                }
+            }
+        }
+
+        SourceReplayEntry peek(SourceAssignment assignment, SourceReplaySuccessor captureSuccessor) {
+            final var entry = cursor.peek();
+            if (current != null) {
+                if (entry != current) {
+                    throw new IllegalStateException("prefix changed its retained decoded frame");
+                }
+                // Once release has started the original frame can only finish cleanup.
+                return current;
+            }
+            reader.requireReaderEntry(entry, assignment, start);
+            if (captureSuccessor != null) {
+                captureSuccessor.validate(delivered, entry.position());
+            }
+            if (!budget.tryCharge(entry.position().canonicalBytes().length, frame(entry).length)) {
+                throw new IllegalStateException("old prefix exhausted its original cumulative frame/read budget");
+            }
+            current = entry;
+            return entry;
+        }
+
+        void releaseDecoded(SourceReplayEntry entry) {
+            if (current == null || current != entry || cursor.peek() != entry) {
+                throw new IllegalStateException("prefix release changed its original decoded delivery");
+            }
+            consume(entry);
+        }
+
+        private void consume(SourceReplayEntry entry) {
+            if (cursor.next() != entry) {
+                throw new IllegalStateException("prefix consumed another native delivery");
+            }
+            delivered = entry.position();
+            current = null;
+        }
+    }
+
     /** The second real native reader supplies every delivery/successor; only the independently captured R limits it. */
     private final class QualifiedSource implements TargetWorkerRecoverySource {
-        private SourceReplayEntry current;
-        private SourcePosition deliveredCut = c;
+        private final PrefixDelivery delivery = new PrefixDelivery(replayReader, c, budget);
         private SourceReplayCursor<SourceReplayEntry> cursor;
 
         public void requireLocalCurrent() {
@@ -882,12 +942,12 @@ public final class TargetPayloadSummaryLegacyPrefix implements CheckpointInputFu
 
         public SourceReplayCursor<SourceReplayEntry> replayCursor() {
             if (cursor == null) {
-                final var actual = replayReader.replayCursor();
+                final var actual = delivery.cursor;
                 cursor = SourceReplayCursor.guarded(
                         new Iterator<>() {
                             public boolean hasNext() {
                                 requireLocal();
-                                if (same(deliveredCut, r)) {
+                                if (same(delivery.delivered(), r)) {
                                     return false;
                                 }
                                 if (!actual.hasNext()) {
@@ -905,21 +965,19 @@ public final class TargetPayloadSummaryLegacyPrefix implements CheckpointInputFu
                                 if (!hasNext()) {
                                     throw new NoSuchElementException();
                                 }
-                                current = actual.next();
-                                replayReader.requireReaderEntry(current, opening.assignment(), c);
-                                final var raw = frame(current);
-                                if (!budget.tryCharge(current.position().canonicalBytes().length, raw.length)) {
-                                    throw new IllegalStateException(
-                                            "second Source pass exhausted the original shared cumulative budget");
-                                }
-                                deliveredCut = current.position();
-                                return current;
+                                return delivery.peek(opening.assignment(), null);
                             }
                         },
                         TargetPayloadSummaryLegacyPrefix.this::requireLocal,
                         this);
             }
             return cursor;
+        }
+
+        @Override
+        public void releaseDecoded(SourceReplayEntry entry) {
+            requireLocal();
+            delivery.releaseDecoded(entry);
         }
 
         public SourceReplaySuccessor successorAfter(SourcePosition cut) {
@@ -938,12 +996,12 @@ public final class TargetPayloadSummaryLegacyPrefix implements CheckpointInputFu
 
         public boolean replayTailReached(SourcePosition actual) {
             requireLocal();
-            return same(deliveredCut, r) && actual.sameSourceIdentity(r) && actual.compareTo(r) >= 0;
+            return same(delivery.delivered(), r) && actual.sameSourceIdentity(r) && actual.compareTo(r) >= 0;
         }
 
         public Optional<SourcePosition> capturedTailReadThrough() {
             requireLocal();
-            return same(deliveredCut, r) ? Optional.of(r) : Optional.empty();
+            return same(delivery.delivered(), r) ? Optional.of(r) : Optional.empty();
         }
 
         public void requireReaderBinding(SourceAssignment assignment, SourcePosition cut) {
@@ -957,7 +1015,7 @@ public final class TargetPayloadSummaryLegacyPrefix implements CheckpointInputFu
         public void requireReaderEntry(SourceReplayEntry entry, SourceAssignment assignment, SourcePosition cut) {
             requireReaderBinding(assignment, cut);
             replayReader.requireReaderEntry(entry, assignment, cut);
-            if (current != entry) {
+            if (delivery.current != entry) {
                 throw new IllegalStateException("entry was not delivered by the second actual native reader");
             }
         }

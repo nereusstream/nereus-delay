@@ -2,6 +2,8 @@ package com.nereusstream.delay.ownership;
 
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.OwnerIdentity;
+import com.nereusstream.delay.protocol.PulsarActivationBarrier;
+import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.TargetQuotaScope;
 import com.nereusstream.delay.runtime.TargetStoreBootstrap;
 import com.nereusstream.delay.scheduler.WorkClassExecutionRegistry;
@@ -26,6 +28,28 @@ public final class TargetWorkerSourceRuntimeFactory {
         void requestRelease();
 
         boolean cleanupComplete();
+    }
+
+    /** Issued only by the owner of the positioned no-ACK reader. The delivery belongs to that reader alone. */
+    record RecoveryFrame(TargetWorkerRecoverySource reader, Object delivery, SourcePosition cut, Runnable retained) {
+        void requireCurrent(
+                SourceAssignment assignment, SourcePosition position, long bytes, Long generation, byte[] attestation) {
+            retained.run();
+            if (delivery == null
+                    || !(assignment.activationBarrier() instanceof PulsarActivationBarrier barrier)
+                    || generation == null
+                    || generation == 0
+                    || attestation == null
+                    || !Bytes.constantTimeEquals(barrier.resourceGuardAttestationDigest(), attestation)
+                    || !position.sameSourceIdentity(cut)
+                    || position.compareTo(cut) <= 0) {
+                throw new IllegalStateException("independent recovery frame changed its original guard or cut");
+            }
+            barrier.validatePosition(cut);
+            barrier.validatePosition(position);
+            reader.requireRecoveryFrame(delivery, assignment, cut, position, bytes, generation, attestation);
+            retained.run();
+        }
     }
 
     /** Complete retained-prefix and future-writer constraint, never minted from a configured number. */
@@ -198,8 +222,28 @@ public final class TargetWorkerSourceRuntimeFactory {
                 long bytes,
                 Long generation,
                 byte[] attestation) {
+            requireFrame(actual, bytes, generation, attestation, null);
+        }
+
+        void requireFrame(
+                SourcePosition actual, long bytes, Long generation, byte[] attestation, RecoveryFrame recovery) {
             requireLocalCurrent();
-            if (opening != null) {
+            if (recovery != null) {
+                if (opening != null) {
+                    opening.requireSource(actual);
+                } else {
+                    migrationOpening.requireSource(actual);
+                    if (actual.compareTo(migrationOpening.cut()) <= 0) {
+                        throw new IllegalArgumentException("migration frame predates its actual baseline");
+                    }
+                }
+                recovery.requireCurrent(
+                        opening != null ? opening.assignment() : migrationOpening.assignment(),
+                        actual,
+                        bytes,
+                        generation,
+                        attestation);
+            } else if (opening != null) {
                 opening.requireFrame(actual, generation, attestation);
             } else {
                 migrationOpening.requireFrame(actual, generation, attestation);
@@ -216,8 +260,9 @@ public final class TargetWorkerSourceRuntimeFactory {
                 long bytes,
                 Long generation,
                 byte[] attestation,
-                com.nereusstream.delay.runtime.TargetSourceOperationEnvelope.FrameDecodeBounds decode) {
-            requireFrame(actual, bytes, generation, attestation);
+                com.nereusstream.delay.runtime.TargetSourceOperationEnvelope.FrameDecodeBounds decode,
+                RecoveryFrame recovery) {
+            requireFrame(actual, bytes, generation, attestation, recovery);
             final var loan = Objects.requireNonNull(
                     opening != null
                             ? original.borrowFrameReadAndCodec(opening, actual, bytes, generation, attestation, decode)

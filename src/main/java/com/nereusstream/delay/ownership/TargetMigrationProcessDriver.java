@@ -84,8 +84,8 @@ public final class TargetMigrationProcessDriver {
     private TargetMigrationTransport transport;
     private java.util.function.Function<Opening, TargetMigrationTransport> transportFactory;
     private TargetMigrationControlWriter writer;
-    private TargetWorkerRecoverySource reader;
-    private SourcePosition readerCut;
+    private volatile TargetWorkerRecoverySource reader;
+    private volatile SourcePosition readerCut;
     private SourceReplayCursor<SourceReplayEntry> sourceCursor;
     private SourceReplaySuccessor sourceSuccessor;
     private ShardStore.LegacyCheckpointReplayCopy legacyCopy;
@@ -268,17 +268,21 @@ public final class TargetMigrationProcessDriver {
     }
 
     private TargetWorkerSourceStartup.FrameDecodeLoan acquireFrameDecode(
-            SourcePosition actual, long bytes, Long generation, byte[] attestation) {
+            SourcePosition actual,
+            long bytes,
+            Long generation,
+            byte[] attestation,
+            TargetWorkerSourceRuntimeFactory.RecoveryFrame recovery) {
         requireLocalCurrent();
         final var frames = sourceFrames;
         if (frames == null) {
             throw new TargetWorkerSourceStartup.FrameCapacityUnavailable(
                     "original migration Source frame qualification is not yet captured");
         }
-        frames.requireFrame(actual, bytes, generation, attestation);
+        frames.requireFrame(actual, bytes, generation, attestation, recovery);
         final var decode = com.nereusstream.delay.runtime.TargetSourceOperationEnvelope.frameDecode(bytes);
         return TargetWorkerSourceStartup.borrowFrameDecode(
-                frames, actual, bytes, generation, attestation, decode, () -> {}, frameDecodeLoans);
+                frames, recovery, actual, bytes, generation, attestation, decode, () -> {}, frameDecodeLoans);
     }
 
     TargetMigrationProcessDriver(
@@ -1900,7 +1904,27 @@ public final class TargetMigrationProcessDriver {
 
         public TargetWorkerSourceStartup.FrameDecodeLoan acquireFrameDecode(
                 SourcePosition actual, long bytes, Long generation, byte[] attestation) {
-            return driver.acquireFrameDecode(actual, bytes, generation, attestation);
+            return driver.acquireFrameDecode(actual, bytes, generation, attestation, null);
+        }
+
+        @Override
+        public TargetWorkerSourceStartup.FrameDecodeLoan acquireRecoveryFrameDecode(
+                TargetWorkerRecoverySource reader,
+                Object delivery,
+                SourcePosition actual,
+                long bytes,
+                long generation,
+                byte[] attestation) {
+            final var cut = Objects.requireNonNull(driver.readerCut, "original migration reader cut");
+            final var recovery = new TargetWorkerSourceRuntimeFactory.RecoveryFrame(reader, delivery, cut, () -> {
+                // A retired SUBSCRIBE proof may still be retained for the writer, but cannot decode for its successor.
+                if (driver.reader != reader
+                        || driver.readerCut != cut
+                        || driver.state != State.HISTORY && driver.state != State.REPLAY) {
+                    throw new IllegalStateException("migration delivery lost its selected replay reader");
+                }
+            });
+            return driver.acquireFrameDecode(actual, bytes, generation, attestation, recovery);
         }
 
         public TargetWorkerSourceRuntimeFactory.SourceFrameContract sourceFrames() {

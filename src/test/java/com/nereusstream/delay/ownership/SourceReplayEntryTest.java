@@ -1,9 +1,13 @@
 package com.nereusstream.delay.ownership;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalProtobuf;
+import com.nereusstream.delay.protocol.KafkaActivationBarrier;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.OrderingMode;
 import com.nereusstream.delay.protocol.PreparedCommand;
@@ -11,11 +15,16 @@ import com.nereusstream.delay.protocol.RouteIncarnation;
 import com.nereusstream.delay.protocol.ScheduleIntent;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
+import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
 import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
+import com.nereusstream.delay.scheduler.WorkClassExecutionRegistry;
+import com.nereusstream.delay.store.BoundedReadBudget;
+import com.nereusstream.delay.store.SharedRocksDbResources;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
@@ -47,6 +56,101 @@ class SourceReplayEntryTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> new SourceReplayMutation(mutation, kafkaPosition(positionShard), null, null));
+    }
+
+    @Test
+    void legacyPrefixRetainsTheExactDecodedDeliveryUntilReleaseWithoutChargingTwice() throws Exception {
+        final var shard = new ShardId(RouteIncarnation.random(), 0);
+        final var start = kafkaPosition(shard);
+        final var at = new KafkaSourcePosition(shard, "cluster", start.nativeTopicUuid(), 1, null, 1_001);
+        final var assignment = new SourceAssignment(
+                shard,
+                Bytes.sha256(Bytes.utf8("prefix")),
+                1,
+                new KafkaActivationBarrier(shard, "cluster", at.nativeTopicUuid(), 2));
+        final var mutation = timeFence(shard);
+        final long bytes = at.canonicalBytes().length + mutation.encodeFrame().length;
+        final var budget = new BoundedReadBudget(2, 2 * bytes, 1_000, () -> 0);
+
+        // Each independent cursor owns one entry. Its first release leaves the same native loan pending.
+        class Reader implements TargetWorkerRecoverySource {
+            final SourceReplayEntry entry = new SourceReplayMutation(mutation, at, null, null);
+            final SourceReplayCursor<SourceReplayEntry> cursor = SourceReplayCursor.guarded(
+                    List.of(entry).iterator(),
+                    () -> assignment.activationBarrier().validatePosition(at),
+                    this);
+            int releases;
+
+            public SourceReplayCursor<SourceReplayEntry> replayCursor() {
+                return cursor;
+            }
+
+            public void requireReaderEntry(SourceReplayEntry original, SourceAssignment expected, SourcePosition cut) {
+                assertSame(entry, original);
+                assertSame(assignment, expected);
+                assertSame(start, cut);
+                assertEquals(0, releases, "an exiting loan cannot authorize another read");
+            }
+
+            public void releaseDecoded(SourceReplayEntry actual) {
+                assertSame(entry, actual);
+                if (++releases == 1) {
+                    throw new TargetWorkerSourceStartup.FrameCapacityUnavailable("pending decode release");
+                }
+                assertEquals(2, releases);
+            }
+
+            public void requireStartup(
+                    SourceAssignment expected,
+                    long maximumFrameBytes,
+                    WorkClassExecutionRegistry classes,
+                    SharedRocksDbResources resources) {
+                throw new AssertionError();
+            }
+
+            public SourceReplaySuccessor successorAfter(SourcePosition position) {
+                assertSame(start, position);
+                return SourceReplaySuccessor.strictKafka();
+            }
+
+            public TargetOwnedBackendGroup backend() {
+                throw new AssertionError();
+            }
+
+            public boolean cleanupComplete() {
+                throw new AssertionError();
+            }
+
+            public void close() {
+                throw new AssertionError();
+            }
+        }
+        final var first = new Reader();
+        final var capture = new TargetPayloadSummaryLegacyPrefix.PrefixDelivery(first, start, budget);
+        final var successor = first.successorAfter(start);
+        capture.captureOne(assignment, successor);
+        assertSame(start, capture.delivered());
+        assertSame(first.entry, first.cursor.peek());
+        assertEquals(bytes, budget.chargedBytes());
+        capture.captureOne(assignment, successor);
+        assertSame(at, capture.delivered());
+        assertFalse(first.cursor.hasNext());
+        assertEquals(1, budget.actualRecords());
+
+        final var second = new Reader();
+        final var replay = new TargetPayloadSummaryLegacyPrefix.PrefixDelivery(second, start, budget);
+        final var seen = replay.peek(assignment, null);
+        assertSame(second.entry, seen);
+        assertThrows(IllegalStateException.class, () -> replay.releaseDecoded(first.entry));
+        assertEquals(0, second.releases);
+        assertThrows(TargetWorkerSourceStartup.FrameCapacityUnavailable.class, () -> replay.releaseDecoded(seen));
+        assertSame(start, replay.delivered());
+        assertSame(seen, replay.peek(assignment, null));
+        replay.releaseDecoded(seen);
+        assertSame(at, replay.delivered());
+        assertFalse(second.cursor.hasNext());
+        assertEquals(2, budget.actualRecords());
+        assertEquals(2 * bytes, budget.chargedBytes());
     }
 
     private static KafkaSourcePosition kafkaPosition(final ShardId shard) {

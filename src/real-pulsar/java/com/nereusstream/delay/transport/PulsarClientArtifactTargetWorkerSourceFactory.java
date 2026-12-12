@@ -446,6 +446,42 @@ public final class PulsarClientArtifactTargetWorkerSourceFactory {
         private com.nereusstream.delay.ownership.TargetWorkerSourceStartup.RecoveryInputsOpening recoveryInputs;
         private PulsarClientArtifactRecoverySourceCursor migrationHistoryReader;
         private PulsarClientArtifactRecoverySourceCursor payloadSummaryReader;
+        private SuccessorReplay successorReplay;
+
+        /** Only this Opening can link the actual second reader to its already positioned business consumer. */
+        final class SuccessorReplay {
+            private final PulsarClientArtifactRecoverySourceCursor reader;
+            private final ShardStore store = startup.store();
+            private final SourceAssignment assignment = startup.acceptedAssignment();
+            private final com.nereusstream.delay.protocol.OwnerIdentity owner = startup.currentPulsarOwnerIdentity();
+
+            private SuccessorReplay(PulsarClientArtifactRecoverySourceCursor actual) {
+                reader = actual;
+                reader.beginSuccessorReplay(startup, assignment, preparation.position());
+            }
+
+            PulsarRecoveryPrefix completed(
+                    PulsarClientArtifactSourceRecordConsumer source,
+                    com.nereusstream.delay.ownership.TargetWorkerSourceStartup original,
+                    com.nereusstream.delay.protocol.SourcePosition applied) {
+                if (failed
+                        || successorReplay != this
+                        || original != startup
+                        || source != preparedSource
+                        || store != startup.store()
+                        || !startup.activation().assignment().sameIdentity(assignment)
+                        || !Arrays.equals(
+                                owner.canonicalBytes(),
+                                startup.currentPulsarOwnerIdentity().canonicalBytes())
+                        || !Arrays.equals(
+                                applied.canonicalBytes(),
+                                store.appliedShardLogPosition().canonicalBytes())) {
+                    throw new IllegalStateException("successor replay changed its activated Store, Owner or Source");
+                }
+                return reader.consumedSuccessorReplay(applied);
+            }
+        }
+
         private boolean failed;
 
         private Opening(
@@ -764,7 +800,7 @@ public final class PulsarClientArtifactTargetWorkerSourceFactory {
                 if (preparedSource == null) {
                     try (var original = startup.beginPulsarConsumerOpening(preparation)) {
                         original.requireCurrent();
-                        consumer = PulsarClientArtifactSourceConsumerFactory.createVerifiedSource(
+                        consumer = PulsarClientArtifactSourceConsumerFactory.createVerifiedPreparedSource(
                                 group, receipt, guard, topic, subscription, time);
                         preparedSource = PulsarClientArtifactSourceRecordConsumer.prepareTarget(
                                 consumer, guard, preparation.assignment().shardId(), topic, timeout, preparation);
@@ -803,6 +839,9 @@ public final class PulsarClientArtifactTargetWorkerSourceFactory {
                             startup.currentPulsarOwnerIdentity(),
                             time,
                             clock);
+                    if (successorReplay != null) {
+                        preparedSource.bindSuccessorReplay(successorReplay);
+                    }
                     worker.bindActualSourceSuccessor(activation);
                     startup.admitWorker(worker);
                 }
@@ -881,6 +920,12 @@ public final class PulsarClientArtifactTargetWorkerSourceFactory {
                     actualReader.requireLocalCurrent();
                 };
                 fullProtection.run();
+                if (preparation != null) {
+                    if (preparedSource == null || successorReplay != null) {
+                        throw new IllegalStateException("P1 successor recovery changed its prepared Source");
+                    }
+                    successorReplay = new SuccessorReplay(actualNativeReader);
+                }
                 startup.startRecovery(actualReader, owner, journal, fullProtection, journalProtection);
                 payloadSummaryReader = null;
                 return true;

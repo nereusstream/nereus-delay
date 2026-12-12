@@ -73,6 +73,7 @@ public final class TargetOwnerRecoveryCoordinator {
     private SourcePosition boundReaderCut;
     private boolean deferForSourceReactivation;
     private boolean sourceReadyForReactivation;
+    private OwnerLease terminalLease;
     private Runnable releasedReaderProtection;
     private com.nereusstream.delay.scheduler.WorkClassTask lastSourceAction;
     private TargetWorkerRecoverySource replayTailReader;
@@ -675,11 +676,16 @@ public final class TargetOwnerRecoveryCoordinator {
         return true;
     }
 
-    synchronized OwnerLease sourcePreparationLease() {
-        if (!sourceReadyForReactivation()) {
-            throw new IllegalStateException("Source replay is not paused for reactivation");
+    /** Cleanup only. Fencing can stop the prefix wrapper before Startup closes its actual native reader. */
+    synchronized OwnerLease readerExitLease(TargetWorkerRecoverySource reader, OwnerRecoveryTurn turn) {
+        if (reader == null
+                || reader != replayTailReader
+                || turn.turnNumber() != turnNumber
+                || turn.complete() != complete
+                || releasedReaderProtection != null) {
+            throw new IllegalStateException("reader exit changed its original recovery turn");
         }
-        return lease;
+        return terminalLease;
     }
 
     /** Retained read protections only; the caller must separately hold the private frozen Owner/Store receipt. */
@@ -1183,6 +1189,9 @@ public final class TargetOwnerRecoveryCoordinator {
     }
 
     private boolean finish() {
+        if (lastSourceAction != null && workClasses.state(lastSourceAction).isPresent()) {
+            return false;
+        }
         if (requiredReplayCut != null) {
             final var actual = Objects.requireNonNull(store.appliedShardLogPosition());
             if (!actual.sameSourceIdentity(requiredReplayCut)
@@ -1201,10 +1210,7 @@ public final class TargetOwnerRecoveryCoordinator {
             beginReplay();
             requireCatalog();
             completedRoot = reopenAtCurrentCut();
-            requireLease(false);
-            if (replay != null) {
-                replay.fence();
-            }
+            finishReplay(false);
             sourceReadyForReactivation = true;
             return false;
         }
@@ -1251,11 +1257,22 @@ public final class TargetOwnerRecoveryCoordinator {
             return false;
         }
         completedRoot = claimTakeover.completedRoot();
-        requireLease(true);
+        finishReplay(true);
+        return true;
+    }
+
+    private void finishReplay(boolean active) {
+        if (replayTailReader != null) {
+            requireCatalog();
+            if (!assignment.activationBarrier().reachedBy(store.appliedShardLogPosition()) || !replayTailReached()) {
+                throw new IllegalStateException("recovery reader lost its audited Source cut");
+            }
+        }
+        final var checked = requireLease(active);
         if (replay != null) {
             replay.fence();
         }
-        return true;
+        terminalLease = checked;
     }
 
     private TargetStoreBootstrap.Reopened reopenAtCurrentCut() {

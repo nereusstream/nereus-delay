@@ -55,6 +55,11 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
     private com.nereusstream.delay.ownership.TargetWorkerSourceStartup.PulsarPreparation preparation;
     private SourceConnectionProof preparedProof;
     private PulsarSourcePosition preparedCut;
+    private PulsarClientArtifactTargetWorkerSourceFactory.Opening.SuccessorReplay successorReplay;
+    private com.nereusstream.delay.protocol.PulsarActivationBarrier replayBarrier;
+    private PulsarRecoveryPrefix recovered;
+    private PulsarRecoveryPrefix compared;
+    private PulsarRecoveryPrefix releasing;
     private PulsarSourcePosition deliveredPrevious;
     private PulsarSourcePosition deliveredCurrent;
     private boolean activeSuccessorBound;
@@ -197,10 +202,13 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
         if (inFlight != null) {
             throw new IllegalStateException("previous Pulsar source record has not been ACKED");
         }
-        if (!cleanupAcknowledgedFrame()) {
+        if (!cleanupAcknowledgedFrame() || !cleanupComparedFrame()) {
             return Optional.empty();
         }
         final SourceConnectionProof beforeReceive = currentProofOrEmpty().orElse(null);
+        if (recovered != null && (!consumer.isConnected() || !preparedProof.equals(beforeReceive))) {
+            throw new IllegalStateException("prepared P1 connection changed before prefix delivery");
+        }
         if (beforeReceive == null) {
             return Optional.empty();
         }
@@ -231,6 +239,9 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
         }
         try {
             final SourceConnectionProof afterReceive = currentProofOrEmpty().orElse(null);
+            if (recovered != null && (!consumer.isConnected() || !preparedProof.equals(afterReceive))) {
+                throw new IllegalStateException("prepared P1 connection changed during prefix delivery");
+            }
             if (afterReceive == null || !beforeReceive.equals(afterReceive)) {
                 // A connection switch may race with receive(). The message has
                 // not been ACKed, so its replay on the new guarded connection is
@@ -240,21 +251,40 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
                 bufferedProof = null;
                 return Optional.empty();
             }
+            final SourceReplayEntry entry;
+            final boolean cumulative = recovered != null;
             if (target) {
                 final var position = position(message, shard, physicalTopic, afterReceive.attestation());
                 retainFrameDecode(position, message.size(), afterReceive.generation(), afterReceive.digest());
-            }
-            final SourceReplayEntry entry = decodeReplayRecord(
-                    message,
-                    shard,
-                    physicalTopic,
-                    afterReceive.attestation(),
-                    afterReceive.generation(),
-                    afterReceive.digest(),
-                    target);
-            if (target) {
+                final var frame = requireCompleteData(message);
+                if (cumulative) {
+                    replayBarrier.validatePosition(position);
+                    final var next = compared.append(position, frame.length, Bytes.sha256(frame));
+                    frameDecode.requireCurrent();
+                    if (!consumer.isConnected() || !preparedProof.equals(requireProof())) {
+                        throw new IllegalStateException("prepared P1 connection changed during prefix check");
+                    }
+                    if (!recovered.matchesThrough(next)) {
+                        // This delivery is already durable. Keep it until its actual loan exits, without an ACK.
+                        buffered = message;
+                        bufferedProof = afterReceive;
+                        releasing = next;
+                        cleanupComparedFrame();
+                        return Optional.empty();
+                    }
+                }
+                entry = PulsarClientArtifactSourceRecordDecoder.decodeTarget(
+                        frame, shard, position, afterReceive.generation(), afterReceive.digest());
                 frameDecode.retainDecoded(entry);
                 decodedFrameEntry = entry;
+            } else {
+                entry = decodeReplayRecord(
+                        message,
+                        shard,
+                        physicalTopic,
+                        afterReceive.attestation(),
+                        afterReceive.generation(),
+                        afterReceive.digest());
             }
             if (activeSuccessorBound) {
                 final var position = (PulsarSourcePosition) entry.position();
@@ -263,7 +293,7 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
                 }
                 if (deliveredCurrent == null
                         || !Bytes.constantTimeEquals(deliveredCurrent.canonicalBytes(), position.canonicalBytes())) {
-                    deliveredPrevious = deliveredCurrent == null ? preparedCut : deliveredCurrent;
+                    deliveredPrevious = cumulative ? null : deliveredCurrent == null ? preparedCut : deliveredCurrent;
                     deliveredCurrent = position;
                 }
             }
@@ -272,7 +302,7 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
             inFlight = message;
             inFlightProof = afterReceive;
             return Optional.of(new PolledSourceRecord(
-                    entry, (candidate, ignoredOutcome) -> acknowledge(message, entry, candidate)));
+                    entry, (candidate, ignoredOutcome) -> acknowledge(message, entry, candidate, cumulative)));
         } catch (RuntimeException | Error failure) {
             // The record was removed from the client receive path but has not
             // been ACKed. Keep it as the only retry authority in this adapter.
@@ -335,6 +365,20 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
         return true;
     }
 
+    private boolean cleanupComparedFrame() {
+        if (releasing == null) {
+            return true;
+        }
+        if (!completeFrameDecodeCleanup()) {
+            return false;
+        }
+        compared = releasing;
+        releasing = null;
+        buffered = null;
+        bufferedProof = null;
+        return true;
+    }
+
     private boolean cleanupAcknowledgedFrame() {
         if (acknowledgedFrame == null) {
             return true;
@@ -348,6 +392,9 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
 
     @Override
     public synchronized void close() {
+        if (!cleanupComparedFrame()) {
+            throw new TargetWorkerSourceStartup.FrameCapacityUnavailable("P1 prefix loan exit remains pending");
+        }
         if (inFlight != null || buffered != null) {
             throw new IllegalStateException("cannot close Pulsar source with a pending source record");
         }
@@ -407,15 +454,28 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
                 old.empty());
     }
 
+    synchronized void bindSuccessorReplay(
+            PulsarClientArtifactTargetWorkerSourceFactory.Opening.SuccessorReplay replay) {
+        if (preparation == null || activeSuccessorBound || successorReplay != null || frameStartup == null) {
+            throw new IllegalStateException("P1 recovered prefix requires its original unexposed Source");
+        }
+        successorReplay = Objects.requireNonNull(replay);
+    }
+
     @Override
     public synchronized com.nereusstream.delay.ownership.SourceReplaySuccessor successorAfter(
             SourcePosition resumeAfter) {
-        preparedPulsarBarrier(Objects.requireNonNull(preparation, "original P1 preparation"));
-        if (!Bytes.constantTimeEquals(
-                preparedCut.canonicalBytes(),
-                Objects.requireNonNull(resumeAfter).canonicalBytes())) {
-            throw new IllegalArgumentException("active P1 Store cut differs from its original native positioning");
+        final var barrier = preparedPulsarBarrier(Objects.requireNonNull(preparation, "original P1 preparation"));
+        final var prefix = successorReplay == null ? null : successorReplay.completed(this, frameStartup, resumeAfter);
+        if (!preparedCut.equals(Objects.requireNonNull(resumeAfter))) {
+            if (prefix == null || resumeAfter.compareTo(preparedCut) <= 0) {
+                throw new IllegalArgumentException("active P1 Store cut lacks its original consumed replay");
+            }
+            recovered = prefix;
+            compared = PulsarRecoveryPrefix.start(preparedCut);
+            replayBarrier = barrier;
         }
+        successorReplay = null;
         activeSuccessorBound = true;
         return (previous, current) -> {
             synchronized (PulsarClientArtifactSourceRecordConsumer.this) {
@@ -484,7 +544,8 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
     private SourceAcknowledgement.AcknowledgementResult acknowledge(
             final Message<byte[]> message,
             final SourceReplayEntry expected,
-            final com.nereusstream.delay.ownership.SourceReplayEntry candidate) {
+            final com.nereusstream.delay.ownership.SourceReplayEntry candidate,
+            final boolean cumulative) {
         synchronized (this) {
             if (candidate == expected && acknowledgedFrame == message && decodedFrameEntry == expected) {
                 return SourceAcknowledgement.AcknowledgementResult.acked();
@@ -509,7 +570,23 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
             if (acknowledgedProof == null || !acknowledgedProof.equals(requireProof())) {
                 throw new IllegalStateException("Pulsar source proof changed before ACK");
             }
-            if (backend == null) {
+            if (cumulative) {
+                final var position = (PulsarSourcePosition) expected.position();
+                recovered.requireComplete(position);
+                frameDecode.requireCurrent();
+                if (!preparedProof.equals(acknowledgedProof)) {
+                    throw new IllegalStateException("P1 prefix lost its prepared connection before ACK");
+                }
+                PulsarClientArtifactOwnedBackendGroup.nativeSend(
+                                consumer,
+                                () -> PulsarClientArtifactSourceConsumerFactory.acknowledgePreparedCumulative(
+                                        consumer, message, position, replayBarrier))
+                        .get(backend.operationTimeoutMs(), TimeUnit.MILLISECONDS);
+                backend.requireSourceOperation(
+                        consumer,
+                        com.nereusstream.delay.ownership.SourceTransportCredentialAuthorization.Operation.ACK);
+                frameDecode.requireCurrent();
+            } else if (backend == null) {
                 consumer.acknowledge(message);
             } else {
                 PulsarClientArtifactOwnedBackendGroup.nativeSend(consumer, () -> consumer.acknowledgeAsync(message))
@@ -525,6 +602,11 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
                 }
                 lastAcknowledged = (PulsarSourcePosition) expected.position();
                 lastAckProof = acknowledgedProof;
+                if (cumulative) {
+                    recovered = null;
+                    compared = null;
+                    replayBarrier = null;
+                }
                 if (target) {
                     acknowledgedFrame = message;
                 }
@@ -574,17 +656,19 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
             final long generation,
             final byte[] digest,
             final boolean target) {
-        if (!physicalTopic.equals(message.getTopicName())) {
-            throw new IllegalArgumentException("Pulsar source message belongs to another physical topic");
-        }
         final var source = position(message, shard, physicalTopic, attestation);
-        final byte[] frame = requireData(message);
-        if (target && frame.length != message.size()) {
-            throw new IllegalStateException("Pulsar complete Source frame size changed before decoding");
-        }
+        final byte[] frame = target ? requireCompleteData(message) : requireData(message);
         return target
                 ? PulsarClientArtifactSourceRecordDecoder.decodeTarget(frame, shard, source, generation, digest)
                 : PulsarClientArtifactSourceRecordDecoder.decode(frame, shard, source, generation, digest);
+    }
+
+    static byte[] requireCompleteData(Message<byte[]> message) {
+        final byte[] frame = requireData(message);
+        if (frame.length != message.size()) {
+            throw new IllegalStateException("Pulsar complete Source frame size changed before decoding");
+        }
+        return frame;
     }
 
     static PulsarSourcePosition position(
@@ -592,6 +676,9 @@ public final class PulsarClientArtifactSourceRecordConsumer implements SourceRec
             final ShardId shard,
             final String physicalTopic,
             final TopicResourceGuardAttestation attestation) {
+        if (!physicalTopic.equals(message.getTopicName())) {
+            throw new IllegalArgumentException("Pulsar source message belongs to another physical topic");
+        }
         if (!(message.getMessageId() instanceof MessageIdAdv messageId)) {
             throw new IllegalArgumentException("Pulsar source message lacks an advanced message id");
         }

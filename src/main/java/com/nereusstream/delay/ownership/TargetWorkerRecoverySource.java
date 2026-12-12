@@ -48,6 +48,18 @@ public interface TargetWorkerRecoverySource extends AutoCloseable {
         throw new IllegalStateException("reader has no independent Target entry proof");
     }
 
+    /** Local check of the original reader's private, still-held native delivery before and during decode. */
+    default void requireRecoveryFrame(
+            Object delivery,
+            SourceAssignment assignment,
+            SourcePosition positionedCut,
+            SourcePosition position,
+            long bytes,
+            long generation,
+            byte[] attestation) {
+        throw new IllegalStateException("reader has no independent native frame proof");
+    }
+
     TargetOwnedBackendGroup backend();
 
     boolean cleanupComplete();

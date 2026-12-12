@@ -74,11 +74,10 @@ public final class PulsarClientArtifactRecoverySourceCursor
     private PulsarSourcePosition lastDelivered;
     private SourceReplayEntry lastDeliveredEntry;
     private TargetWorkerSourceStartup.FrameDecodeLoan frameDecode;
-    private SourcePosition frameDecodePosition;
-    private long frameDecodeBytes;
-    private Long frameDecodeGeneration;
-    private byte[] frameDecodeGuard;
+    private volatile NativeDelivery nativeDelivery;
     private SourceReplayEntry decodedFrameEntry;
+    private PulsarRecoveryPrefix consumedPrefix;
+    private PulsarRecoveryPrefix pendingPrefix;
     private ReplayTail readThrough;
     private CompletableFuture<?> replayTailIo;
     private boolean replayTailCaptureStarted;
@@ -650,6 +649,7 @@ public final class PulsarClientArtifactRecoverySourceCursor
                 || !Bytes.constantTimeEquals(entry.guardAttestationDigest(), independentReaderProof.digest())) {
             throw new IllegalStateException("Target recovery entry is not the original reader's native delivery");
         }
+        Objects.requireNonNull(frameDecode, "original P1 frame loan").requireCurrent();
         barrier.validatePosition(entry.position());
     }
 
@@ -659,6 +659,28 @@ public final class PulsarClientArtifactRecoverySourceCursor
                 && cleanup.cleanupComplete()
                 && (replayTailIo == null || replayTailIo.isDone())
                 && (frameDecode == null || frameDecode.cleanupComplete());
+    }
+
+    synchronized void beginSuccessorReplay(
+            TargetWorkerSourceStartup original, SourceAssignment accepted, SourcePosition cut) {
+        requireReaderBinding(accepted, cut);
+        if (sourceStartup != original
+                || hasDelivered
+                || current != null
+                || buffered != null
+                || frameDecode != null
+                || consumedPrefix != null) {
+            throw new IllegalStateException("successor replay requires the original untouched startup reader");
+        }
+        consumedPrefix = PulsarRecoveryPrefix.start(positionedReaderCut);
+    }
+
+    synchronized PulsarRecoveryPrefix consumedSuccessorReplay(SourcePosition applied) {
+        if (!cleanupComplete() || consumedPrefix == null || pendingPrefix != null || frameDecode != null) {
+            throw new IllegalStateException("successor replay has not released all of its actual deliveries");
+        }
+        consumedPrefix.requireComplete(applied);
+        return consumedPrefix;
     }
 
     /** Observes one finite tail on the original independent reader; it does not change the signed barrier. */
@@ -891,6 +913,7 @@ public final class PulsarClientArtifactRecoverySourceCursor
         }
         final SourceProof before = requireProof();
         if (independentReplay) {
+            requireLocalCurrent();
             if (readThrough == null) {
                 if (barrier.reachedBy(lastDelivered == null ? positionedReaderCut : lastDelivered)) {
                     throw new IllegalStateException(
@@ -932,23 +955,26 @@ public final class PulsarClientArtifactRecoverySourceCursor
                 if (independentReplay) {
                     requireReplayBound(position);
                 }
-                retainFrameDecode(position, message.size(), after.generation(), after.digest());
+                retainFrameDecode(position, message.size(), after);
             }
-            final SourceReplayEntry decoded = target
-                    ? PulsarClientArtifactSourceRecordConsumer.decodeTargetReplayRecord(
-                            message,
-                            assignment.shardId(),
-                            physicalTopic,
-                            after.attestation(),
-                            after.generation(),
-                            after.digest())
-                    : PulsarClientArtifactSourceRecordConsumer.decodeReplayRecord(
-                            message,
-                            assignment.shardId(),
-                            physicalTopic,
-                            after.attestation(),
-                            after.generation(),
-                            after.digest());
+            final SourceReplayEntry decoded;
+            if (target) {
+                final var frame = PulsarClientArtifactSourceRecordConsumer.requireCompleteData(message);
+                final var position = nativeDelivery.position();
+                decoded = PulsarClientArtifactSourceRecordDecoder.decodeTarget(
+                        frame, assignment.shardId(), position, after.generation(), after.digest());
+                if (consumedPrefix != null) {
+                    pendingPrefix = consumedPrefix.append(position, frame.length, Bytes.sha256(frame));
+                }
+            } else {
+                decoded = PulsarClientArtifactSourceRecordConsumer.decodeReplayRecord(
+                        message,
+                        assignment.shardId(),
+                        physicalTopic,
+                        after.attestation(),
+                        after.generation(),
+                        after.digest());
+            }
             if (target) {
                 frameDecode.retainDecoded(decoded);
                 decodedFrameEntry = decoded;
@@ -1005,24 +1031,62 @@ public final class PulsarClientArtifactRecoverySourceCursor
         return result;
     }
 
-    private void retainFrameDecode(SourcePosition position, long bytes, Long generation, byte[] guard) {
-        if (frameDecode == null) {
-            frameDecode = sourceStartup != null
-                    ? sourceStartup.acquireFrameDecode(position, bytes, generation, guard)
-                    : migrationOpening != null
-                            ? migrationOpening.acquireFrameDecode(position, bytes, generation, guard)
-                            : missingFrameDecode();
-            frameDecodePosition = position;
-            frameDecodeBytes = bytes;
-            frameDecodeGeneration = generation;
-            frameDecodeGuard = guard;
-        } else if (frameDecodeBytes != bytes
-                || !Objects.equals(frameDecodeGeneration, generation)
-                || !Arrays.equals(frameDecodeGuard, guard)
-                || !Arrays.equals(frameDecodePosition.canonicalBytes(), position.canonicalBytes())) {
+    /** Private identity for one native receive, kept across a capacity retry without retaining a payload copy. */
+    private record NativeDelivery(PulsarSourcePosition position, long bytes, SourceProof proof) {}
+
+    private void retainFrameDecode(PulsarSourcePosition position, long bytes, SourceProof proof) {
+        // The receive may have blocked past a credential, Owner or retention deadline.
+        requireFullProtection();
+        if (nativeDelivery == null) {
+            nativeDelivery = new NativeDelivery(position, bytes, proof);
+        } else if (nativeDelivery.bytes() != bytes
+                || !nativeDelivery.proof().equals(proof)
+                || !sameCanonicalPosition(nativeDelivery.position(), position)) {
             throw new IllegalStateException("Pulsar recovery changed its retained raw Source frame");
         }
+        if (frameDecode == null) {
+            final var local = localProtection;
+            frameDecode = local != null
+                    ? local.acquireFrameDecode(nativeDelivery, position, bytes, proof.generation(), proof.digest())
+                    : migrationOpening != null
+                            ? migrationOpening.acquireRecoveryFrameDecode(
+                                    this, nativeDelivery, position, bytes, proof.generation(), proof.digest())
+                            : missingFrameDecode();
+        }
         frameDecode.requireCurrent();
+    }
+
+    @Override
+    public void requireRecoveryFrame(
+            Object delivery,
+            SourceAssignment expected,
+            SourcePosition cut,
+            SourcePosition position,
+            long bytes,
+            long generation,
+            byte[] attestation) {
+        final var held = nativeDelivery;
+        if (held == null
+                || held != delivery
+                || !held.proof().equals(independentReaderProof)
+                || generation != held.proof().generation()
+                || !Bytes.constantTimeEquals(held.proof().digest(), attestation)
+                || !assignment.sameIdentity(expected)
+                || !sameCanonicalPosition(positionedReaderCut, cut)
+                || !sameCanonicalPosition(held.position(), position)
+                || bytes != held.bytes()
+                || bytes > maximumFrameBytes
+                || verifiedCredential == null
+                || backend == null) {
+            throw new IllegalStateException("recovery frame lost its original guarded native delivery");
+        }
+        verifiedCredential.authorization().requireOperation(SourceTransportCredentialAuthorization.Operation.RECOVERY);
+        verifiedCredential.authorization().requireAssignment(expected);
+        verifiedCredential.authorization().requirePosition(position, physicalTopic);
+        requireLocalCurrent();
+        if (held != nativeDelivery) {
+            throw new IllegalStateException("recovery delivery changed during frame validation");
+        }
     }
 
     private static TargetWorkerSourceStartup.FrameDecodeLoan missingFrameDecode() {
@@ -1039,11 +1103,17 @@ public final class PulsarClientArtifactRecoverySourceCursor
             throw new IllegalStateException("Pulsar replay release changed its original decoded delivery");
         }
         releaseFrameDecode();
+        // Only the outer cursor's successful consume, after apply and loan exit, settles the look-ahead.
+        if (consumedPrefix != null) {
+            consumedPrefix = Objects.requireNonNull(pendingPrefix);
+            pendingPrefix = null;
+        }
         lastDeliveredEntry = null;
     }
 
     private void releaseFrameDecode() {
         if (frameDecode == null) {
+            nativeDelivery = null;
             return;
         }
         frameDecode.requestRelease();
@@ -1051,10 +1121,7 @@ public final class PulsarClientArtifactRecoverySourceCursor
             throw new TargetWorkerSourceStartup.FrameCapacityUnavailable("Pulsar frame decode cleanup remains pending");
         }
         frameDecode = null;
-        frameDecodePosition = null;
-        frameDecodeBytes = 0;
-        frameDecodeGeneration = null;
-        frameDecodeGuard = null;
+        nativeDelivery = null;
         decodedFrameEntry = null;
     }
 

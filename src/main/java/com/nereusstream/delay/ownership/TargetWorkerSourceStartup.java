@@ -2,6 +2,7 @@ package com.nereusstream.delay.ownership;
 
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.PreparedControlOperation;
+import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.TargetControlSnapshotInput;
 import com.nereusstream.delay.protocol.TargetQuotaScope;
 import com.nereusstream.delay.runtime.TargetQuotaGrantControlVerifier;
@@ -150,6 +151,7 @@ public final class TargetWorkerSourceStartup {
 
     public static final class FrameDecodeLoan implements CheckpointInputFuture.Cleanup {
         private final TargetWorkerSourceRuntimeFactory.SourceFrameContract frames;
+        private final TargetWorkerSourceRuntimeFactory.RecoveryFrame recovery;
         private final Runnable capacityRelease;
         private final java.util.function.Consumer<FrameDecodeLoan> exited;
         private final com.nereusstream.delay.protocol.SourcePosition position;
@@ -164,6 +166,7 @@ public final class TargetWorkerSourceStartup {
 
         private FrameDecodeLoan(
                 TargetWorkerSourceRuntimeFactory.SourceFrameContract frames,
+                TargetWorkerSourceRuntimeFactory.RecoveryFrame recovery,
                 Runnable capacityRelease,
                 java.util.function.Consumer<FrameDecodeLoan> exited,
                 com.nereusstream.delay.protocol.SourcePosition position,
@@ -172,6 +175,7 @@ public final class TargetWorkerSourceStartup {
                 Long generation,
                 byte[] attestation) {
             this.frames = frames;
+            this.recovery = recovery;
             this.capacityRelease = capacityRelease;
             this.exited = exited;
             this.position = position;
@@ -187,14 +191,13 @@ public final class TargetWorkerSourceStartup {
                     throw new FrameCapacityUnavailable("frame decode loan is exiting");
                 }
             }
-            frames.requireFrame(position, bytes, generation, attestation);
+            frames.requireFrame(position, bytes, generation, attestation, recovery);
             Objects.requireNonNull(physical, "original frame read/codec loan").requireCurrent();
         }
 
         public void retainDecoded(SourceReplayEntry actual) {
             requireCurrent();
-            if (!position.sameSourceIdentity(actual.position())
-                    || position.compareTo(actual.position()) != 0
+            if (!Arrays.equals(position.canonicalBytes(), actual.position().canonicalBytes())
                     || !Objects.equals(generation, actual.sourceConnectionGeneration())
                     || !Arrays.equals(attestation, actual.guardAttestationDigest())) {
                 throw new IllegalStateException("decoded frame changed its actual Source/guard proof");
@@ -327,6 +330,7 @@ public final class TargetWorkerSourceStartup {
     private TargetWorkerSourceRuntimeFactory.Recovery recovery;
     private volatile TargetWorkerRecoverySource recoverySource;
     private volatile TargetWorkerRecoverySource localNativeReader;
+    private ReaderPosition readerPosition;
     private final java.util.concurrent.atomic.AtomicLong recoveryLocalEpoch =
             new java.util.concurrent.atomic.AtomicLong();
     private OwnedCheckpointIo<Boolean> recoveryTailCapture;
@@ -2407,19 +2411,29 @@ public final class TargetWorkerSourceStartup {
             long completeFrameBytes,
             Long generation,
             byte[] guardAttestation) {
+        return acquireFrameDecode(actual, completeFrameBytes, generation, guardAttestation, null);
+    }
+
+    private FrameDecodeLoan acquireFrameDecode(
+            SourcePosition actual,
+            long completeFrameBytes,
+            Long generation,
+            byte[] guardAttestation,
+            TargetWorkerSourceRuntimeFactory.RecoveryFrame recoveryFrame) {
         final var frames = sourceFrames;
         final var reserved = sourcePlanReservation;
-        if (frames == null) {
+        if (frames == null && recoveryFrame == null) {
             return process.migrationHistoryFrameDecode(this, actual, completeFrameBytes, generation, guardAttestation);
         }
-        if (reserved == null) {
+        if (reserved == null || frames == null) {
             throw new FrameCapacityUnavailable("same original Source frame capacity is not yet available");
         }
-        frames.requireFrame(actual, completeFrameBytes, generation, guardAttestation);
+        frames.requireFrame(actual, completeFrameBytes, generation, guardAttestation, recoveryFrame);
         final var decode = com.nereusstream.delay.runtime.TargetSourceOperationEnvelope.frameDecode(completeFrameBytes);
         reserved.borrowDecode(decode.retainedBytes());
         return borrowFrameDecode(
                 frames,
+                recoveryFrame,
                 actual,
                 completeFrameBytes,
                 generation,
@@ -2431,6 +2445,7 @@ public final class TargetWorkerSourceStartup {
 
     static FrameDecodeLoan borrowFrameDecode(
             TargetWorkerSourceRuntimeFactory.SourceFrameContract frames,
+            TargetWorkerSourceRuntimeFactory.RecoveryFrame recoveryFrame,
             com.nereusstream.delay.protocol.SourcePosition actual,
             long bytes,
             Long generation,
@@ -2439,10 +2454,18 @@ public final class TargetWorkerSourceStartup {
             Runnable release,
             java.util.Set<FrameDecodeLoan> retained) {
         final var loan = new FrameDecodeLoan(
-                frames, release, retained::remove, actual, bytes, decode.retainedBytes(), generation, attestation);
+                frames,
+                recoveryFrame,
+                release,
+                retained::remove,
+                actual,
+                bytes,
+                decode.retainedBytes(),
+                generation,
+                attestation);
         retained.add(loan);
         try {
-            loan.physical = frames.borrow(actual, bytes, generation, attestation, decode);
+            loan.physical = frames.borrow(actual, bytes, generation, attestation, decode, recoveryFrame);
             if (loan.releaseRequested) {
                 loan.physical.requestRelease();
             }
@@ -3324,11 +3347,14 @@ public final class TargetWorkerSourceStartup {
         return true;
     }
 
+    private record ReaderPosition(SourcePosition cut, TargetMigrationProcessDriver history) {}
+
     /** The SDK positions at C only for the privately registered historical shadow reconstruction. */
     public synchronized com.nereusstream.delay.protocol.SourcePosition recoveryReaderCut() {
         final var actual = auditedRecoveryCut();
-        final var history = process.migrationReaderCut(this);
-        return history == null ? actual : history;
+        final var history = process.migrationHistoryReader(this);
+        readerPosition = new ReaderPosition(history == null ? actual : history.recoveryReaderCut(), history);
+        return readerPosition.cut();
     }
 
     /**
@@ -3399,7 +3425,10 @@ public final class TargetWorkerSourceStartup {
                 || lease == null) {
             throw new IllegalStateException("local reader protection requires the original retained actual Source");
         }
-        return new RecoveryReaderLocalProtection(this, actual, store, assignment, lease, recoveryLocalEpoch.get());
+        final var retained =
+                new RecoveryReaderLocalProtection(this, actual, store, assignment, lease, recoveryLocalEpoch.get());
+        readerPosition = null;
+        return retained;
     }
 
     public void revokeRecoveryReaderLocalProtection(TargetWorkerRecoverySource actual) {
@@ -3415,6 +3444,7 @@ public final class TargetWorkerSourceStartup {
         private final SourceAssignment assignment;
         private final OwnerLease owner;
         private final long epoch;
+        private final ReaderPosition positioned;
 
         private RecoveryReaderLocalProtection(
                 TargetWorkerSourceStartup startup,
@@ -3429,6 +3459,25 @@ public final class TargetWorkerSourceStartup {
             this.assignment = assignment;
             this.owner = owner;
             this.epoch = epoch;
+            this.positioned = startup.constructionThread == Thread.currentThread() ? startup.readerPosition : null;
+        }
+
+        /** Uses the owner selected at positioning, even when a Target frame contract is also retained at A. */
+        public FrameDecodeLoan acquireFrameDecode(
+                Object delivery, SourcePosition actual, long bytes, long generation, byte[] attestation) {
+            requireCurrent();
+            if (positioned == null) {
+                throw new IllegalStateException("independent recovery reader lacks its original audited cut");
+            }
+            if (positioned.history() != null) {
+                return positioned
+                        .history()
+                        .opening()
+                        .acquireRecoveryFrameDecode(reader, delivery, actual, bytes, generation, attestation);
+            }
+            final var recovery = new TargetWorkerSourceRuntimeFactory.RecoveryFrame(
+                    reader, delivery, positioned.cut(), this::requireCurrent);
+            return startup.acquireFrameDecode(actual, bytes, generation, attestation, recovery);
         }
 
         public void requireCurrent() {
@@ -3676,10 +3725,10 @@ public final class TargetWorkerSourceStartup {
             }
             original.requireCurrent();
             final var turn = coordinator.runTurn();
-            final boolean paused = coordinator.sourceReadyForReactivation();
-            if (paused || turn.complete()) {
+            final var exiting = coordinator.readerExitLease(recoverySource, turn);
+            if (exiting != null) {
                 synchronized (this) {
-                    lease = paused ? coordinator.sourcePreparationLease() : coordinator.activeLease();
+                    lease = exiting;
                     // A close attempt revokes the reader even when native cleanup must be retried.
                     // Retain only its exit phase; never return already delivered replay outcomes again.
                     readerExit = new OwnerRecoveryTurn(java.util.List.of(), turn.complete(), turn.turnNumber());

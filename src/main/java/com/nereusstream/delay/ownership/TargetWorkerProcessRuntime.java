@@ -1720,9 +1720,9 @@ public final class TargetWorkerProcessRuntime {
         return original.opening().acquireFrameDecode(actual, bytes, generation, attestation);
     }
 
-    com.nereusstream.delay.protocol.SourcePosition migrationReaderCut(TargetWorkerSourceStartup source) {
+    TargetMigrationProcessDriver migrationHistoryReader(TargetWorkerSourceStartup source) {
         final var original = migrationRecovery(source);
-        return original != null && original.historyRequired() ? original.recoveryReaderCut() : null;
+        return original != null && original.historyRequired() ? original : null;
     }
 
     boolean advanceMigrationHistory(TargetWorkerSourceStartup source, TargetWorkerRecoverySource reader) {
