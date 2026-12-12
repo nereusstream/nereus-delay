@@ -94,6 +94,32 @@ class TargetSourceOperationEnvelopeTest {
     }
 
     @Test
+    void importedCancellationBudgetsTheAllocationAndPrefixProofEvenForAnExistingTerminal() throws Exception {
+        final var envelope = TargetSourceOperationEnvelope.class;
+        final var type = Class.forName(envelope.getName() + "$Capabilities");
+        final var constructor = type.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        final var migration = type.getDeclaredField("migration");
+        migration.setAccessible(true);
+        final var capabilities = constructor.newInstance();
+        migration.setBoolean(capabilities, true);
+        final var families = envelope.getDeclaredMethod("commandFamilies", type);
+        families.setAccessible(true);
+        final var plans = new HashMap<String, Object>();
+        for (var plan : (List<?>) families.invoke(null, capabilities)) {
+            plans.put((String) member(plan, "source"), member(plan, "direct"));
+        }
+        for (String path : List.of(
+                "command/cancel/PAYLOAD/0/false/true/no-sample", "command/terminal-current/PAYLOAD/no-sample")) {
+            final var reads = plans.get(path);
+            // The payload attribution and the drain proof each join five origins. The payer adds one.
+            assertTrue(countReads(reads, "MIGRATION_ORIGIN") >= 11);
+            assertTrue(countReads(reads, "MIGRATION_PREFIX") >= 1);
+            assertTrue(countReads(reads, "AGGREGATE") >= 2);
+        }
+    }
+
+    @Test
     void nativeAdmissionBudgetsItsConsumedClaimActivationRecord() throws ReflectiveOperationException {
         final var envelope = TargetSourceOperationEnvelope.class;
         final var capabilities = Class.forName(envelope.getName() + "$Capabilities");

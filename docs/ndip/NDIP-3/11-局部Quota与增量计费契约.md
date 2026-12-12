@@ -1809,6 +1809,14 @@ payload 长度重建。逻辑首结果沿已有 Message 的 payload owner，NOT_
 拒绝沿 Shard root；RESULT 沿 COMMAND，物理 POSITION 沿 root。CANCEL grant 策略允许
 已有工作收敛，完整 first-command physical/Route/closure commit provider 仍是必要输入。
 
+已激活的迁移库可能有原 C 的分配与完整 total，却没有普通 grant。仅当实际 Cancel 命中
+已持久的导入 Message 时，原 Reader 以 A 及 first/POS、Native66、实际绑定与控制、
+原 C 分配及当前付款方证明收敛资格。普通 grant 如已存在仍须完整校验。缺普通 grant
+时，逻辑门仅对该次 Cancel 及其结果应用 EXISTING_WORK_DRAIN，初次与 SLO 计费
+均核同一 Source stamp、原 Target total 和 Shard/Target 及对应镜像的实际变动。
+CANCEL 操作标签、缺 grant 或仅有 A 均不足以取得资格。普通拒绝、未绑定实体、新
+ingress、首次正授权及物理权限仍按原门处理。
+
 开发检查使用实际 signed bootstrap/grant、RocksDB、真实 Source/LocalClaim accounting
 和 Worker loop；初始 Schedule graph 是显式 fixture，Route/closure/capacity 与 Oxia
 backend 仍为替身。覆盖直接 TIMELINE 和真实可逆 Claim 两种取消，禁止据此宣告完整

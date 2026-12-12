@@ -163,6 +163,47 @@ public final class TargetCommandStore {
         }
     }
 
+    /** Private to the validated first Cancel on an actual imported Message. Reused for the SLO assembly. */
+    static final class ImportedCancellation {
+        private final TargetStoreBackend.Reader original;
+        private final TargetQuotaIncarnation root;
+        private final TargetQuotaIncarnation payer;
+        private final TargetQuotaMutation stamp;
+
+        private ImportedCancellation(
+                TargetStoreBackend.Reader original,
+                TargetQuotaIncarnation root,
+                TargetQuotaIncarnation payer,
+                TargetQuotaMutation stamp) {
+            this.original = original;
+            this.root = root;
+            this.payer = payer;
+            this.stamp = stamp;
+        }
+
+        void require(TargetStoreBackend.Reader reader, TargetQuotaIncarnation actual, TargetQuotaTotalsDelta charges) {
+            if (reader != original
+                    || !Arrays.equals(root.canonicalBytes(), actual.canonicalBytes())
+                    || !stamp.equals(charges.counters().mutation())
+                    || charges.changes().size() != 1) {
+                throw new IllegalStateException("imported Cancel changed its Store, root or Source billing scope");
+            }
+            final var total = charges.changes().getFirst();
+            if (total.prior() == null || !payer.scope().equals(total.next().scope())) {
+                throw new IllegalStateException("imported Cancel lacks the original Target total");
+            }
+            total.prior().requireAggregate(charges.counters().priorAggregate());
+            total.next().requireAggregate(charges.counters().nextAggregate());
+            final var expected =
+                    Set.of(root.identity(), root.tenantIdentity(), payer.identity(), payer.tenantIdentity());
+            for (var change : charges.counters().changes()) {
+                if (change.prior() == null || !expected.contains(change.next().identity())) {
+                    throw new IllegalStateException("imported Cancel borrowed a different quota incarnation");
+                }
+            }
+        }
+    }
+
     private final TargetStoreBackend backend;
     private final TargetMessageStore messages;
     private final TargetQuotaScope scope;
@@ -340,6 +381,7 @@ public final class TargetCommandStore {
         }
         final var result = new CommandResult[1];
         final var ingress = new TargetQuotaAccounting[1];
+        final var cancellation = new ImportedCancellation[1];
         final Runnable[] sampleQualification = {() -> {}};
         final byte[] digest = command.canonicalFrameDigest();
         final var batch = messages.prepareAccountedWithQuotaRejection(
@@ -468,6 +510,7 @@ public final class TargetCommandStore {
                                 command,
                                 body.precondition(),
                                 null,
+                                cancellation,
                                 stamp,
                                 root,
                                 controls,
@@ -497,6 +540,7 @@ public final class TargetCommandStore {
                                 command,
                                 body.precondition(),
                                 body,
+                                null,
                                 stamp,
                                 root,
                                 controls,
@@ -530,7 +574,7 @@ public final class TargetCommandStore {
                                             : TargetQuotaGrantGate.Operation.CANCEL;
                     // Preserve the original business capacity decision before charging mandatory certification.
                     final var baseline = accounting.assemble(reader, business);
-                    gate.check(reader, baseline, operation, ingress[0]);
+                    gate.check(reader, baseline, operation, ingress[0], cancellation[0]);
                     final var sample = TargetSloObservationSamples.command(
                             reader, scope, lineage, command, stamp, business, samples);
                     sampleQualification[0] = sample.qualification();
@@ -542,7 +586,7 @@ public final class TargetCommandStore {
                     final var assembled =
                             accounting.withScopeFees(sample.scopeFees()).assemble(reader, observed);
                     try {
-                        gate.check(reader, assembled, operation, ingress[0]);
+                        gate.check(reader, assembled, operation, ingress[0], cancellation[0]);
                     } catch (TargetQuotaStoreGate.Rejected capacity) {
                         throw new IllegalStateException(
                                 ("required Target certification evidence cannot downgrade the original "
@@ -1270,6 +1314,7 @@ public final class TargetCommandStore {
             PreparedCommand command,
             MessagePrecondition precondition,
             RescheduleCommandBody reschedule,
+            ImportedCancellation[] cancellation,
             TargetQuotaMutation stamp,
             TargetQuotaIncarnation root,
             CancellationControls controls,
@@ -1326,13 +1371,6 @@ public final class TargetCommandStore {
         final var owner = descriptor(reader, payloadOwner.primaryIdentity());
         requirePayloadAttribution(reader, owner, payloadOwner);
         payloadOwner.mutation().requireAtOrBefore(reader.aggregate().mutation());
-        if ((precondition.expectedGeneration() != null
-                        && precondition.expectedGeneration()
-                                != Integer.toUnsignedLong(before.locator().generation()))
-                || (precondition.expectedStateVersion() != null
-                        && precondition.expectedStateVersion() != before.stateVersion())) {
-            return unchanged(applied(StableCode.VERSION_CONFLICT, source, before), owner);
-        }
         final var bindingKey = TargetKeyCodec.scheduleBinding(before.locator().scheduleBindingDigest());
         final var binding = TargetScheduleBinding.decodeForStore(
                 bindingKey,
@@ -1341,6 +1379,19 @@ public final class TargetCommandStore {
         payloadOwner.requireInitialBinding(binding);
         binding.requireLocator(before.locator());
         binding.requireMessageSource(before.scheduleSource());
+        if (command.type() == CommandType.CANCEL && binding.imported()) {
+            final var migration =
+                    TargetMembershipStoreAuthority.requireImportedBinding(reader, scope, lineage, binding, owner);
+            stamp.requireAfter(migration.activatedAt());
+            cancellation[0] = new ImportedCancellation(reader, migration.owner(), owner, stamp);
+        }
+        if ((precondition.expectedGeneration() != null
+                        && precondition.expectedGeneration()
+                                != Integer.toUnsignedLong(before.locator().generation()))
+                || (precondition.expectedStateVersion() != null
+                        && precondition.expectedStateVersion() != before.stateVersion())) {
+            return unchanged(applied(StableCode.VERSION_CONFLICT, source, before), owner);
+        }
         final byte[] queueKey = TargetKeyCodec.state(before.locator().target());
         final var queue =
                 TargetQueueState.decode(payload(reader, ColumnFamily.META, queueKey, TargetQueueState.VALUE_TYPE));

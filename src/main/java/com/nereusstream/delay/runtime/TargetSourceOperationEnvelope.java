@@ -1243,7 +1243,7 @@ public final class TargetSourceOperationEnvelope {
                         if (strict) {
                             commandStrictEdits(cancel, false, claimed);
                         }
-                        final var reads = commandCurrentReads(c, owner).add(Row.TERMINAL, 1, false);
+                        final var reads = commandCancelReads(c, owner).add(Row.TERMINAL, 1, false);
                         if (claimed) {
                             reads.add(commandClaimReads());
                         }
@@ -1307,7 +1307,7 @@ public final class TargetSourceOperationEnvelope {
                     plans,
                     "command/terminal-current/" + owner,
                     List.of(),
-                    commandCurrentReads(c, owner).add(Row.TERMINAL, 1),
+                    commandCancelReads(c, owner).add(Row.TERMINAL, 1),
                     2,
                     0,
                     1,
@@ -1442,6 +1442,21 @@ public final class TargetSourceOperationEnvelope {
                 .add(commandReservationControls());
         if (c.migration) {
             reads.add(commandPayloadAttribution(c));
+        }
+        return reads;
+    }
+
+    private static Reads commandCancelReads(Capabilities c, Row owner) {
+        final var reads = commandCurrentReads(c, owner);
+        if (c.migration) {
+            // The decision for an existing imported Message proves A and the descriptor origin once,
+            // including result-only Cancel. A prefix binding also checks its own applied frontier.
+            reads.add(commandImportedBinding(c, false))
+                    .add(Row.AGGREGATE, 1)
+                    .add(Row.MIGRATION_ORIGIN, 1)
+                    .add(Reads.either(
+                            new Reads(),
+                            new Reads().add(Row.MIGRATION_PREFIX, 1).add(Row.AGGREGATE, 1)));
         }
         return reads;
     }

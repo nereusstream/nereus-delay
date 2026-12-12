@@ -64,6 +64,15 @@ public final class TargetQuotaStoreGate {
             final TargetStoreBackend.Mutation mutation,
             final TargetQuotaGrantGate.Operation operation,
             final TargetQuotaAccounting ingressAccounting) {
+        return check(reader, mutation, operation, ingressAccounting, null);
+    }
+
+    List<Evaluation> check(
+            final TargetStoreBackend.Reader reader,
+            final TargetStoreBackend.Mutation mutation,
+            final TargetQuotaGrantGate.Operation operation,
+            final TargetQuotaAccounting ingressAccounting,
+            final TargetCommandStore.ImportedCancellation cancellation) {
         Objects.requireNonNull(reader, "reader");
         Objects.requireNonNull(mutation, "mutation");
         Objects.requireNonNull(operation, "operation");
@@ -127,13 +136,24 @@ public final class TargetQuotaStoreGate {
             throw new IllegalStateException("logical gate has no applied mutation frontier");
         }
         root.latestMutation().requireAtOrBefore(frontier);
-        final var shardGrant = activation(reader, scope);
+        if (cancellation != null) {
+            if (operation != TargetQuotaGrantGate.Operation.CANCEL || ingressAccounting != null) {
+                throw new IllegalStateException("imported cancellation cannot authorize another operation");
+            }
+            cancellation.require(reader, root, quota);
+        }
+        final var shardGrant = activation(reader, scope, cancellation);
         final var evaluations = new ArrayList<Evaluation>();
         for (var change : quota.changes()) {
             final var targetScope = change.next().scope();
-            final var targetGrant = activation(reader, targetScope);
-            if (change.prior() != null && targetGrant.allocation() == null) {
+            final var targetGrant = activation(reader, targetScope, cancellation);
+            if (targetGrant != null && change.prior() != null && targetGrant.allocation() == null) {
                 throw new IllegalStateException("existing Target total lacks its first grant allocation");
+            }
+            if (shardGrant == null || targetGrant == null) {
+                // A sealed migration pays for its existing allocation independently of ordinary ingress grants.
+                evaluations.add(new Evaluation(targetScope, TargetQuotaGrantGate.Decision.EXISTING_WORK_DRAIN));
+                continue;
             }
             final var decision = TargetQuotaGrantGate.evaluate(
                     operation,
@@ -178,12 +198,17 @@ public final class TargetQuotaStoreGate {
     }
 
     private TargetQuotaGrantActivation activation(
-            final TargetStoreBackend.Reader reader, final TargetQuotaScope expected) {
+            final TargetStoreBackend.Reader reader,
+            final TargetQuotaScope expected,
+            final TargetCommandStore.ImportedCancellation cancellation) {
         final byte[] key = Bytes.concat(
                 new byte[] {TargetKeyCodec.QUOTA_GRANT_ACTIVATION_TAG, TargetKeyCodec.KEY_FORMAT},
                 expected.keySuffix());
         final byte[] raw = reader.get(ColumnFamily.META, key);
         if (raw == null) {
+            if (cancellation != null) {
+                return null;
+            }
             throw new IllegalStateException("logical grant activation is absent");
         }
         final var activation = TargetQuotaGrantActivation.decodeForStore(

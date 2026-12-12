@@ -33,8 +33,20 @@ public final class TargetMembershipStoreAuthority {
             byte[] lineage,
             TargetScheduleBinding binding) {
         Objects.requireNonNull(binding);
+        if (binding.imported()) {
+            requireImportedBinding(reader, shardScope, lineage, binding, null);
+        }
+    }
+
+    /** Also verifies the original C allocation when existing work needs its imported payer. */
+    static com.nereusstream.delay.protocol.TargetMigrationRoot requireImportedBinding(
+            TargetStoreBackend.Reader reader,
+            TargetQuotaScope shardScope,
+            byte[] lineage,
+            TargetScheduleBinding binding,
+            com.nereusstream.delay.protocol.TargetQuotaIncarnation payer) {
         if (!binding.imported()) {
-            return;
+            throw new IllegalArgumentException("ordinary binding has no imported allocation");
         }
         final TargetRecordAccounting.View view = new TargetRecordAccounting.View() {
             @Override
@@ -109,6 +121,26 @@ public final class TargetMembershipStoreAuthority {
                 importedPayload(reader, view, plan, controlsKey, TargetControlScope.VALUE_TYPE),
                 binding.target(),
                 shardScope.shard());
+        if (payer != null) {
+            final var original = origin.owner();
+            if (original.draining()
+                    || !original.allocation().equals(plan.baseline())
+                    || !original.identity().equals(payer.identity())
+                    || !payer.allocation().equals(plan.baseline())
+                    || !payer.scope().equals(shardScope.forTarget(binding.target()))
+                    || !Arrays.equals(payer.recoveryLineage(), lineage)
+                    || !payer.accounting().equals(original.accounting())) {
+                throw new IllegalStateException("imported cancellation changed the original C allocation");
+            }
+            TargetMigrationStore.requireBaselineRow(
+                    view,
+                    plan,
+                    ColumnFamily.META,
+                    original.key(),
+                    TargetValueEnvelope.encode(
+                            com.nereusstream.delay.protocol.TargetQuotaIncarnation.VALUE_TYPE,
+                            original.canonicalBytes()));
+        }
         required.requireTargetProjection(physical);
         offered.requireTargetProjection(physical);
         if (!offered.canServe(required)
@@ -117,6 +149,7 @@ public final class TargetMembershipStoreAuthority {
             throw new IllegalStateException(
                     "imported work changed original mapped dispatch/control/physical authority");
         }
+        return root;
     }
 
     private static byte[] importedPayload(

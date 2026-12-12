@@ -3,6 +3,7 @@ package com.nereusstream.delay.runtime;
 import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalPayloadCommitProof;
+import com.nereusstream.delay.protocol.CommandType;
 import com.nereusstream.delay.protocol.ProtocolTuple;
 import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
@@ -11,6 +12,7 @@ import com.nereusstream.delay.protocol.TargetCloseRecord;
 import com.nereusstream.delay.protocol.TargetEvidenceConfirmedRecord;
 import com.nereusstream.delay.protocol.TargetExternalEvidenceObjectResource;
 import com.nereusstream.delay.protocol.TargetMessageLocator;
+import com.nereusstream.delay.protocol.TargetMigrationPrefixRecord;
 import com.nereusstream.delay.protocol.TargetObjectPayloadOrigin;
 import com.nereusstream.delay.protocol.TargetPayloadObjectRetiringRecord;
 import com.nereusstream.delay.protocol.TargetQuotaAttemptBudget;
@@ -22,6 +24,7 @@ import com.nereusstream.delay.protocol.TargetQuotaMutation;
 import com.nereusstream.delay.protocol.TargetQuotaPayloadOwner;
 import com.nereusstream.delay.protocol.TargetQuotaScope;
 import com.nereusstream.delay.protocol.TargetResourceReclaimBody;
+import com.nereusstream.delay.protocol.TargetScheduleBinding;
 import com.nereusstream.delay.store.BoundedReadBudget;
 import com.nereusstream.delay.store.ColumnFamily;
 import com.nereusstream.delay.store.ReadIncompleteException;
@@ -775,6 +778,9 @@ public final class TargetResourceReclaimDiscovery {
                         terminal.runtime().canonicalBytes(), message.runtime().canonicalBytes())) {
             throw new IllegalStateException("OBJECT discovery lost exact terminal metadata");
         }
+        if (requiresLegacyCommitCustody(reader, owner)) {
+            return null;
+        }
         return new Candidate(
                 this,
                 new ObjectSelection(
@@ -784,6 +790,90 @@ public final class TargetResourceReclaimDiscovery {
                         Bytes.sha256(primary),
                         Bytes.sha256(terminalBytes)),
                 null);
+    }
+
+    /**
+     * Tuple 30 cannot represent an old-domain Commit between import and A. Only positive same-view evidence
+     * can keep it out of a new intent. This is not an authentication of the external Commit or deletion authority.
+     */
+    private boolean requiresLegacyCommitCustody(TargetStoreBackend.Reader reader, TargetQuotaPayloadOwner owner) {
+        final var bindingKey = TargetKeyCodec.scheduleBinding(owner.initialBindingDigest());
+        final var binding = TargetScheduleBinding.decodeForStore(
+                bindingKey,
+                payload(reader, ColumnFamily.ID, bindingKey, TargetScheduleBinding.VALUE_TYPE),
+                scope.shard());
+        if (!binding.imported() || binding.commandType() != CommandType.PREPARE_LARGE_SCHEDULE) {
+            return false;
+        }
+        owner.requireInitialBinding(binding);
+        final var key = Bytes.concat(
+                new byte[] {TargetKeyCodec.RESERVATION_TAG, TargetKeyCodec.KEY_FORMAT},
+                owner.messageId().bytes());
+        final var value = payload(reader, ColumnFamily.ID, key, TargetReservationRecord.VALUE_TYPE);
+        final var reservation = TargetReservationRecord.decode(value);
+        reservation.requireBinding(binding);
+        reservation.requireOwner(owner);
+        if (reservation.status() != PayloadReservationStatus.COMMITTED
+                || !Arrays.equals(key, reservation.key())
+                || !Arrays.equals(
+                        value,
+                        payload(
+                                reader,
+                                ColumnFamily.ID,
+                                reservation.lookupKey(),
+                                TargetReservationRecord.VALUE_TYPE))) {
+            throw new IllegalStateException("migrated OBJECT lost its committed primary or lookup projection");
+        }
+        final var origin = Objects.requireNonNull(reservation.migrationOrigin());
+        final var at = reservation.mutation();
+        if (at.equals(origin.importedAt())) {
+            return false;
+        }
+        final var root = TargetMigrationPayloadJoins.require(
+                (family, k, type) -> payload(reader, family, k, type),
+                owner,
+                binding,
+                reservation,
+                null,
+                reader.aggregate().mutation());
+        reader.requireMigrationIdentity(root);
+        at.requireAfter(origin.importedAt());
+        if (Long.compareUnsigned(at.sequence(), root.activatedAt().sequence()) > 0) {
+            at.requireAfter(root.activatedAt());
+            return false;
+        }
+        root.activatedAt().requireAfter(at);
+        owner.requireQualifiedSummary();
+        final var receipt = origin.originalReceipt();
+        final var committed = reservation.committedPayload();
+        final var prefixKey = TargetMigrationPrefixRecord.keyFor(root.plan().migrationId(), at.sequence());
+        final var prefix = TargetMigrationPrefixRecord.decode(
+                payload(reader, ColumnFamily.META, prefixKey, TargetMigrationPrefixRecord.VALUE_TYPE));
+        prefix.requirePlan(root.plan());
+        if (origin.originalStatus() != PayloadReservationStatus.RESERVED
+                || !Arrays.equals(receipt.container(), committed.container())
+                || !Arrays.equals(receipt.objectKey(), committed.objectKey())
+                || !Arrays.equals(receipt.payloadSha256(), committed.payloadSha256())
+                || receipt.expectedLength() != committed.length()
+                || !Arrays.equals(prefix.key(), prefixKey)
+                || prefix.recordKind() != ProtocolTuple.CLIENT_COMMAND
+                || !prefix.at().equals(at)
+                || !Arrays.equals(prefix.rawFrameDigest(), at.mutationDigest())
+                || reader.get(
+                                ColumnFamily.DEDUPE,
+                                Bytes.concat(
+                                        new byte[] {TargetKeyCodec.RESULT_POSITION_TAG, TargetKeyCodec.KEY_FORMAT},
+                                        at.source().canonicalBytes()))
+                        != null
+                || reader.get(
+                                ColumnFamily.DEDUPE,
+                                Bytes.concat(
+                                        new byte[] {TargetKeyCodec.RESULT_COMMAND_TAG, TargetKeyCodec.KEY_FORMAT},
+                                        prefix.originalIdentity()))
+                        != null) {
+            throw new IllegalStateException("migrated OBJECT has inconsistent legacy Commit evidence");
+        }
+        return true;
     }
 
     private Candidate nativeRetained(

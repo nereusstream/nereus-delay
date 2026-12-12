@@ -33,6 +33,7 @@ import com.nereusstream.delay.protocol.CheckpointResource;
 import com.nereusstream.delay.protocol.CheckpointUploadIntent;
 import com.nereusstream.delay.protocol.CheckpointUploadState;
 import com.nereusstream.delay.protocol.CommandCodec;
+import com.nereusstream.delay.protocol.CommandId;
 import com.nereusstream.delay.protocol.CommittedPayloadDescriptor;
 import com.nereusstream.delay.protocol.CompatibleControlSnapshot;
 import com.nereusstream.delay.protocol.ControlAuthorizationContext;
@@ -57,6 +58,7 @@ import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.LaneControlTarget;
 import com.nereusstream.delay.protocol.LaneQuotaUsageMap;
 import com.nereusstream.delay.protocol.LaneRecordEnvelope;
+import com.nereusstream.delay.protocol.MessagePrecondition;
 import com.nereusstream.delay.protocol.NativeDeliveryPolicy;
 import com.nereusstream.delay.protocol.ObjectStoreProfileSemantic;
 import com.nereusstream.delay.protocol.ObjectStoreProviderKind;
@@ -81,6 +83,7 @@ import com.nereusstream.delay.protocol.RetryPolicySemantic;
 import com.nereusstream.delay.protocol.RouteIncarnation;
 import com.nereusstream.delay.protocol.RouteSnapshot;
 import com.nereusstream.delay.protocol.ScheduleBinding;
+import com.nereusstream.delay.protocol.SelfRoutingId;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
 import com.nereusstream.delay.protocol.SourcePosition;
@@ -112,6 +115,7 @@ import com.nereusstream.delay.protocol.TargetQuotaMutation;
 import com.nereusstream.delay.protocol.TargetQuotaPayloadOwner;
 import com.nereusstream.delay.protocol.TargetQuotaScope;
 import com.nereusstream.delay.protocol.TargetQuotaUsage;
+import com.nereusstream.delay.protocol.TargetResourceReclaimBody;
 import com.nereusstream.delay.protocol.TargetScheduleBinding;
 import com.nereusstream.delay.protocol.TargetTimeFenceBody;
 import com.nereusstream.delay.protocol.TimingCapability;
@@ -133,6 +137,8 @@ import com.nereusstream.delay.runtime.RetiredMessageIdentityRecord;
 import com.nereusstream.delay.runtime.RetryPolicyCatalog;
 import com.nereusstream.delay.runtime.ScheduleResolver;
 import com.nereusstream.delay.runtime.SystemMutationResult;
+import com.nereusstream.delay.runtime.TargetCommandReplayStore;
+import com.nereusstream.delay.runtime.TargetCommandStore;
 import com.nereusstream.delay.runtime.TargetExpiryRef;
 import com.nereusstream.delay.runtime.TargetMembershipStoreAuthority;
 import com.nereusstream.delay.runtime.TargetMessageRecord;
@@ -140,10 +146,13 @@ import com.nereusstream.delay.runtime.TargetMigrationArchiveStore;
 import com.nereusstream.delay.runtime.TargetMigrationImporter;
 import com.nereusstream.delay.runtime.TargetMigrationStore;
 import com.nereusstream.delay.runtime.TargetMigrationTargetApplied;
+import com.nereusstream.delay.runtime.TargetObjectPayloadAcceptance;
 import com.nereusstream.delay.runtime.TargetOrderState;
 import com.nereusstream.delay.runtime.TargetReservationRecord;
+import com.nereusstream.delay.runtime.TargetResourceReclaimDiscovery;
 import com.nereusstream.delay.runtime.TargetResultLedgerAudit;
 import com.nereusstream.delay.runtime.TargetResultRecord;
+import com.nereusstream.delay.runtime.TargetStoreBootstrap;
 import com.nereusstream.delay.runtime.TargetTimelineWorkRef;
 import com.nereusstream.delay.runtime.TerminalGenerationRecord;
 import com.nereusstream.delay.runtime.TimelineEntry;
@@ -1029,8 +1038,298 @@ class LegacyCheckpointImageInspectorTest {
                             + (pending.reservedAtC() ? " through COMMIT=" : " through TIME_FENCE=") + entry.position()
                             + " and A=" + activation.position()
                             + ", Target sequence unchanged: " + sequence);
+                    if (large != null) {
+                        final var terminal = requireRetainedCommit(store, check, activated, old, copy);
+                        auditRetainedAfterReopen(config, resources, store, check, terminal);
+                    }
                 }
             }
+        }
+    }
+
+    private static PreparedCommand cancelAt(SourcePosition at, DelayMessageId id) {
+        final var command = new CommandId(SelfRoutingId.fromLogicalUuid(
+                        at.shardId(),
+                        new UUID((at.brokerPersistenceTimeEpochMs() << 16) | 0x7001L, 0x8000000000000001L))
+                .bytes());
+        return PreparedCommand.cancel(
+                at.shardId(),
+                command,
+                id,
+                new MessagePrecondition(null, null),
+                at.brokerPersistenceTimeEpochMs() + 1000);
+    }
+
+    private static TargetCommandStore.Prepared prepareCancel(
+            TargetStoreBackend backend,
+            TargetCommandStore commands,
+            TargetMigrationPlan plan,
+            PreparedCommand cancel,
+            SourcePosition at) {
+        final var scope = plan.scope();
+        final var lineage = plan.newLineage();
+        final var budget = importBudget();
+        final var replay = new TargetCommandReplayStore(backend, scope, lineage, 8, 1);
+        assertTrue(replay.prepareReplayOrExpired(budget, cancel, at).isEmpty());
+        final var policy = new TargetCommandStore.Policy(
+                scope,
+                1000,
+                1000,
+                10,
+                java.util.Set.of(cancel.protocolTuple()),
+                new TargetCommandStore.DeliveryWindow(10_000, 1, 100_000));
+        return commands.prepareFirst(
+                budget,
+                cancel,
+                at,
+                policy,
+                (reader, binding, source) -> {
+                    assertEquals(at, source);
+                    final var control = new TargetControlScope(binding.target(), scope.shard(), List.of(), List.of());
+                    assertArrayEquals(control.digest(), binding.controlScopeRef());
+                    assertArrayEquals(
+                            control.canonicalBytes(),
+                            TargetValueEnvelope.decode(
+                                            reader.get(ColumnFamily.META, control.encodedKey()),
+                                            TargetControlScope.VALUE_TYPE)
+                                    .payload());
+                    return !control.controls().isEmpty();
+                },
+                (reader, binding) -> {
+                    throw new AssertionError("Cancel changed to reservation closure");
+                },
+                (command, source) -> {
+                    throw new AssertionError("Cancel changed to Schedule");
+                },
+                (binding, source) -> {
+                    throw new AssertionError("Cancel changed to Commit");
+                });
+    }
+
+    private static void advanceCancelShadow(
+            PreparedImport check,
+            DelayShard old,
+            ShardStore.LegacyCheckpointReplayCopy copy,
+            ShardStore store,
+            PreparedCommand command,
+            SourcePosition at,
+            StableCode code) {
+        final var applied = TargetMigrationTargetApplied.read(
+                copy,
+                store,
+                check.plan,
+                new SourceReplayRecord(command, at, null, null),
+                importBudget(),
+                check::requireLocalCurrent);
+        assertEquals(code, applied.outcome().commandResult().stableCode());
+        old.applyMigrationTargetPosition(applied);
+        assertEquals(at, copy.store().appliedShardLogPosition());
+        assertEquals(at, store.appliedShardLogPosition());
+        assertEquals(copy.store().shardMutationSequence(), store.shardMutationSequence());
+    }
+
+    private static TargetCheckpointDependencies requireRetainedCommit(
+            ShardStore store,
+            PreparedImport check,
+            TargetMigrationStore.Activated activated,
+            DelayShard old,
+            ShardStore.LegacyCheckpointReplayCopy copy) {
+        final var plan = check.plan;
+        final var large = check.held.pending.large();
+        final var scope = plan.scope();
+        final var lineage = plan.newLineage();
+        final var backend = new TargetStoreBackend(
+                store,
+                scope,
+                activated.root().identity().accountingIncarnation(),
+                lineage,
+                new TargetStoreBackend.WriteLimits(128, 1 << 20));
+        final var discovery = new TargetResourceReclaimDiscovery(backend, scope, lineage);
+        assertTrue(discovery
+                .scan(importBudget(), null, 1, check::guard, false, false, false, true)
+                .candidates()
+                .isEmpty());
+        final var at = nextPosition(activated.migration().activatedAt().source());
+        final var id = large.prepare().delayMessageId();
+        final var cancel = cancelAt(at, id);
+        final var commands = new TargetCommandStore(backend, scope, lineage, 8, 1);
+        assertNull(old.getCommandResult(cancel.commandId()));
+        final long before = store.latestSequenceNumber();
+        final var foreign = cancelAt(at, DelayMessageId.random(scope.shard()));
+        assertEquals(
+                "logical grant activation is absent",
+                assertThrows(IllegalStateException.class, () -> prepareCancel(backend, commands, plan, foreign, at))
+                        .getMessage());
+        final var invalid = PreparedCommand.cancel(
+                scope.shard(),
+                cancel.commandId(),
+                id,
+                new MessagePrecondition(null, null),
+                cancel.retryUntilEpochMs() - 1);
+        assertEquals(
+                "logical grant activation is absent",
+                assertThrows(IllegalStateException.class, () -> prepareCancel(backend, commands, plan, invalid, at))
+                        .getMessage());
+        assertEquals(before, store.latestSequenceNumber());
+        final var result = commands.commit(prepareCancel(backend, commands, plan, cancel, at), check.commits());
+        assertEquals(StableCode.CANCELED, result.stableCode());
+        advanceCancelShadow(check, old, copy, store, cancel, at, StableCode.CANCELED);
+        final var replay = new TargetCommandReplayStore(backend, scope, lineage, 8, 1);
+        final long written = store.latestSequenceNumber();
+        assertEquals(
+                result,
+                replay.commit(
+                        replay.prepareReplayOrExpired(importBudget(), cancel, at)
+                                .orElseThrow(),
+                        check.commits(),
+                        check::guard));
+        assertEquals(written, store.latestSequenceNumber());
+        final var first =
+                backend.guardedRead(importBudget(), reader -> reader.auditLedger(PreparedImport.LEDGER), check::guard);
+        final var retained = first.payloadOwner(id);
+        assertEquals(
+                GenerationAggregateState.CANCELED,
+                first.messageState(id).runtime().aggregateState());
+        assertEquals(TargetQuotaPayloadOwner.Phase.RETAINED, retained.phase());
+        assertEquals(large.committedPayload(), retained.committedPayload());
+        assertEquals(TargetQuotaAccounting.retainedPayload(large.receipt().expectedLength()), retained.payloadCharge());
+        retained.requireQualifiedSummary();
+        assertEquals(0, retained.unresolvedCount());
+        assertEquals(0, first.root().aggregate().usage().resources().amount(CapacityDimension.ACTIVE_MESSAGES));
+        assertEquals(0, first.root().aggregate().usage().resources().amount(CapacityDimension.PENDING_PAYLOAD_BYTES));
+        if (check.held.pending.committedAtC()) {
+            final var candidate = discovery
+                    .scan(importBudget(), null, 1, check::guard, false, false, false, true)
+                    .candidates()
+                    .getFirst();
+            discovery.requireCandidate(candidate);
+            assertTrue(candidate.needsObjectProof());
+            final var origin = backend.guardedRead(
+                    importBudget(),
+                    reader -> {
+                        assertArrayEquals(
+                                retained.canonicalBytes(),
+                                TargetValueEnvelope.decode(
+                                                reader.get(ColumnFamily.META, retained.key()),
+                                                TargetQuotaPayloadOwner.VALUE_TYPE)
+                                        .payload());
+                        return TargetObjectPayloadAcceptance.collect(
+                                reader, candidate.objectSelection().expected());
+                    },
+                    check::guard);
+            assertEquals(
+                    check.reservationAtC.migrationOrigin(), origin.reservation().migrationOrigin());
+            assertNull(origin.acceptedFirst());
+            assertNull(origin.acceptedPosition());
+            assertEquals(written, store.latestSequenceNumber());
+            return first;
+        }
+        final var repeated = nextPosition(at);
+        assertEquals(
+                result,
+                replay.commit(
+                        replay.prepareReplayOrExpired(importBudget(), cancel, repeated)
+                                .orElseThrow(),
+                        check.commits(),
+                        check::guard));
+        advanceCancelShadow(check, old, copy, store, cancel, repeated, StableCode.CANCELED);
+        final var positionKey = Bytes.concat(
+                new byte[] {TargetKeyCodec.RESULT_POSITION_TAG, TargetKeyCodec.KEY_FORMAT}, repeated.canonicalBytes());
+        final var position = TargetResultRecord.decode(
+                TargetValueEnvelope.decode(store.get(ColumnFamily.DEDUPE, positionKey), TargetResultRecord.VALUE_TYPE)
+                        .payload());
+        assertArrayEquals(cancel.commandId().bytes(), position.logicalId());
+        assertEquals(
+                first.root().aggregate().usage().add(PreparedImport.resources(position.recordCharge())),
+                aggregate(store, activated.root()).usage());
+        final var later = nextPosition(repeated);
+        final var again = cancelAt(later, id);
+        assertEquals(
+                StableCode.ALREADY_CANCELED,
+                commands.commit(prepareCancel(backend, commands, plan, again, later), check.commits())
+                        .stableCode());
+        advanceCancelShadow(check, old, copy, store, again, later, StableCode.ALREADY_CANCELED);
+        final var current =
+                backend.guardedRead(importBudget(), reader -> reader.auditLedger(PreparedImport.LEDGER), check::guard);
+        for (var row : first.resultRecords()) {
+            assertArrayEquals(
+                    row.canonicalBytes(), current.resultRecord(row.key()).canonicalBytes());
+        }
+        assertEquals(first.resultRecords().size() + 4, current.resultRecords().size());
+        assertArrayEquals(retained.canonicalBytes(), current.payloadOwner(id).canonicalBytes());
+        final long settled = store.latestSequenceNumber();
+        final var shortRead = new BoundedReadBudget(7, 1 << 20, 1_000_000_000L, System::nanoTime);
+        var page =
+                discovery.scan(shortRead, null, 1, check::guard, false, false, false, true, false, false, false, true);
+        assertTrue(page.candidates().isEmpty());
+        assertEquals(TargetResourceReclaimDiscovery.Stop.READ_BUDGET, page.stop());
+        int seen = 0;
+        for (int i = 0; i < 12 && !page.complete(); i++) {
+            page = discovery.scan(
+                    importBudget(),
+                    page.continuation(),
+                    1,
+                    check::guard,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    true);
+            if (i == 0) {
+                assertTrue(page.candidates().isEmpty());
+                assertEquals(TargetResourceReclaimDiscovery.Stop.PAGE_LIMIT, page.stop());
+            }
+            for (var candidate : page.candidates()) {
+                discovery.requireCandidate(candidate);
+                assertFalse(candidate.objectPayload());
+                final var deletion = (TargetResourceReclaimBody.RetainedRecordDelete) candidate.operation();
+                assertArrayEquals(position.canonicalBytes(), deletion.expected().canonicalBytes());
+                seen++;
+            }
+        }
+        assertTrue(page.complete());
+        assertEquals(1, seen);
+        assertEquals(settled, store.latestSequenceNumber());
+        return current;
+    }
+
+    private static void auditRetainedAfterReopen(
+            ShardStoreConfig config,
+            SharedRocksDbResources resources,
+            ShardStore previous,
+            PreparedImport check,
+            TargetCheckpointDependencies expected) {
+        previous.close();
+        final var scope = check.plan.scope();
+        try (var store = ShardStore.openTarget(config, scope.shard(), resources)) {
+            final long sequence = store.latestSequenceNumber();
+            final var reopened = TargetStoreBootstrap.reopen(
+                    store,
+                    scope,
+                    new TargetStoreBackend.WriteLimits(128, 1 << 20),
+                    importBudget(),
+                    check::guard,
+                    PreparedImport.LEDGER);
+            final var after = reopened.backend()
+                    .guardedRead(importBudget(), reader -> reader.auditLedger(PreparedImport.LEDGER), check::guard);
+            assertEquals(expected.migrationRoot(), after.migrationRoot());
+            assertEquals(expected.migrationPrefixes(), after.migrationPrefixes());
+            assertArrayEquals(
+                    expected.root().aggregate().canonicalBytes(),
+                    after.root().aggregate().canonicalBytes());
+            final var id = check.held.pending.command().delayMessageId();
+            assertArrayEquals(
+                    expected.payloadOwner(id).canonicalBytes(),
+                    after.payloadOwner(id).canonicalBytes());
+            for (var result : expected.resultRecords()) {
+                assertArrayEquals(
+                        result.canonicalBytes(),
+                        after.resultRecord(result.key()).canonicalBytes());
+            }
+            assertEquals(sequence, store.latestSequenceNumber());
         }
     }
 
