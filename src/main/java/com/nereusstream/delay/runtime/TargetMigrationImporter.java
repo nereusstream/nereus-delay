@@ -586,7 +586,19 @@ public final class TargetMigrationImporter {
 
     /** Already sealed accounting is read and audited; no source reset or second materialization is permitted. */
     public PreparedCandidate resumeSealed(TargetMigrationObjectReference candidate, BoundedReadBudget budget) {
+        return resumeSealed(candidate, budget, null);
+    }
+
+    /** Only an activated Store can use the current Source Owner's protected local history snapshots. */
+    public PreparedCandidate resumeSealed(
+            TargetMigrationObjectReference candidate,
+            BoundedReadBudget budget,
+            TargetStoreBootstrap.RecoveryHistory history) {
+        record Audited(ImportSummary summary, com.nereusstream.delay.store.TargetCheckpointDependencies dependencies) {}
         held.requireExternalCurrent(plan, store.metadata());
+        if (history != null) {
+            history.localProtection().run();
+        }
         final var read = store.readWithBudget(budget, () -> {
             held.requireLocalCurrent();
             final var marker = Objects.requireNonNull(
@@ -619,6 +631,12 @@ public final class TargetMigrationImporter {
                     marker.owner(),
                     book,
                     aggregate);
+            if (history != null) {
+                if (!marker.activated()) {
+                    throw new IllegalStateException("migration recovery history requires the original applied A");
+                }
+                history.requireCut(proof);
+            }
             final var dependencies = TargetCheckpointRootVerifier.auditLiveStoreDependencies(
                     store,
                     proof,
@@ -627,7 +645,8 @@ public final class TargetMigrationImporter {
                             budget.maxBytes(),
                             limits.maximumAuditRecords(),
                             budget.maxBytes()),
-                    budget);
+                    budget,
+                    history == null ? null : history.originals());
             final var charges = new LinkedHashMap<TargetQuotaIdentity, TargetQuotaUsage>();
             dependencies.quotaCounters().forEach(counter -> charges.put(counter.identity(), counter.usage()));
             long businessRows = 0;
@@ -647,18 +666,35 @@ public final class TargetMigrationImporter {
                                             + 1L
                                             + (dependencies.migrationAttempt() == null ? 0L : 1L),
                                     dependencies.resultRecords().size())));
-            return new ImportSummary(
-                    targetRows,
-                    dependencies.migrationOrigins().size(),
-                    dependencies.migrationGuards().size(),
-                    charges,
-                    aggregate.usage());
+            return new Audited(
+                    new ImportSummary(
+                            targetRows,
+                            dependencies.migrationOrigins().size(),
+                            dependencies.migrationGuards().size(),
+                            charges,
+                            aggregate.usage()),
+                    history == null ? null : dependencies);
         });
-        held.requireComplete(plan, read.value());
+        if (history != null) {
+            history.originals().authenticate(read.value().dependencies(), budget, history.localProtection());
+        }
+        final var summary = read.value().summary();
+        held.requireComplete(plan, summary);
         held.requireCandidate(plan, candidate, read.view());
         held.requireExternalCurrent(plan, store.metadata());
-        sealed = true;
-        return store.withReadView(read.view(), () -> new PreparedCandidate(this, candidate, read.value()));
+        if (history != null) {
+            history.localProtection().run();
+        }
+        return store.withReadView(read.view(), () -> {
+            if (history != null) {
+                held.requireLocalCurrent();
+                if (!budget.beforeTimedWork()) {
+                    throw budget.incomplete();
+                }
+            }
+            sealed = true;
+            return new PreparedCandidate(this, candidate, summary);
+        });
     }
 
     /**

@@ -14,6 +14,7 @@ import com.nereusstream.delay.adapter.DestinationPhysicalAdmission;
 import com.nereusstream.delay.adapter.PulsarAttemptJournal;
 import com.nereusstream.delay.adapter.PulsarPreparedRecordFactory;
 import com.nereusstream.delay.adapter.TargetOrdinaryPublishRequest;
+import com.nereusstream.delay.ownership.CheckpointHistoryTestBridge;
 import com.nereusstream.delay.ownership.OwnerLease;
 import com.nereusstream.delay.ownership.OxiaOwnerLeaseStore;
 import com.nereusstream.delay.ownership.OxiaSyncOwnerLeaseBackend;
@@ -76,11 +77,39 @@ final class MigratedPulsarPublication extends TargetMigrationColdRecoveryRealKaf
     private OxiaSyncOwnerLeaseBackend.ClientHandle session;
     private OxiaOwnerLeaseStore leases;
     private OwnerLease active;
+    private SourceAssignment assignment;
+    private com.nereusstream.delay.protocol.OwnerIdentity recoveryOwner;
     private TargetCheckpointOutcomeAuthority.Originals originals;
 
     @Override
     public TargetCheckpointOutcomeAuthority.Originals originals() {
         return originals;
+    }
+
+    @Override
+    public TargetStoreBootstrap.RecoveryHistory recoveryHistory(
+            ShardStore store,
+            com.nereusstream.delay.store.TargetCheckpointDependencies prior,
+            TargetStoreBackend.CommitGuard ownerGuard) {
+        requireOwner();
+        final var held = CheckpointHistoryTestBridge.migratedHistory(
+                store,
+                assignment,
+                active,
+                recoveryOwner,
+                prior.root(),
+                TargetRootCheckpointIntegrationTest.SEMANTIC,
+                budget(),
+                () -> {
+                    assertFalse(Thread.holdsLock(store));
+                    ownerGuard.requireCurrent();
+                    journal.requireOpen();
+                },
+                () -> ManagedPulsarCheckpoint.loadHistory(originals, prior));
+        assertEquals(2, held.originals().outcomes().size());
+        assertEquals(1, sends.get());
+        requireOwner();
+        return held;
     }
 
     @Override
@@ -143,8 +172,7 @@ final class MigratedPulsarPublication extends TargetMigrationColdRecoveryRealKaf
         assertEquals(at.offset() + 1, barrier.exclusiveOffset());
         final boolean first = anchor.type() != SystemMutationType.TARGET_PUBLISH_ADMISSION;
         final String name = first ? "before-handoff" : "after-handoff";
-        final var assignment =
-                new SourceAssignment(shard(), Bytes.sha256(Bytes.utf8(prefix + name)), first ? 1 : 2, barrier);
+        assignment = new SourceAssignment(shard(), Bytes.sha256(Bytes.utf8(prefix + name)), first ? 1 : 2, barrier);
         session = TargetNativeRecoveryRealKafkaTest.connect(
                 System.getenv("NEREUS_DELAY_OXIA_ENDPOINT"),
                 System.getenv("NEREUS_DELAY_OXIA_NAMESPACE"),
@@ -252,6 +280,7 @@ final class MigratedPulsarPublication extends TargetMigrationColdRecoveryRealKaf
 
         final var hold =
                 TargetNativeRecoveryRealKafkaTest.appendRecoveryUnknown(broker, store, backend, prior, leases, active);
+        recoveryOwner = hold.authorization().activeOwner();
         shadow.accept(hold.mutation(), hold.source());
         final var outcomes = new TargetPublishOutcomeStore(backend, plan.scope(), plan.newLineage(), 16, 1, 1);
         final TargetStoreBackend.ReadAuthority reads = (metadata, scope) -> leaseGuard(leases, active, store, true);

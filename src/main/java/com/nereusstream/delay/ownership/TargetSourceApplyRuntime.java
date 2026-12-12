@@ -1531,11 +1531,12 @@ public final class TargetSourceApplyRuntime extends SourceApplyTarget {
     private SourcePosition recoveryReaderCut;
     private volatile TargetMigrationCompatibilityRuntime migrationCompatibility;
 
-    synchronized void configureMigration(TargetMigrationCompatibilityRuntime original) {
+    synchronized void configureMigration(
+            TargetMigrationCompatibilityRuntime original, TargetStoreBootstrap.RecoveryHistory history) {
         if (sourceSubmissionStarted || migrationCompatibility != null && migrationCompatibility != original) {
             throw new IllegalStateException("migration compatibility must bind before original Source submission");
         }
-        Objects.requireNonNull(original).bind(this, store);
+        Objects.requireNonNull(original).bind(this, store, history);
         migrationCompatibility = original;
     }
 

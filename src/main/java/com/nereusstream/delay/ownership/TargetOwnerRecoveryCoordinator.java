@@ -1182,7 +1182,9 @@ public final class TargetOwnerRecoveryCoordinator {
             replay.configureWriterOrigin(writerOriginLimits, writerOriginOwner, writerOriginClock);
         }
         if (migrationCompatibility != null) {
-            replay.configureMigration(migrationCompatibility);
+            replay.configureMigration(
+                    migrationCompatibility,
+                    TargetRecoveryOutcomeHistory.forAudit(outcomeHistory, store, assignment, lease));
         }
         if (payloadSummaryLegacyPrefix != null) {
             replay.configurePayloadSummaryLegacyPrefix(payloadSummaryLegacyPrefix);
@@ -1458,7 +1460,9 @@ public final class TargetOwnerRecoveryCoordinator {
                     writerOriginClock);
         }
         if (migrationCompatibility != null) {
-            runtime.configureMigration(migrationCompatibility);
+            runtime.configureMigration(
+                    migrationCompatibility,
+                    TargetRecoveryOutcomeHistory.forAudit(outcomeHistory, store, assignment, active));
         }
         if (scopeResources != null) {
             scopeResources.bindSource(runtime, clock);

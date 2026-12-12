@@ -1317,6 +1317,9 @@ public final class KafkaClientArtifactTargetWorkerSourceFactory {
                         return java.util.Optional.empty();
                     }
                     if (startup.migrationHistoryRequired()) {
+                        if (!startup.prepareMigrationHistoryReader()) {
+                            return java.util.Optional.empty();
+                        }
                         migrationHistoryReader = KafkaClientArtifactRecoverySourceCursor.openForStartup(
                                 startup,
                                 recoveryOperational,

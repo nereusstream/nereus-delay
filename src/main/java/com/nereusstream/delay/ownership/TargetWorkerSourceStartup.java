@@ -3173,6 +3173,25 @@ public final class TargetWorkerSourceStartup {
         return process.migrationHistoryRequired(this);
     }
 
+    /** Yield while the original Driver authenticates the live ledger and A before historical SDK prefetch. */
+    public boolean prepareMigrationHistoryReader() {
+        return Objects.requireNonNull(process.migrationHistoryReader(this), "original migration recovery")
+                .prepareHistoryReader(this);
+    }
+
+    synchronized TargetStoreBootstrap.RecoveryHistory migrationRecoveryHistory(TargetMigrationProcessDriver original) {
+        process.requireMigrationRecoveryAdmission(original, this, store);
+        if (process.migrationHistoryReader(this) != original
+                || constructionThread != null
+                || recoverySource != null
+                || activation != null
+                || recovery != null
+                || worker != null) {
+            throw new IllegalStateException("migration history lost its original pre-reader phase");
+        }
+        return TargetRecoveryOutcomeHistory.forAudit(recoveryHistory(), store, assignment, lease);
+    }
+
     /** Literal limits and genuine old-writer freeze provider are retained before the actual C reader opens. */
     public synchronized void configurePayloadSummaryLegacyPrefix(
             TargetPayloadSummaryLegacyPrefix.Provider provider, TargetPayloadSummaryLegacyPrefix.Limits limits) {
@@ -3446,7 +3465,7 @@ public final class TargetWorkerSourceStartup {
     public synchronized com.nereusstream.delay.protocol.SourcePosition recoveryReaderCut() {
         final var actual = auditedRecoveryCut();
         final var history = process.migrationHistoryReader(this);
-        readerPosition = new ReaderPosition(history == null ? actual : history.recoveryReaderCut(), history);
+        readerPosition = new ReaderPosition(history == null ? actual : history.recoveryReaderCut(actual), history);
         return readerPosition.cut();
     }
 

@@ -880,6 +880,9 @@ public final class PulsarClientArtifactTargetWorkerSourceFactory {
                     return false;
                 }
                 if (startup.migrationHistoryRequired()) {
+                    if (!startup.prepareMigrationHistoryReader()) {
+                        return false;
+                    }
                     migrationHistoryReader = PulsarClientArtifactRecoverySourceCursor.openForStartup(
                             startup,
                             group,

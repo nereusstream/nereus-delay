@@ -131,6 +131,15 @@ public final class TargetMigrationProcessDriver {
     private volatile TargetWorkerSourceStartup reopenedSource;
     private TargetMigrationRoot recoveredRoot;
     private SourcePosition recoveredTargetCut;
+    // The C reader may expose prefetched bytes as soon as its native SDK opens.
+    private enum HistoryAdmission {
+        WAITING_FOR_INPUTS,
+        AUDITING,
+        VERIFIED
+    }
+
+    private volatile HistoryAdmission historyAdmission;
+    private ShardStore.ReadView historyView;
     private TargetMigrationArchiveState archivePreview;
     private com.nereusstream.delay.runtime.TargetMigrationArchiveStore.AppliedTakeover archiveTakeover;
     private TargetMigrationArchiveHeld.Cursor archiveCursor;
@@ -418,12 +427,37 @@ public final class TargetMigrationProcessDriver {
         return compatibilityRecovery && !sourceHandoffComplete;
     }
 
-    SourcePosition recoveryReaderCut() {
-        if (!compatibilityRecovery || state != State.HISTORY || reader != null) {
+    synchronized boolean prepareHistoryReader(TargetWorkerSourceStartup source) {
+        if (!compatibilityRecovery
+                || source != reopenedSource
+                || state != State.HISTORY
+                || reader != null
+                || stopping
+                || firstFailure != null) {
+            throw new IllegalStateException("history verification requires the original opened Source");
+        }
+        if (historyAdmission == HistoryAdmission.WAITING_FOR_INPUTS && queued == null && operation == null) {
+            historyAdmission = HistoryAdmission.AUDITING;
+        }
+        advance();
+        return readyForHistoryReader();
+    }
+
+    private boolean readyForHistoryReader() {
+        return compatibilityRecovery
+                && state == State.HISTORY
+                && historyAdmission == HistoryAdmission.VERIFIED
+                && !stopping
+                && firstFailure == null
+                && reader == null;
+    }
+
+    SourcePosition recoveryReaderCut(SourcePosition actual) {
+        if (!readyForHistoryReader() || !Arrays.equals(recoveredTargetCut.canonicalBytes(), actual.canonicalBytes())) {
             throw new IllegalStateException("original compatibility history reader is not ready to open");
         }
         inputs.requireReplayRetention(plan, recoveredTargetCut);
-        return plan.baseline().source();
+        return target.withReadView(historyView, () -> plan.baseline().source());
     }
 
     /** The actual startup reader is retained by both original owners until native close, never borrowed as a DTO. */
@@ -432,9 +466,10 @@ public final class TargetMigrationProcessDriver {
             throw new IllegalStateException("not an original compatibility recovery");
         }
         if (reader == null) {
-            if (state != State.HISTORY) {
+            if (!readyForHistoryReader()) {
                 throw new IllegalStateException("history material is not ready");
             }
+            target.withReadView(historyView, () -> null);
             actual.requireStartup(
                     assignment, graph.config().maximumSourceFrameBytes(), graph.classes(), graph.resources());
             actual.requireReaderBinding(assignment, plan.baseline().source());
@@ -444,6 +479,7 @@ public final class TargetMigrationProcessDriver {
             lastSeen = readerCut;
             sourceSuccessor = actual.successorAfter(readerCut);
             sourceCursor = actual.replayCursor();
+            historyView = null;
         } else if (reader != actual) {
             throw new IllegalStateException("history recovery changed its original reader");
         }
@@ -492,6 +528,19 @@ public final class TargetMigrationProcessDriver {
         transportFactory = Objects.requireNonNull(actualFactory);
     }
 
+    /** Exit alone also describes failed operations. Observe the original result before waiting for cleanup. */
+    static boolean completedOperation(OwnedCheckpointIo<Boolean> operation) {
+        if (!operation.operationExited()) {
+            return false;
+        }
+        final var receipt = operation.receipt();
+        if (!receipt.isDone()) {
+            return false;
+        }
+        receipt.join();
+        return operation.ioExited();
+    }
+
     /** Schedules one bounded original task, then polls its actual I/O completion on later startup turns. */
     public synchronized State advance() {
         if (state == State.COMPLETE) {
@@ -519,12 +568,7 @@ public final class TargetMigrationProcessDriver {
             requireCurrent();
             if (operation != null) {
                 operation.retryCleanup();
-                if (!operation.operationExited()) {
-                    return state;
-                }
-                // Observe failure before waiting for its cleanup: the registered backend may need stop to exit.
-                operation.receipt().join();
-                if (!operation.ioExited()) {
+                if (!completedOperation(operation)) {
                     return state;
                 }
                 operation = null;
@@ -535,8 +579,25 @@ public final class TargetMigrationProcessDriver {
                 }
                 queued = null;
             }
-            if (compatibilityRecovery && state == State.HISTORY && reader == null) {
+            if (compatibilityRecovery
+                    && state == State.HISTORY_CLOSE
+                    && compatibility != null
+                    && frameCapacityFailure == null) {
+                // The final OwnedCheckpointIo guard runs after the close step returns.
+                requireCurrent();
+                state = State.COMPLETE;
+                sourceHandoffComplete = true;
                 return state;
+            }
+            if (compatibilityRecovery && state == State.HISTORY && reader == null) {
+                if (historyAdmission != HistoryAdmission.AUDITING) {
+                    return state;
+                }
+                if (activated != null && frameCapacityFailure == null) {
+                    // Only publish admission after the real WorkClass task and owned I/O both exited.
+                    historyAdmission = HistoryAdmission.VERIFIED;
+                    return state;
+                }
             }
             if (state == State.SOURCE && transport == null && transportFactory == null) {
                 return state;
@@ -591,28 +652,34 @@ public final class TargetMigrationProcessDriver {
                 }
             }
             case ARCHIVE -> recoverArchive(current);
-            case HISTORY -> recoverHistory(current);
+            case HISTORY -> {
+                if (historyAdmission == HistoryAdmission.AUDITING) {
+                    verifyHistoryActivation(current);
+                } else {
+                    recoverHistory(current);
+                }
+            }
             case HISTORY_CLOSE -> {
                 reader.close();
                 if (!reader.cleanupComplete()) {
                     return;
                 }
                 inputs.requireReplayRetention(plan, Objects.requireNonNull(minimumReplayCut));
-                compatibility = new TargetMigrationCompatibilityRuntime(
-                        process,
-                        this,
-                        graph,
-                        configuration,
-                        inputs,
-                        plan,
-                        bundle,
-                        material,
-                        legacyCopy,
-                        legacy,
-                        candidate.candidate(),
-                        nanos);
-                sourceHandoffComplete = true;
-                state = State.COMPLETE;
+                if (compatibility == null) {
+                    compatibility = new TargetMigrationCompatibilityRuntime(
+                            process,
+                            this,
+                            graph,
+                            configuration,
+                            inputs,
+                            plan,
+                            bundle,
+                            material,
+                            legacyCopy,
+                            legacy,
+                            candidate.candidate(),
+                            nanos);
+                }
             }
             case IMPORT -> importBatch(current);
             case SEAL -> {
@@ -872,29 +939,57 @@ public final class TargetMigrationProcessDriver {
         if (!legacy.isBackedBy(legacyCopy.store())) {
             throw new IllegalStateException("reopened old interpreter changed its actual shadow");
         }
+        historyView = target.captureReadView();
+        requireHistoryAttempt(configuration.newReadBudget(nanos));
+        inputs.requireCompatibilityCurrent(plan, target.metadata());
+        inputs.requireReplayRetention(plan, recoveredTargetCut);
+        captureSourceFrames();
+        current.run();
+        historyAdmission = HistoryAdmission.WAITING_FOR_INPUTS;
+        state = State.HISTORY;
+    }
+
+    private com.nereusstream.delay.protocol.TargetMigrationActivationAttempt requireHistoryAttempt(
+            BoundedReadBudget budget) {
         final var attempt = Objects.requireNonNull(
-                TargetMigrationStore.readAttemptNative(target, plan, configuration.newReadBudget(nanos)),
-                "original durable activation attempt");
+                TargetMigrationStore.readAttemptNative(target, plan, budget), "original durable activation attempt");
         if (!Arrays.equals(
                 attempt.input().canonicalEnvelope(), recoveredRoot.activation().canonicalEnvelope())) {
             throw new IllegalStateException("actual Native65/69 disagree about original A");
         }
-        importer = TargetMigrationImporter.resume(
-                target, plan, inputs.importLimits(), inputs, configuration.newReadBudget(nanos));
-        candidate = importer.resumeSealed(attempt.candidate(), configuration.newReadBudget(nanos));
+        return target.withReadView(historyView, () -> attempt);
+    }
+
+    /** Original pre-T CHECKPOINT flight, after per-Owner input acquisition and before either SDK opens. */
+    private void verifyHistoryActivation(Runnable current) {
+        final var budget = configuration.newReadBudget(nanos);
+        final var history = reopenedSource.migrationRecoveryHistory(this);
+        if (!recoveredRoot.equals(TargetMigrationStore.readRootNative(target, budget))) {
+            throw new IllegalStateException("history verification changed the original activation");
+        }
+        final var attempt = requireHistoryAttempt(budget);
+        importer = TargetMigrationImporter.resume(target, plan, inputs.importLimits(), inputs, budget);
+        candidate = importer.resumeSealed(attempt.candidate(), budget, history);
         exact = TargetMigrationControlMutationFactory.Prepared.restore(attempt.control(), attempt.input());
-        activated = TargetMigrationStore.resumeActivated(
+        final var verified = TargetMigrationStore.resumeActivated(
                 candidate,
                 attempt.control(),
                 attempt.input(),
                 recoveredRoot.activatedAt().source(),
                 inputs.activationAuthority(),
-                configuration.newReadBudget(nanos));
+                budget);
         inputs.requireCompatibilityCurrent(plan, target.metadata());
         inputs.requireReplayRetention(plan, recoveredTargetCut);
-        captureSourceFrames();
         current.run();
-        state = State.HISTORY;
+        if (history != null) {
+            history.localProtection().run();
+        }
+        activated = target.withReadView(historyView, () -> {
+            if (!budget.beforeTimedWork()) {
+                throw budget.incomplete();
+            }
+            return verified;
+        });
     }
 
     private void recoverArchive(Runnable current) {

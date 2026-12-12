@@ -402,6 +402,15 @@ final class ManagedPulsarCheckpoint {
                                     local.run();
                                     requireCurrent(recovery.leases(), recovery.acquiring());
                                     final var frozen = loadHistory(originals, deps);
+                                    assertEquals(3, frozen.outcomes().size());
+                                    for (var row : frozen.outcomes()) {
+                                        assertEquals(
+                                                ((KafkaSourcePosition) row.original()
+                                                                        .source())
+                                                                .offset()
+                                                        == 7,
+                                                row.authority() == null);
+                                    }
                                     requireCurrent(recovery.leases(), recovery.acquiring());
                                     return frozen;
                                 });
@@ -520,7 +529,7 @@ final class ManagedPulsarCheckpoint {
         }
     }
 
-    private static TargetSourceRecoveryInputs.OutcomeCut loadHistory(
+    static TargetSourceRecoveryInputs.OutcomeCut loadHistory(
             TargetCheckpointOutcomeAuthority.Originals originals, TargetCheckpointDependencies deps) {
         final var scope = deps.root().root().scope();
         final var admitted = originals.admissions().getFirst();
@@ -554,10 +563,8 @@ final class ManagedPulsarCheckpoint {
                                     input.image(),
                                     input.source())
                     : null;
-            assertEquals(((KafkaSourcePosition) input.source()).offset() == 7, resolved == null);
             outcomes.add(new TargetSourceRecoveryInputs.OriginalOutcome(input, resolved));
         }
-        assertEquals(3, outcomes.size());
         // The controlled hold reserves one MiB for the local verifier snapshots and physical receipts.
         long retained = (1L << 20) + admitted.canonicalBytes().length;
         for (final var outcome : outcomes) {

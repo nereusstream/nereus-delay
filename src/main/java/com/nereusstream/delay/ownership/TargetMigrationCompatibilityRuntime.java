@@ -373,11 +373,15 @@ public final class TargetMigrationCompatibilityRuntime {
         }
     }
 
-    synchronized void bind(TargetSourceApplyRuntime actual, ShardStore actualStore) {
+    synchronized void bind(
+            TargetSourceApplyRuntime actual,
+            ShardStore actualStore,
+            com.nereusstream.delay.runtime.TargetStoreBootstrap.RecoveryHistory history) {
         if (stopping || runtime != null && runtime != actual && !ioExited(runtime)) {
             throw new IllegalStateException("previous original migration compatibility binding has not exited");
         }
         if (runtime == actual) {
+            requireBinding(actual);
             return;
         }
         process.requireMigrationCompatibility(root, actual, actualStore);
@@ -388,9 +392,17 @@ public final class TargetMigrationCompatibilityRuntime {
         runtime = Objects.requireNonNull(actual);
         bindingStopped = false;
         localArchiveOwner = actual.migrationArchiveLocalGuard(actualStore, graph.resources(), root.ownerClock());
-        importer = TargetMigrationImporter.resume(
-                target, plan, inputs.importLimits(), new CompatibilityHeld(), configuration.newReadBudget(nanos));
-        candidate = importer.resumeSealed(sealedCandidate, configuration.newReadBudget(nanos));
+        try {
+            final var budget = configuration.newReadBudget(nanos);
+            importer = TargetMigrationImporter.resume(
+                    target, plan, inputs.importLimits(), new CompatibilityHeld(), budget);
+            candidate = takeover == null
+                    ? importer.resumeSealed(sealedCandidate, budget, history)
+                    : importer.resumeSealed(sealedCandidate, configuration.newReadBudget(nanos));
+        } catch (RuntimeException | Error failure) {
+            bindingStopped = true;
+            throw failure;
+        }
         if (takeover != null) {
             archiveBackend = TargetStoreBackend.forMigration(
                     target,

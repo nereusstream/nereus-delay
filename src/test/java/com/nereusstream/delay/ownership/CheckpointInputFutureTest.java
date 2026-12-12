@@ -17,6 +17,53 @@ import org.junit.jupiter.api.Test;
 
 class CheckpointInputFutureTest {
     @Test
+    void migrationCannotHandoffBeforeItsFinalOwnedGuardSucceeds() throws Exception {
+        try (var executor = new ThreadPoolExecutor(
+                1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(2), new ThreadPoolExecutor.AbortPolicy())) {
+            final var prepared = new AtomicBoolean();
+            final var finalGuard = new CountDownLatch(1);
+            final var release = new CountDownLatch(1);
+            final var revoked = new IllegalStateException("original migration retention revoked at exit");
+            final var owned = OwnedCheckpointIo.submit(
+                    guard -> {
+                        guard.run();
+                        prepared.set(true);
+                        return true;
+                    },
+                    () -> {
+                        if (prepared.get()) {
+                            finalGuard.countDown();
+                            try {
+                                assertTrue(release.await(5, TimeUnit.SECONDS));
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(interrupted);
+                            }
+                            throw revoked;
+                        }
+                    },
+                    executor);
+            try {
+                assertTrue(finalGuard.await(5, TimeUnit.SECONDS));
+                assertFalse(TargetMigrationProcessDriver.completedOperation(owned));
+            } finally {
+                release.countDown();
+            }
+            final var failed =
+                    assertThrows(ExecutionException.class, () -> owned.receipt().get(5, TimeUnit.SECONDS));
+            assertSame(revoked, failed.getCause());
+            assertTrue(owned.operationExited());
+            assertTrue(owned.ioExited());
+            assertSame(
+                    revoked,
+                    assertThrows(
+                                    java.util.concurrent.CompletionException.class,
+                                    () -> TargetMigrationProcessDriver.completedOperation(owned))
+                            .getCause());
+        }
+    }
+
+    @Test
     void stopAfterAsyncCloseStartsCannotDiscardItsPendingCompletion() throws Exception {
         try (var executor = new ThreadPoolExecutor(
                 1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(2), new ThreadPoolExecutor.AbortPolicy())) {

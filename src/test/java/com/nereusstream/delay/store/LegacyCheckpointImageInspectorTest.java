@@ -125,6 +125,7 @@ import com.nereusstream.delay.protocol.TargetQuotaAccounting;
 import com.nereusstream.delay.protocol.TargetQuotaAggregate;
 import com.nereusstream.delay.protocol.TargetQuotaAttemptBudget;
 import com.nereusstream.delay.protocol.TargetQuotaBookkeeping;
+import com.nereusstream.delay.protocol.TargetQuotaIdentity;
 import com.nereusstream.delay.protocol.TargetQuotaIncarnation;
 import com.nereusstream.delay.protocol.TargetQuotaMutation;
 import com.nereusstream.delay.protocol.TargetQuotaPayloadOwner;
@@ -1174,6 +1175,9 @@ class LegacyCheckpointImageInspectorTest {
 
         TargetCheckpointOutcomeAuthority.Originals originals();
 
+        TargetStoreBootstrap.RecoveryHistory recoveryHistory(
+                ShardStore store, TargetCheckpointDependencies prior, TargetStoreBackend.CommitGuard ownerGuard);
+
         TargetStoreBackend.CommitGuard ownerGuard(ShardStore store);
 
         void releaseOwner();
@@ -1451,7 +1455,9 @@ class LegacyCheckpointImageInspectorTest {
                                     store,
                                     check,
                                     terminal,
-                                    log instanceof ManagedLog managed ? managed : null);
+                                    log instanceof ManagedLog managed
+                                            ? new ManagedResume(managed, keys, limits)
+                                            : null);
                         }
                     } else if (service == Service.ABANDON) {
                         final var proof = abandonOnTarget(
@@ -3191,8 +3197,12 @@ class LegacyCheckpointImageInspectorTest {
             ShardStore previous,
             PreparedImport check,
             TargetCheckpointDependencies expected,
-            ManagedLog managed,
+            ManagedResume recovery,
             LegacyMigrationBundle.TargetRow... protectedRows) {
+        final var managed = recovery == null ? null : recovery.log();
+        if (managed != null) {
+            check.captureSettledCharges(expected);
+        }
         previous.close();
         final var scope = check.plan.scope();
         try (var store = ShardStore.openTarget(config, scope.shard(), resources)) {
@@ -3210,6 +3220,8 @@ class LegacyCheckpointImageInspectorTest {
                         hold.requireCurrent();
                         return managed.ownerGuard(store);
                     };
+                    recovery.requireResumed(store, check, expected);
+                    assertEquals(sequence, store.latestSequenceNumber());
                     final var missing = assertThrows(
                             IllegalStateException.class,
                             () -> TargetStoreBootstrap.reopen(
@@ -3304,6 +3316,65 @@ class LegacyCheckpointImageInspectorTest {
             }
             assertEquals(sequence, store.latestSequenceNumber());
             return after;
+        }
+    }
+
+    private record ManagedResume(ManagedLog log, LocalActivation keys, TargetMigrationImporter.Limits limits) {
+        void requireResumed(ShardStore store, PreparedImport check, TargetCheckpointDependencies before) {
+            final var plan = check.plan;
+            final var attempt = TargetMigrationStore.readAttemptNative(store, plan, importBudget());
+            assertEquals(check.intent, attempt);
+            final var importer = TargetMigrationImporter.resume(store, plan, limits, check, importBudget());
+            try (var owner = log.ownerGuard(store)) {
+                final var held = log.recoveryHistory(store, before, owner);
+                final var missing = assertThrows(
+                        IllegalStateException.class, () -> importer.resumeSealed(attempt.candidate(), importBudget()));
+                assertTrue(missing.getMessage().contains("original signed Outcome history"));
+                final var records = held.originals();
+                final var denied = new TargetCheckpointOutcomeAuthority.Originals(
+                        records.admissions(),
+                        records.outcomes(),
+                        records.maximumRecords(),
+                        records.maximumBytes(),
+                        records.admissionHistory(),
+                        records.admissionAuthority(),
+                        records.outcomeHistory(),
+                        (scope, author, image, source) -> {
+                            assertFalse(Thread.holdsLock(store));
+                            if (source.equals(held.source())) {
+                                assertEquals(SystemMutationType.EVIDENCE_RESOLUTION, image.type());
+                                return null;
+                            }
+                            return records.outcomeAuthority().resolve(scope, author, image, source);
+                        });
+                final var revoked = new TargetStoreBootstrap.RecoveryHistory(
+                        held.source(), held.sequence(), held.lineage(), denied, held.localProtection());
+                assertEquals(
+                        "original APPLIED Outcome is unauthorized: UNAUTHORIZED_SYSTEM_MUTATION",
+                        assertThrows(
+                                        IllegalArgumentException.class,
+                                        () -> importer.resumeSealed(attempt.candidate(), importBudget(), revoked))
+                                .getMessage());
+                final var candidate = importer.resumeSealed(attempt.candidate(), importBudget(), held);
+                assertEquals(check.settledCharges, candidate.summary());
+                final var exact =
+                        TargetMigrationControlMutationFactory.Prepared.restore(attempt.control(), attempt.input());
+                final var at = before.migrationRoot().activatedAt().source();
+                final var activated = TargetMigrationStore.resumeActivated(
+                        candidate,
+                        exact.control(),
+                        exact.mutation(),
+                        at,
+                        keys.authority(check, at, keys.management.getPublic()),
+                        importBudget());
+                assertEquals(before.migrationRoot(), activated.migration());
+                assertEquals(ApplyStatus.APPLIED, activated.result().applyStatus());
+                activated.requireCurrent();
+                held.localProtection().run();
+                log.requireOwner();
+                assertEquals(before.root().source(), store.appliedShardLogPosition());
+                assertEquals(before.root().mutationSequence(), store.shardMutationSequence());
+            }
         }
     }
 
@@ -4594,6 +4665,7 @@ class LegacyCheckpointImageInspectorTest {
         private TargetQueueState queueAtC;
         private TargetMigrationObjectReference candidate;
         private TargetMigrationImporter.ImportSummary expected;
+        private TargetMigrationImporter.ImportSummary settledCharges;
         private TargetMigrationControlMutationFactory.Prepared exact;
         private TargetMigrationActivationAttempt intent;
         private TargetMigrationRoot recoveredRoot;
@@ -4802,9 +4874,36 @@ class LegacyCheckpointImageInspectorTest {
             return new TargetQuotaUsage(charge, 0, 0, 0, 0);
         }
 
+        // Freeze independently audited live charges before closing. Keep the original C proof for requireImage.
+        private void captureSettledCharges(TargetCheckpointDependencies live) {
+            assertEquals(recoveredRoot, live.migrationRoot());
+            assertEquals(intent, live.migrationAttempt());
+            assertEquals(List.of(recoveredPrefix), live.migrationPrefixes());
+            assertEquals(origins.size(), live.migrationOrigins().size());
+            assertTrue(live.migrationGuards().isEmpty());
+            final var shard = live.root().root();
+            final var charges = new java.util.HashMap<TargetQuotaIdentity, TargetQuotaUsage>();
+            live.quotaCounters().forEach(counter -> charges.put(counter.identity(), counter.usage()));
+            assertEquals(expected.actualCharges().keySet(), charges.keySet());
+            final long business = live.ownerRecordCount(shard.identity()) + live.ownerRecordCount(target.identity());
+            // This Store has exactly one activated root, original attempt and old-domain prefix.
+            final long projected =
+                    business - 3 - origins.size() - live.resultRecords().size();
+            settledCharges = new TargetMigrationImporter.ImportSummary(
+                    projected,
+                    origins.size(),
+                    0,
+                    charges,
+                    live.root().aggregate().usage());
+        }
+
         @Override
         public void requireComplete(TargetMigrationPlan exact, TargetMigrationImporter.ImportSummary summary) {
             assertEquals(plan, exact);
+            if (settledCharges != null) {
+                assertEquals(settledCharges, summary);
+                return;
+            }
             final var root = originalRoot();
             final var marker = TargetMigrationRoot.prepared(plan, root);
             final var book = new TargetQuotaBookkeeping(

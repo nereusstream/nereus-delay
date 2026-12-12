@@ -183,6 +183,54 @@ public final class CheckpointHistoryTestBridge {
         return held;
     }
 
+    /** Bind the actual reopened migration Store and the second live Owner without any restore Pin fixture. */
+    public static TargetStoreBootstrap.RecoveryHistory migratedHistory(
+            ShardStore store,
+            SourceAssignment assignment,
+            OwnerLease owner,
+            OwnerIdentity identity,
+            TargetCheckpointRootVerifier.RootProof proof,
+            TargetCheckpointSemanticSnapshot.Limits semantics,
+            BoundedReadBudget budget,
+            Runnable local,
+            Supplier<TargetSourceRecoveryInputs.OutcomeCut> originals) {
+        final long reservation = 4L << 20;
+        final var history = new TargetSourceRecoveryInputs.OutcomeHistory() {
+            public long reservedBytes() {
+                return reservation;
+            }
+
+            public TargetSourceRecoveryInputs.OutcomeCut load(
+                    TargetSourceRecoveryInputs.HistoryRequest request, Runnable guard) {
+                assertFalse(Thread.holdsLock(store));
+                guard.run();
+                assertEquals(proof.source(), request.source());
+                assertEquals(proof.mutationSequence(), request.sequence());
+                assertTrue(request.remainingReadRecords() >= 3);
+                assertTrue(request.remainingReadBytes() >= reservation);
+                assertEquals(reservation, request.remainingBytes());
+                final var result = originals.get();
+                guard.run();
+                return result;
+            }
+        };
+        final var bound = new TargetRecoveryOutcomeHistory(
+                store,
+                assignment,
+                owner,
+                identity,
+                proof.root().recoveryLineage(),
+                history,
+                reservation,
+                1 << 20,
+                new TargetCheckpointAdmissionInputs.Limits(1, semantics.maximumAdmissionFrameBytes()),
+                new TargetCheckpointOutcomeInputs.Limits(2, semantics.maximumBytes()),
+                semantics,
+                local);
+        bound.load(proof.source(), proof.mutationSequence(), budget, local);
+        return TargetRecoveryOutcomeHistory.forAudit(bound, store, assignment, owner);
+    }
+
     public record Captured(
             TargetCheckpointDependencies dependencies,
             List<AdmissionImage> admissions,

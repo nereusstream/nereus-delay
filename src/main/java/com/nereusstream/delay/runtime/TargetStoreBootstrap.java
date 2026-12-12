@@ -249,7 +249,7 @@ public final class TargetStoreBootstrap {
             return lineage.clone();
         }
 
-        private void requireCut(TargetCheckpointRootVerifier.RootProof proof) {
+        void requireCut(TargetCheckpointRootVerifier.RootProof proof) {
             if (sequence != proof.mutationSequence()
                     || !Arrays.equals(source.canonicalBytes(), proof.source().canonicalBytes())
                     || !Arrays.equals(lineage, proof.root().recoveryLineage())) {
