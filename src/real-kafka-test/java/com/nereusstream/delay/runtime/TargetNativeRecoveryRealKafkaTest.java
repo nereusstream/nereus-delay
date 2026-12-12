@@ -41,6 +41,7 @@ import com.nereusstream.delay.protocol.SystemMutationType;
 import com.nereusstream.delay.protocol.TargetDispatchCompatibility;
 import com.nereusstream.delay.protocol.TargetQueueState;
 import com.nereusstream.delay.protocol.TargetQuotaAttemptBudget;
+import com.nereusstream.delay.protocol.TargetQuotaScope;
 import com.nereusstream.delay.store.ColumnFamily;
 import com.nereusstream.delay.store.ShardStore;
 import com.nereusstream.delay.store.ShardStoreConfig;
@@ -52,6 +53,7 @@ import com.nereusstream.delay.store.WorkerRuntimeTestSupport;
 import com.nereusstream.delay.transport.TargetBaselineKafkaBroker;
 import java.nio.file.Path;
 import java.security.KeyPairGenerator;
+import java.security.PublicKey;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
@@ -221,8 +223,19 @@ class TargetNativeRecoveryRealKafkaTest {
             OxiaOwnerLeaseStore leases,
             OwnerLease lease)
             throws Exception {
-        final var scope = prior.fixture().scope;
-        final byte[] lineage = prior.fixture().lineage;
+        return appendRecoveryUnknown(broker, store, backend, prior.evidence(), leases, lease);
+    }
+
+    static RecoveryHold appendRecoveryUnknown(
+            TargetBaselineKafkaBroker broker,
+            ShardStore store,
+            TargetStoreBackend backend,
+            PriorAdmission prior,
+            OxiaOwnerLeaseStore leases,
+            OwnerLease lease)
+            throws Exception {
+        final var scope = prior.scope();
+        final byte[] lineage = prior.lineage();
         final var originalOwner = com.nereusstream.delay.protocol.TargetPublishAdmissionBody.decode(
                         prior.admission().canonicalBody())
                 .owner();
@@ -235,7 +248,7 @@ class TargetNativeRecoveryRealKafkaTest {
         assertEquals(originalOwner, reference.admittedOwner());
         assertArrayEquals(prior.attempt().canonicalBytes(), reference.attempt().canonicalBytes());
         broker.requireOriginalAndCaptureBarrier(prior.admission(), prior.source());
-        assertTrue(prior.admission().verifySignature(prior.fixture().keys.getPublic()));
+        assertTrue(prior.admission().verifySignature(prior.admissionKey()));
         final var original = reference.requireImage(prior.admission(), prior.source());
         final var admission = new TargetPublishAdmissionStore(backend, scope, lineage, 16, 1, 1)
                 .readRecovery(budget(), original, reads);
@@ -270,24 +283,25 @@ class TargetNativeRecoveryRealKafkaTest {
             return leaseGuard(leases, lease, store, true);
         };
         final var outcomes = new TargetPublishOutcomeStore(backend, scope, lineage, 16, 1, 1);
+        final var authorization = new TargetPublishOutcomeVerifier.Authorization(
+                key.getPublic(),
+                ProtocolTuple.currentSystemMutation(),
+                owner,
+                1,
+                1_000,
+                30_000,
+                (exactScope, exactAuthor, exactPosition, time) -> scope.equals(exactScope)
+                        && owner.equals(exactAuthor.asOwnerIdentity())
+                        && at.equals(exactPosition)
+                        && context.observedAt().equals(time),
+                new TargetPublishOutcomeVerifier.RetryContext(original, original, prior.policy()));
         final var prepared = outcomes.prepareFirst(budget(), image, at, (requested, author, actual, position) -> {
             assertEquals(scope, requested);
             assertEquals(owner, author.asOwnerIdentity());
             assertArrayEquals(image.encodeFrame(), actual.encodeFrame());
             assertEquals(at, position);
             assertEquals(lease.ownerEpoch(), store.runtimeMetadata().lastOpenedOwnerEpoch());
-            return new TargetPublishOutcomeVerifier.Authorization(
-                    key.getPublic(),
-                    ProtocolTuple.currentSystemMutation(),
-                    owner,
-                    1,
-                    1_000,
-                    30_000,
-                    (exactScope, exactAuthor, exactPosition, time) -> scope.equals(exactScope)
-                            && author.equals(exactAuthor)
-                            && at.equals(exactPosition)
-                            && context.observedAt().equals(time),
-                    new TargetPublishOutcomeVerifier.RetryContext(original, original, prior.policy()));
+            return authorization;
         });
         final long priorSequence = store.shardMutationSequence();
         final var applied = outcomes.commit(prepared, writes);
@@ -310,10 +324,10 @@ class TargetNativeRecoveryRealKafkaTest {
         assertArrayEquals(applied.encode(), replayed.encode());
         assertEquals(after, store.latestSequenceNumber());
         requireCurrent(leases, lease);
-        return new RecoveryHold(image, at);
+        return new RecoveryHold(image, at, authorization);
     }
 
-    private static void requireUnknown(ShardStore store, Prior prior, KafkaSourcePosition at) {
+    private static void requireUnknown(ShardStore store, PriorAdmission prior, KafkaSourcePosition at) {
         final var before = prior.attempt();
         final var after = TargetQuotaAttemptBudget.decode(TargetValueEnvelope.decode(
                         store.get(ColumnFamily.META, before.key()), TargetQuotaAttemptBudget.VALUE_TYPE)
@@ -424,10 +438,37 @@ class TargetNativeRecoveryRealKafkaTest {
         };
     }
 
-    record RecoveryHold(SystemMutation mutation, KafkaSourcePosition source) {}
+    record RecoveryHold(
+            SystemMutation mutation,
+            KafkaSourcePosition source,
+            TargetPublishOutcomeVerifier.Authorization authorization) {}
 
     record Prior(
             TargetProtocolStoreTestFixture fixture,
+            RetryPolicySemantic policy,
+            SystemMutation admission,
+            KafkaSourcePosition source,
+            TargetQuotaAttemptBudget attempt,
+            OwnerLease lease,
+            byte[] storeIncarnation) {
+        PriorAdmission evidence() {
+            return new PriorAdmission(
+                    fixture.scope,
+                    fixture.lineage,
+                    fixture.keys.getPublic(),
+                    policy,
+                    admission,
+                    source,
+                    attempt,
+                    lease,
+                    storeIncarnation);
+        }
+    }
+
+    record PriorAdmission(
+            TargetQuotaScope scope,
+            byte[] lineage,
+            PublicKey admissionKey,
             RetryPolicySemantic policy,
             SystemMutation admission,
             KafkaSourcePosition source,

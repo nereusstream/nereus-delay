@@ -4,6 +4,7 @@ import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CapacityVector;
 import com.nereusstream.delay.protocol.DelayMessageId;
+import com.nereusstream.delay.protocol.EvidenceCursor;
 import com.nereusstream.delay.protocol.RecoveryCandidateKind;
 import com.nereusstream.delay.protocol.RecoveryCandidateRef;
 import com.nereusstream.delay.protocol.RecoveryFloorRef;
@@ -82,22 +83,24 @@ final class TargetCheckpointLedgerAudit {
             final ColumnFamilyHandle defaultHandle,
             final TargetCheckpointRootVerifier.RootProof proof,
             final TargetCheckpointRootVerifier.LedgerAuditLimits limits) {
-        return audit(new ImageSource(db, handles, defaultHandle), proof, limits, false);
+        return audit(new ImageSource(db, handles, defaultHandle), proof, limits, false, null);
     }
 
     static TargetCheckpointDependencies auditLive(
             final ShardStore store,
             final BoundedReadBudget readBudget,
             final TargetCheckpointRootVerifier.RootProof proof,
-            final TargetCheckpointRootVerifier.LedgerAuditLimits limits) {
-        return audit(new StoreSource(store, readBudget, limits.maxRecords()), proof, limits, true);
+            final TargetCheckpointRootVerifier.LedgerAuditLimits limits,
+            final TargetCheckpointOutcomeAuthority.Originals originals) {
+        return audit(new StoreSource(store, readBudget, limits.maxRecords()), proof, limits, true, originals);
     }
 
     private static TargetCheckpointDependencies audit(
             final LedgerSource source,
             final TargetCheckpointRootVerifier.RootProof proof,
             final TargetCheckpointRootVerifier.LedgerAuditLimits limits,
-            final boolean auditQuotaRecords) {
+            final boolean auditQuotaRecords,
+            final TargetCheckpointOutcomeAuthority.Originals originals) {
         final var dependencies = new TargetCheckpointDependencies.Builder(proof);
         final var budget = new Budget(limits);
         source.requireDefaultEmpty();
@@ -181,13 +184,14 @@ final class TargetCheckpointLedgerAudit {
         final List<TargetQuotaCounter> counters = new ArrayList<>();
         final List<TargetQuotaTotal> totals = new ArrayList<>();
         final var recovery = new RecoveryMetadata();
+        final var evidence = originals == null ? null : new ArrayList<EvidenceCursor>();
         final var rootCharge =
                 TargetRecordAccounting.resources(proof.bookkeeping().charge());
         merge(rebuilt, proof.root().identity(), rootCharge);
         merge(rebuilt, proof.root().tenantIdentity(), TargetRecordAccounting.resources(rootCharge.resources()));
         for (ColumnFamily family : ColumnFamily.values()) {
             source.scan(family, budget, (key, raw) -> {
-                if (!skipInfrastructure(family, key, raw, proof, counters, totals, rebuilt, recovery)) {
+                if (!skipInfrastructure(family, key, raw, proof, counters, totals, rebuilt, recovery, evidence)) {
                     final int type = TargetStoreBackend.businessType(family, key);
                     final byte[] payload = TargetValueEnvelope.decode(raw, type).payload();
                     if (family == ColumnFamily.ID && type == TargetScheduleBinding.VALUE_TYPE) {
@@ -732,7 +736,16 @@ final class TargetCheckpointLedgerAudit {
         }
         dependencies.captureRetentionDecisions(resultRows);
         final var complete = dependencies.finish(admissions);
-        com.nereusstream.delay.runtime.TargetPayloadObligationSummaryAudit.requireComplete(complete);
+        if (originals == null) {
+            com.nereusstream.delay.runtime.TargetPayloadObligationSummaryAudit.requireComplete(complete);
+        } else {
+            // Check only frozen preimages against this cut. Issuer and history access come after the read.
+            complete.withAdmissionImages(originals.admissions(), originals.maximumBytes());
+            com.nereusstream.delay.runtime.TargetPayloadObligationSummaryAudit.requireComplete(
+                    complete,
+                    complete.correlateOutcomeImages(originals.outcomes(), originals.maximumBytes()),
+                    evidence);
+        }
         com.nereusstream.delay.runtime.TargetMigrationArchiveStore.requireCheckpoint(complete);
         for (var history : complete.sourceHistories()) {
             if (history.input().type() == SystemMutationType.TARGET_RESOURCE_RECLAIM) {
@@ -1747,7 +1760,8 @@ final class TargetCheckpointLedgerAudit {
             final List<TargetQuotaCounter> counters,
             final List<TargetQuotaTotal> totals,
             final Map<TargetQuotaIdentity, TargetQuotaUsage> rebuilt,
-            final RecoveryMetadata recovery) {
+            final RecoveryMetadata recovery,
+            final List<EvidenceCursor> evidence) {
         if (family != ColumnFamily.META || key.length < 2 || key[1] != TargetKeyCodec.KEY_FORMAT) {
             return false;
         }
@@ -1774,6 +1788,9 @@ final class TargetCheckpointLedgerAudit {
                     final var cursors = StoreRuntimeMetadata.decodeEvidenceCursors(payload);
                     StoreRuntimeMetadata.requireEvidenceCursorScope(
                             cursors, 2, proof.metadata().shardId());
+                    if (evidence != null) {
+                        evidence.addAll(cursors);
+                    }
                     if (!cursors.isEmpty()) {
                         final var charge = TargetRecordAccounting.resources(proof.root()
                                 .accounting()
@@ -2043,7 +2060,7 @@ final class TargetCheckpointLedgerAudit {
 
         private void accept(
                 TargetRetirementLedgerCursor.InventoryView view, ColumnFamily family, byte[] key, byte[] raw) {
-            if (skipInfrastructure(family, key, raw, proof, counters, totals, rebuilt, recovery)) {
+            if (skipInfrastructure(family, key, raw, proof, counters, totals, rebuilt, recovery, null)) {
                 return;
             }
             final int selectedType = TargetStoreBackend.businessType(family, key);

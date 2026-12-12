@@ -90,13 +90,45 @@ public final class ProtocolTestFixtures {
             final CanonicalTargetPartition physical) {
         final var resource = physical.resource().kafka();
         final byte[] topicUuid = uuidBytes(resource.nativeTopicUuid());
+        return canonicalLaneTuple(
+                destination,
+                capability,
+                ordering,
+                physical,
+                Bytes.concat(
+                        Bytes.u8(AdapterKind.KAFKA.wireValue()),
+                        Bytes.lp32(Bytes.utf8(resource.authenticatedClusterId())),
+                        Bytes.u8(1),
+                        topicUuid,
+                        Bytes.lp32(topicUuid)));
+    }
+
+    public static byte[] canonicalPulsarLaneTuple(
+            ProfileRef destination, ProfileRef capability, OrderingMode ordering, CanonicalTargetPartition physical) {
+        final var resource = physical.resource().pulsar();
+        return canonicalLaneTuple(
+                destination,
+                capability,
+                ordering,
+                physical,
+                Bytes.concat(
+                        Bytes.u8(AdapterKind.PULSAR.wireValue()),
+                        Bytes.lp32(Bytes.utf8(resource.authenticatedClusterId())),
+                        Bytes.u8(2),
+                        resource.resourceIncarnation(),
+                        Bytes.u64beBits(resource.physicalTopicCreationTimestamp()),
+                        Bytes.lp32(Bytes.utf8(resource.physicalTopic()))));
+    }
+
+    private static byte[] canonicalLaneTuple(
+            ProfileRef destination,
+            ProfileRef capability,
+            OrderingMode ordering,
+            CanonicalTargetPartition physical,
+            byte[] identity) {
         return Bytes.concat(
                 Bytes.sha256(Bytes.utf8("fixture-tenant-routing-scope")),
-                Bytes.u8(AdapterKind.KAFKA.wireValue()),
-                Bytes.lp32(Bytes.utf8(resource.authenticatedClusterId())),
-                Bytes.u8(1),
-                topicUuid,
-                Bytes.lp32(topicUuid),
+                identity,
                 Bytes.u32be(physical.physicalPartition()),
                 Bytes.lp32(destination.profileId()),
                 Bytes.u64beBits(destination.version()),

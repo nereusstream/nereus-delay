@@ -29,7 +29,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /** Isolated K1 input log for the Store recovery test. Management and deployment authority remain local fixtures. */
-class TargetMigrationColdRecoveryRealKafkaTest {
+public class TargetMigrationColdRecoveryRealKafkaTest {
     @Test
     @Tag("real-service")
     void rebuildsShadowFromCommittedSourceAfterActivation(@TempDir Path tempDir) throws Exception {
@@ -47,13 +47,28 @@ class TargetMigrationColdRecoveryRealKafkaTest {
         }
     }
 
-    private static class KafkaLog implements LegacyCheckpointImageInspectorTest.MigrationLog, AutoCloseable {
-        private final ShardId shard = new ShardId(RouteIncarnation.random(), 0);
+    public abstract static class ManagedLog extends KafkaLog implements LegacyCheckpointImageInspectorTest.ManagedLog {
+        protected ManagedLog(ShardId shard) throws Exception {
+            super(4, shard);
+        }
+
+        protected final void migrate(Path directory) throws Exception {
+            LegacyCheckpointImageInspectorTest.publishAfterMigration(directory, this);
+        }
+    }
+
+    static class KafkaLog implements LegacyCheckpointImageInspectorTest.MigrationLog, AutoCloseable {
+        private final ShardId shard;
         private final List<KafkaSourcePosition> positions = new ArrayList<>();
         private final int initialCut;
-        final TargetBaselineKafkaBroker broker;
+        protected final TargetBaselineKafkaBroker broker;
 
         KafkaLog(int initialCut) throws Exception {
+            this(initialCut, new ShardId(RouteIncarnation.random(), 0));
+        }
+
+        KafkaLog(int initialCut, ShardId shard) throws Exception {
+            this.shard = shard;
             this.initialCut = initialCut;
             TargetBaselineKafkaBroker.requireSourceSdk(Path.of(required("kafkaClientJar")));
             broker = new TargetBaselineKafkaBroker(

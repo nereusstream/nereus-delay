@@ -84,6 +84,7 @@ import com.nereusstream.delay.protocol.ProtocolTestFixtures;
 import com.nereusstream.delay.protocol.ProtocolTuple;
 import com.nereusstream.delay.protocol.PublishAdmissionBody;
 import com.nereusstream.delay.protocol.PublishAdmissionBodyTest;
+import com.nereusstream.delay.protocol.PublishOutcomeBody;
 import com.nereusstream.delay.protocol.PulsarSourcePosition;
 import com.nereusstream.delay.protocol.QuotaGrantRef;
 import com.nereusstream.delay.protocol.ResolvedPayload;
@@ -466,30 +467,33 @@ class LegacyCheckpointImageInspectorTest {
             TargetQuotaIncarnation target) {}
 
     private static ObjectSchedule objectSchedule(Path tempDir, MigrationLog log, Service service) throws Exception {
+        final var managed = log instanceof ManagedLog actual ? actual : null;
         final var capability = new ProfileSemanticEnvelope(
                 ProfileKind.DELIVERY_CAPABILITY,
                 Bytes.utf8("capability"),
                 1,
-                new DeliveryCapabilitySemantic(
-                        AdapterKind.KAFKA,
-                        OutcomeCapability.AT_LEAST_ONCE,
-                        TimingCapability.ORDINARY_MANAGED,
-                        null,
-                        0,
-                        0,
-                        0,
-                        0,
-                        bytes(32, 44),
-                        bytes(32, 45),
-                        0,
-                        0));
+                managed != null
+                        ? managed.capability()
+                        : new DeliveryCapabilitySemantic(
+                                AdapterKind.KAFKA,
+                                OutcomeCapability.AT_LEAST_ONCE,
+                                TimingCapability.ORDINARY_MANAGED,
+                                null,
+                                0,
+                                0,
+                                0,
+                                0,
+                                bytes(32, 44),
+                                bytes(32, 45),
+                                0,
+                                0));
         final var physical = log instanceof OrdinaryLog ordinary ? ordinary.target() : null;
         final var destination = new ProfileSemanticEnvelope(
                 ProfileKind.DESTINATION,
                 Bytes.utf8("destination"),
                 1,
                 new DestinationProfileSemantic(
-                        AdapterKind.KAFKA,
+                        managed != null ? AdapterKind.PULSAR : AdapterKind.KAFKA,
                         physical != null
                                 ? physical.resource()
                                 : BrokerResourceIdentity.kafka(new KafkaBrokerResourceIdentity(
@@ -530,8 +534,14 @@ class LegacyCheckpointImageInspectorTest {
             final var config = ShardStoreConfig.defaults(tempDir.resolve("pending-store"));
             final var tuple = physical == null
                     ? ProtocolTestFixtures.canonicalKafkaLaneTuple(destination.ref(), capability.ref(), order)
-                    : ProtocolTestFixtures.canonicalKafkaLaneTuple(
-                            destination.ref(), capability.ref(), order, physical);
+                    : managed != null
+                            ? ProtocolTestFixtures.canonicalPulsarLaneTuple(
+                                    destination.ref(), capability.ref(), order, physical)
+                            : ProtocolTestFixtures.canonicalKafkaLaneTuple(
+                                    destination.ref(), capability.ref(), order, physical);
+            if (physical != null) {
+                assertEquals(physical, CanonicalTargetPartition.fromLaneTuple(tuple));
+            }
             final var mapping = legacyMapping(tuple);
             final var image = tempDir.resolve("pending-checkpoint");
             final var checkpointId = bytes(16, 21);
@@ -1118,6 +1128,20 @@ class LegacyCheckpointImageInspectorTest {
                 throws Exception;
     }
 
+    interface ManagedLog extends OrdinaryLog {
+        DeliveryCapabilitySemantic capability();
+
+        OwnerLease acquireOwner(ShardStore store, TargetMigrationPlan plan, SystemMutation activation) throws Exception;
+
+        void requireOwner();
+
+        TargetCheckpointOutcomeAuthority.Originals originals();
+
+        TargetStoreBackend.CommitGuard ownerGuard(ShardStore store);
+
+        void releaseOwner();
+    }
+
     static void publishAfterMigration(Path directory, OrdinaryLog log) throws Exception {
         migrateSchedule(directory, Service.ORDINARY, log);
     }
@@ -1369,7 +1393,13 @@ class LegacyCheckpointImageInspectorTest {
                         final var terminal = requireOrdinaryExecution(
                                 store, check, activated, keys, (OrdinaryLog) log, old, copy, f.spec(), retry);
                         if (terminal != null) {
-                            auditRetainedAfterReopen(config, resources, store, check, terminal);
+                            auditRetainedAfterReopen(
+                                    config,
+                                    resources,
+                                    store,
+                                    check,
+                                    terminal,
+                                    log instanceof ManagedLog managed ? managed : null);
                         }
                     } else if (service == Service.ABANDON) {
                         final var proof = abandonOnTarget(
@@ -1454,21 +1484,37 @@ class LegacyCheckpointImageInspectorTest {
             }
         }
         final long now = log == null ? original.timeEpochMs() : System.currentTimeMillis();
+        final var managed = log instanceof ManagedLog actual ? actual : null;
         final var leases = new InMemoryOwnerLeaseStore();
-        final var acquiring =
-                leases.acquire(scope.shard(), "ordinary", now, 60_000).orElseThrow();
-        final var lease = leases.transition(acquiring, ShardLifecycleState.ACTIVE_FOR_COMMANDS)
-                .orElseThrow();
+        final OwnerLease lease;
+        if (managed == null) {
+            final var acquiring =
+                    leases.acquire(scope.shard(), "ordinary", now, 60_000).orElseThrow();
+            lease = leases.transition(acquiring, ShardLifecycleState.ACTIVE_FOR_COMMANDS)
+                    .orElseThrow();
+        } else {
+            lease = managed.acquireOwner(store, plan, activated.migration().activation());
+        }
         try {
             final var owner = new OwnerIdentity(keys.deployment, bytes(32, 82), lease.ownerEpoch(), lease.leaseToken());
-            final Runnable guard = () -> {
+            final Runnable current = () -> {
                 check.requireLocalCurrent();
-                final var actual = leases.current(scope.shard()).orElseThrow();
-                assertTrue(lease.sameIdentity(actual));
-                assertEquals(ShardLifecycleState.ACTIVE_FOR_COMMANDS, actual.state());
-                assertTrue(actual.validAt(log == null ? now : System.currentTimeMillis()));
-                assertTrue(actual.matchesTargetPublishOwner(owner));
                 assertArrayEquals(plan.newStore(), store.metadata().storeIncarnation());
+                if (managed != null) {
+                    managed.requireOwner();
+                } else {
+                    final var actual = leases.current(scope.shard()).orElseThrow();
+                    assertTrue(lease.sameIdentity(actual));
+                    assertEquals(ShardLifecycleState.ACTIVE_FOR_COMMANDS, actual.state());
+                    assertTrue(actual.validAt(log == null ? now : System.currentTimeMillis()));
+                }
+            };
+            final Runnable guard = () -> {
+                current.run();
+                assertTrue(lease.matchesTargetPublishOwner(owner));
+                if (managed != null) {
+                    assertEquals(lease.ownerEpoch(), store.runtimeMetadata().lastOpenedOwnerEpoch());
+                }
             };
             final var activation = activated.migration().activatedAt();
             final var initial = aggregate(store, activated.root()).usage().resources();
@@ -1579,17 +1625,21 @@ class LegacyCheckpointImageInspectorTest {
                     spec.capability(),
                     guard,
                     (mutation, position) -> {
-                        guard.run();
+                        current.run();
                         final var applied = TargetMigrationTargetApplied.read(
                                 copy,
                                 store,
                                 plan,
                                 new SourceReplayMutation(mutation, position, null, null),
                                 importBudget(),
-                                guard);
+                                current);
+                        final var result = applied.outcome().systemMutationResult();
+                        assertEquals(ApplyStatus.APPLIED, result.applyStatus());
                         assertEquals(
-                                StableCode.OK,
-                                applied.outcome().systemMutationResult().stableCode());
+                                managed != null && mutation.type() == SystemMutationType.PUBLISH_OUTCOME
+                                        ? StableCode.RECOVERY_FIRST_SEND_UNCERTAIN
+                                        : StableCode.OK,
+                                result.stableCode());
                         old.applyMigrationTargetPosition(applied);
                         assertEquals(position, copy.store().appliedShardLogPosition());
                         assertEquals(position, store.appliedShardLogPosition());
@@ -1598,7 +1648,7 @@ class LegacyCheckpointImageInspectorTest {
                     RETRY,
                     payload,
                     ResolvedPayload.of(bytes));
-            guard.run();
+            current.run();
             final var sequence = store.latestSequenceNumber();
             final var replay = new TargetSystemReplayStore(backend, scope, plan.newLineage(), 16, 1);
             final var originalResult = replay.commit(
@@ -1609,7 +1659,9 @@ class LegacyCheckpointImageInspectorTest {
             assertEquals(ApplyStatus.APPLIED, originalResult.applyStatus());
             assertEquals(StableCode.OK, originalResult.stableCode());
             final var ledger = backend.guardedRead(
-                    importBudget(), reader -> reader.auditLedger(PreparedImport.LEDGER), check::guard);
+                    importBudget(),
+                    reader -> reader.auditLedger(PreparedImport.LEDGER, managed == null ? null : managed.originals()),
+                    check::guard);
             final var id = original.messageId();
             assertEquals(
                     GenerationAggregateState.PUBLISHED,
@@ -1628,7 +1680,10 @@ class LegacyCheckpointImageInspectorTest {
             assertEquals(sequence, store.latestSequenceNumber());
             return ledger;
         } finally {
-            assertTrue(leases.release(lease));
+            if (managed == null) {
+                assertTrue(leases.release(lease));
+            }
+            // The managed fixture holds its successor through the physical reopen, including failure cleanup.
         }
     }
 
@@ -2720,19 +2775,86 @@ class LegacyCheckpointImageInspectorTest {
             PreparedImport check,
             TargetCheckpointDependencies expected,
             LegacyMigrationBundle.TargetRow... protectedRows) {
+        return auditRetainedAfterReopen(config, resources, previous, check, expected, null, protectedRows);
+    }
+
+    private static TargetCheckpointDependencies auditRetainedAfterReopen(
+            ShardStoreConfig config,
+            SharedRocksDbResources resources,
+            ShardStore previous,
+            PreparedImport check,
+            TargetCheckpointDependencies expected,
+            ManagedLog managed,
+            LegacyMigrationBundle.TargetRow... protectedRows) {
         previous.close();
         final var scope = check.plan.scope();
         try (var store = ShardStore.openTarget(config, scope.shard(), resources)) {
             final long sequence = store.latestSequenceNumber();
-            final var reopened = TargetStoreBootstrap.reopen(
-                    store,
-                    scope,
-                    new TargetStoreBackend.WriteLimits(128, 1 << 20),
-                    importBudget(),
-                    check::guard,
-                    PreparedImport.LEDGER);
+            final var limits = new TargetStoreBackend.WriteLimits(128, 1 << 20);
+            final TargetStoreBootstrap.Reopened reopened;
+            final var originals = managed == null ? null : managed.originals();
+            if (managed == null) {
+                reopened = TargetStoreBootstrap.reopen(
+                        store, scope, limits, importBudget(), check::guard, PreparedImport.LEDGER);
+            } else {
+                try (var hold = check.guard(store.metadata(), scope)) {
+                    final TargetStoreBackend.ReadAuthority reads = (metadata, requested) -> {
+                        assertEquals(scope, requested);
+                        hold.requireCurrent();
+                        return managed.ownerGuard(store);
+                    };
+                    final var missing = assertThrows(
+                            IllegalStateException.class,
+                            () -> TargetStoreBootstrap.reopen(
+                                    store, scope, limits, importBudget(), reads, PreparedImport.LEDGER));
+                    assertTrue(missing.getMessage().contains("original signed Outcome history"));
+                    final var incomplete = new TargetCheckpointOutcomeAuthority.Originals(
+                            originals.admissions(),
+                            List.of(originals.outcomes().getFirst()),
+                            originals.maximumRecords(),
+                            originals.maximumBytes(),
+                            originals.admissionHistory(),
+                            originals.admissionAuthority(),
+                            originals.outcomeHistory(),
+                            originals.outcomeAuthority());
+                    final var gap = assertThrows(
+                            IllegalArgumentException.class,
+                            () -> TargetStoreBootstrap.reopen(
+                                    store, scope, limits, importBudget(), reads, PreparedImport.LEDGER, incomplete));
+                    assertTrue(gap.getMessage().contains("every original input"));
+                    final var untrusted = new TargetCheckpointOutcomeAuthority.Originals(
+                            originals.admissions(),
+                            originals.outcomes(),
+                            originals.maximumRecords(),
+                            originals.maximumBytes(),
+                            originals.admissionHistory(),
+                            (s, writer, image, at) -> {
+                                assertFalse(Thread.holdsLock(store));
+                                return null;
+                            },
+                            originals.outcomeHistory(),
+                            originals.outcomeAuthority());
+                    final var denied = assertThrows(
+                            IllegalArgumentException.class,
+                            () -> TargetStoreBootstrap.reopen(
+                                    store, scope, limits, importBudget(), reads, PreparedImport.LEDGER, untrusted));
+                    assertTrue(denied.getMessage().contains("retained Admission is unauthorized"));
+                    assertEquals(sequence, store.latestSequenceNumber());
+                    reopened = TargetStoreBootstrap.reopen(
+                            store, scope, limits, importBudget(), reads, PreparedImport.LEDGER, originals);
+                    hold.requireCurrent();
+                    managed.requireOwner();
+                    final var original = originals.outcomes().getLast().image();
+                    final var cursor = PublishOutcomeBody.decodeEvidenceResolution(original.canonicalBody())
+                            .evidenceCursor();
+                    assertEquals(List.of(cursor), store.runtimeMetadata().evidenceCursors());
+                }
+            }
             final var after = reopened.backend()
-                    .guardedRead(importBudget(), reader -> reader.auditLedger(PreparedImport.LEDGER), check::guard);
+                    .guardedRead(
+                            importBudget(),
+                            reader -> reader.auditLedger(PreparedImport.LEDGER, originals),
+                            check::guard);
             assertEquals(expected.migrationRoot(), after.migrationRoot());
             assertEquals(expected.migrationPrefixes(), after.migrationPrefixes());
             for (var row : protectedRows) {

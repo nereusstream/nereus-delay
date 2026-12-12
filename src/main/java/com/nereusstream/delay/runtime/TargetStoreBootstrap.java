@@ -24,6 +24,7 @@ import com.nereusstream.delay.store.ColumnFamily;
 import com.nereusstream.delay.store.ShardStore;
 import com.nereusstream.delay.store.StoreMetadata;
 import com.nereusstream.delay.store.TargetCheckpointDependencies;
+import com.nereusstream.delay.store.TargetCheckpointOutcomeAuthority;
 import com.nereusstream.delay.store.TargetCheckpointRootVerifier;
 import com.nereusstream.delay.store.TargetKeyCodec;
 import com.nereusstream.delay.store.TargetStoreBackend;
@@ -207,6 +208,18 @@ public final class TargetStoreBootstrap {
             final TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits) {
         return reopen0(store, scope, limits, budget, reads, ledgerLimits, 0).reopened();
     }
+    /** Reopens with protected original Source history for attempts settled by evidence resolution. */
+    public static Reopened reopen(
+            final ShardStore store,
+            final TargetQuotaScope scope,
+            final TargetStoreBackend.WriteLimits limits,
+            final BoundedReadBudget budget,
+            final TargetStoreBackend.ReadAuthority reads,
+            final TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,
+            final TargetCheckpointOutcomeAuthority.Originals originals) {
+        return reopen0(store, scope, limits, budget, reads, ledgerLimits, 0, false, Objects.requireNonNull(originals))
+                .reopened();
+    }
     /** Retains this existing complete fold only while post-T startup authenticates its original raw archive inputs. */
     public static Reopened reopenForArchiveRecovery(
             final ShardStore store,
@@ -215,7 +228,7 @@ public final class TargetStoreBootstrap {
             final BoundedReadBudget budget,
             final TargetStoreBackend.ReadAuthority reads,
             final TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits) {
-        return reopen0(store, scope, limits, budget, reads, ledgerLimits, 0, true)
+        return reopen0(store, scope, limits, budget, reads, ledgerLimits, 0, true, null)
                 .reopened();
     }
 
@@ -254,7 +267,7 @@ public final class TargetStoreBootstrap {
             final TargetStoreBackend.ReadAuthority reads,
             final TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,
             final long maximumRetainedBytes) {
-        return reopen0(store, scope, limits, budget, reads, ledgerLimits, maximumRetainedBytes, false);
+        return reopen0(store, scope, limits, budget, reads, ledgerLimits, maximumRetainedBytes, false, null);
     }
 
     private static ReopenResult reopen0(
@@ -265,7 +278,8 @@ public final class TargetStoreBootstrap {
             final TargetStoreBackend.ReadAuthority reads,
             final TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,
             final long maximumRetainedBytes,
-            final boolean retainArchiveDependencies) {
+            final boolean retainArchiveDependencies,
+            final TargetCheckpointOutcomeAuthority.Originals originals) {
         Objects.requireNonNull(store, "store");
         Objects.requireNonNull(scope, "scope");
         Objects.requireNonNull(limits, "limits");
@@ -340,15 +354,21 @@ public final class TargetStoreBootstrap {
                 bookkeeping.mutation().requireAtOrBefore(aggregate.mutation());
                 final var proof = new TargetCheckpointRootVerifier.RootProof(
                         store.metadata(), source, sequence, persistedRoot, bookkeeping, aggregate);
-                final var dependencies =
-                        TargetCheckpointRootVerifier.auditLiveStoreDependencies(store, proof, ledgerLimits, budget);
+                final var dependencies = TargetCheckpointRootVerifier.auditLiveStoreDependencies(
+                        store, proof, ledgerLimits, budget, originals);
                 return new ReopenFacts(
                         proof,
                         dependencies,
                         maximumRetainedBytes == 0 ? null : sloFacts(proof, dependencies, maximumRetainedBytes));
             });
+            if (originals != null) {
+                originals.authenticate(plan.value().dependencies(), budget, guard::requireCurrent);
+            }
             return store.withReadView(plan.view(), () -> {
                 guard.requireCurrent();
+                if (originals != null && !budget.beforeTimedWork()) {
+                    throw budget.incomplete();
+                }
                 final var root = plan.value().proof().root();
                 final var reopened = new Reopened(
                         new TargetStoreBackend(

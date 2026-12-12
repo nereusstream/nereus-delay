@@ -16,6 +16,7 @@ import com.nereusstream.delay.ownership.TargetChannelControlMutationFactory;
 import com.nereusstream.delay.ownership.TargetPublishAdmissionMutationFactory;
 import com.nereusstream.delay.protocol.ArtifactGenerationSet;
 import com.nereusstream.delay.protocol.Bytes;
+import com.nereusstream.delay.protocol.CanonicalTargetPartition;
 import com.nereusstream.delay.protocol.CapacityDimension;
 import com.nereusstream.delay.protocol.CapacityVector;
 import com.nereusstream.delay.protocol.ChannelKind;
@@ -26,6 +27,7 @@ import com.nereusstream.delay.protocol.ControlRoleSet;
 import com.nereusstream.delay.protocol.CredentialUseKind;
 import com.nereusstream.delay.protocol.CredentialUseLease;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
+import com.nereusstream.delay.protocol.OutcomeCapability;
 import com.nereusstream.delay.protocol.ProfileSemanticEnvelope;
 import com.nereusstream.delay.protocol.ProtocolTuple;
 import com.nereusstream.delay.protocol.ShardSubject;
@@ -60,9 +62,31 @@ public final class MigratedKafkaAdmission {
     private final KeyPair keys;
     private final SystemMutation admission;
     private final KafkaSourcePosition admissionSource;
+    private final TargetPublishAdmissionVerifier.Authorization authorization;
+
+    TargetPublishAdmissionVerifier.Authorization originalAuthorization() {
+        return authorization;
+    }
 
     public static MigratedKafkaAdmission admit(
             TargetBaselineKafkaBroker broker,
+            ShardStore store,
+            TargetStoreBackend backend,
+            TargetQuotaScope scope,
+            byte[] lineage,
+            TargetClaimRecord claim,
+            ProfileSemanticEnvelope destination,
+            ProfileSemanticEnvelope capability,
+            Runnable guard,
+            BiConsumer<SystemMutation, KafkaSourcePosition> shadow)
+            throws Exception {
+        return admit(
+                broker, broker.target(), store, backend, scope, lineage, claim, destination, capability, guard, shadow);
+    }
+
+    static MigratedKafkaAdmission admit(
+            TargetBaselineKafkaBroker broker,
+            CanonicalTargetPartition physical,
             ShardStore store,
             TargetStoreBackend backend,
             TargetQuotaScope scope,
@@ -85,7 +109,7 @@ public final class MigratedKafkaAdmission {
         claim.requireCharge(charge);
         assertArrayEquals(lineage, charge.recoveryLineage());
         final var state = new MigratedKafkaAdmission(
-                broker, store, backend, scope, lineage, claim, destination, capability, guard, shadow);
+                broker, physical, store, backend, scope, lineage, claim, destination, capability, guard, shadow);
         assertNull(store.get(ColumnFamily.INFLIGHT, claim.key()));
         assertNull(store.get(ColumnFamily.META, claim.chargeKey()));
         final var applied = state.currentApplied();
@@ -109,6 +133,7 @@ public final class MigratedKafkaAdmission {
 
     private MigratedKafkaAdmission(
             TargetBaselineKafkaBroker broker,
+            CanonicalTargetPartition physical,
             ShardStore store,
             TargetStoreBackend backend,
             TargetQuotaScope scope,
@@ -139,12 +164,12 @@ public final class MigratedKafkaAdmission {
             assertEquals(scope, mutation.quota().shardScope());
             return reads.acquire(metadata, actual);
         };
-        final var physical = broker.target();
         final var dispatch = TargetDispatchCompatibility.fromProfiles(physical, destination, capability);
         final var controls = new TargetControlScope(dispatch.target(), scope.shard(), List.of(), List.of());
         final var locator = claim.work().locator();
         assertEquals(physical.id(), locator.target());
         assertEquals(new TargetKeyCodec.Domain(0, 1), locator.domain());
+        final boolean managed = dispatch.capability().outcomeCapability() == OutcomeCapability.PULSAR_BROKER_DEDUP;
         final var context = new TargetChannelIdentity.Context(
                 scope.shard(),
                 physical.id(),
@@ -152,16 +177,17 @@ public final class MigratedKafkaAdmission {
                 locator.accountingIncarnation(),
                 dispatch.digest(),
                 controls.digest(),
-                ChannelKind.BASELINE_PRODUCER,
+                managed ? ChannelKind.PULSAR_DEDUP_PRODUCER : ChannelKind.BASELINE_PRODUCER,
                 0,
                 1,
-                null,
+                managed ? 1L : null,
                 Bytes.sha256(physical.canonicalBytes()));
         final var issued = clock(System.currentTimeMillis());
         final long until = Math.addExact(issued.earliestEpochMs(), 240_000);
-        // This disposable K1 producer uses the local anonymous connection, with no deployment credential provider.
+        // Both isolated producers have only local credential bindings.
         final byte[] fingerprint = Bytes.sha256(
-                Bytes.utf8("K1 anonymous fixture"), physical.resource().canonicalBytes());
+                Bytes.utf8(managed ? "P1 anonymous fixture" : "K1 anonymous fixture"),
+                physical.resource().canonicalBytes());
         channel = new TargetChannelIdentity(
                 context,
                 new CredentialUseLease(
@@ -244,7 +270,7 @@ public final class MigratedKafkaAdmission {
         admissionSource = broker.appendRecovery(admission, guard);
         assertEquals(5, admissionSource.offset());
         assertTrue(at.sameSourceIdentity(admissionSource));
-        final var authorization = new TargetPublishAdmissionVerifier.Authorization(
+        authorization = new TargetPublishAdmissionVerifier.Authorization(
                 keys.getPublic(),
                 ProtocolTuple.targetMaterializedPublishAdmission(),
                 1,

@@ -166,6 +166,16 @@ public final class TargetCheckpointRootVerifier {
             final RootProof proof,
             final LedgerAuditLimits limits,
             final BoundedReadBudget budget) {
+        return auditLiveStoreDependencies(store, proof, limits, budget, null);
+    }
+
+    /** Local structural fold only. External history/issuer authentication must follow outside the Store lock. */
+    public static TargetCheckpointDependencies auditLiveStoreDependencies(
+            final ShardStore store,
+            final RootProof proof,
+            final LedgerAuditLimits limits,
+            final BoundedReadBudget budget,
+            final TargetCheckpointOutcomeAuthority.Originals originals) {
         Objects.requireNonNull(store, "store");
         Objects.requireNonNull(proof, "proof");
         Objects.requireNonNull(limits, "limits");
@@ -184,7 +194,7 @@ public final class TargetCheckpointRootVerifier {
                 || proof.mutationSequence() != store.shardMutationSequence()) {
             throw new IllegalArgumentException("Target live ledger proof does not match the active Store frontier");
         }
-        return TargetCheckpointLedgerAudit.auditLive(store, budget, proof, limits);
+        return TargetCheckpointLedgerAudit.auditLive(store, budget, proof, limits, originals);
     }
 
     /** Binds a complete local candidate image to the exact live Store cut without granting publication authority. */

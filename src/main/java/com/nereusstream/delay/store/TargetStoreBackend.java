@@ -653,9 +653,16 @@ public final class TargetStoreBackend {
         }
         /** Complete cold-path fold of this exact guarded view, sharing its original finite Native budget. */
         public TargetCheckpointDependencies auditLedger(TargetCheckpointRootVerifier.LedgerAuditLimits auditLimits) {
+            return auditLedger(auditLimits, null);
+        }
+
+        /** Checks original preimages locally. No issuer, Journal or external history call under the Store lock. */
+        public TargetCheckpointDependencies auditLedger(
+                TargetCheckpointRootVerifier.LedgerAuditLimits auditLimits,
+                TargetCheckpointOutcomeAuthority.Originals originals) {
             final var proof = retirementRootProof();
-            final var result =
-                    TargetCheckpointRootVerifier.auditLiveStoreDependencies(store, proof, auditLimits, budget);
+            final var result = TargetCheckpointRootVerifier.auditLiveStoreDependencies(
+                    store, proof, auditLimits, budget, originals);
             requireWithinElapsedBudget();
             return result;
         }

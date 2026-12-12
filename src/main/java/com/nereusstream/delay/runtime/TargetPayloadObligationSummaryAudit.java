@@ -1,7 +1,9 @@
 package com.nereusstream.delay.runtime;
 
+import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.DelayMessageId;
+import com.nereusstream.delay.protocol.EvidenceCursor;
 import com.nereusstream.delay.protocol.PublishOutcomeBody;
 import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
@@ -30,13 +32,21 @@ public final class TargetPayloadObligationSummaryAudit {
     private record Reference(TargetMessageLocator locator, AttemptObligationRef obligation) {}
 
     public static Map<String, Long> recompute(TargetCheckpointDependencies dependencies) {
-        final var cursor = new RetirementCursor(dependencies, false);
+        final var cursor = new RetirementCursor(dependencies, false, List.of(), List.of());
         while (!cursor.advance(1024, () -> {})) {}
         return cursor.result();
     }
 
     public static void requireComplete(TargetCheckpointDependencies dependencies) {
-        final var cursor = new RetirementCursor(dependencies);
+        requireComplete(dependencies, List.of(), List.of());
+    }
+
+    /** Original outcomes have already been matched to every result of this exact cut by the ledger fold. */
+    public static void requireComplete(
+            TargetCheckpointDependencies dependencies,
+            List<TargetCheckpointDependencies.OutcomeImage> inputs,
+            List<EvidenceCursor> cursors) {
+        final var cursor = new RetirementCursor(dependencies, true, inputs, cursors);
         while (!cursor.advance(1024, () -> {})) {}
     }
 
@@ -44,6 +54,10 @@ public final class TargetPayloadObligationSummaryAudit {
     public static final class RetirementCursor {
         private final TargetCheckpointDependencies dependencies;
         private final boolean verifySummaries;
+        private final Map<String, TargetCheckpointDependencies.OutcomeImage> originals;
+        private final Map<String, TargetResultRecord> unknowns = new HashMap<>();
+        private final List<EvidenceCursor> cursors;
+        private int pendingResolutions;
         private final Map<String, TargetQuotaPayloadOwner> owners = new TreeMap<>();
         private final Map<TargetMessageLocator, byte[]> runtimes =
                 new TreeMap<>(Comparator.comparing(value -> Bytes.hex(value.canonicalBytes())));
@@ -65,11 +79,17 @@ public final class TargetPayloadObligationSummaryAudit {
         private boolean complete, failed;
 
         public RetirementCursor(TargetCheckpointDependencies dependencies) {
-            this(dependencies, true);
+            this(dependencies, true, List.of(), List.of());
         }
 
-        private RetirementCursor(TargetCheckpointDependencies dependencies, boolean verifySummaries) {
+        private RetirementCursor(
+                TargetCheckpointDependencies dependencies,
+                boolean verifySummaries,
+                List<TargetCheckpointDependencies.OutcomeImage> inputs,
+                List<EvidenceCursor> cursors) {
             this.dependencies = Objects.requireNonNull(dependencies);
+            this.cursors = List.copyOf(cursors);
+            this.originals = bySource(inputs);
             this.verifySummaries = verifySummaries;
             ownerRows = dependencies.payloadOwnerRows().iterator();
         }
@@ -162,6 +182,23 @@ public final class TargetPayloadObligationSummaryAudit {
                                     byStamp.put(token, first);
                                     final var result = SystemMutationResult.decode(first.typedPayload());
                                     if (first.appliedFirst()
+                                            && result.mutationType() == SystemMutationType.EVIDENCE_RESOLUTION) {
+                                        pendingResolutions = Math.incrementExact(pendingResolutions);
+                                    }
+                                    if (!originals.isEmpty()
+                                            && first.appliedFirst()
+                                            && result.mutationType() == SystemMutationType.PUBLISH_OUTCOME) {
+                                        final var body = PublishOutcomeBody.decode(
+                                                original(first).canonicalBody());
+                                        requireAppliedCode(result, body);
+                                        if (body.sideEffect() == 3
+                                                && unknowns.putIfAbsent(Bytes.hex(body.publishAttemptId()), first)
+                                                        != null) {
+                                            throw new IllegalStateException(
+                                                    "attempt repeats its original APPLIED UNKNOWN");
+                                        }
+                                    }
+                                    if (first.appliedFirst()
                                             && result.mutationType() == SystemMutationType.TARGET_PUBLISH_ADMISSION) {
                                         final byte[] key = first.key();
                                         copied.accept(key.length);
@@ -174,6 +211,10 @@ public final class TargetPayloadObligationSummaryAudit {
                         }
                         case 4 -> {
                             if (!admissions.hasNext()) {
+                                if (pendingResolutions != 0) {
+                                    throw new IllegalStateException(
+                                            "APPLIED resolution lacks a unique resolved Budget");
+                                }
                                 if (!references.isEmpty() || !admissionFirsts.isEmpty()) {
                                     throw new IllegalStateException(
                                             "payload summary lacks a Budget for a runtime or APPLIED Admission");
@@ -336,7 +377,8 @@ public final class TargetPayloadObligationSummaryAudit {
                         throw new IllegalStateException("ADMITTED Budget changed its first Source");
                     }
                 } else {
-                    requireResolution(dependencies, byStamp, budget, budget.mutation());
+                    budget.mutation().requireAfter(first.mutation());
+                    requireResolution(admission, budget.mutation());
                 }
                 counts.compute(id(owner.messageId()), (key, count) -> Math.incrementExact(count));
             } else {
@@ -344,8 +386,76 @@ public final class TargetPayloadObligationSummaryAudit {
                     throw new IllegalStateException("resolved Budget retains an unresolved runtime identity");
                 }
                 budget.resolvedAt().requireAfter(first.mutation());
-                requireResolution(dependencies, byStamp, budget, budget.resolvedAt());
+                requireResolution(admission, budget.resolvedAt());
             }
+        }
+
+        private static void requireAppliedCode(SystemMutationResult result, PublishOutcomeBody body) {
+            // A negative Outcome can be recoded when the destination queue closed after Admission.
+            if (body.sideEffect() != 2 && result.stableCode() != body.stableCode()) {
+                throw new IllegalStateException("APPLIED Outcome code differs from its original signed body");
+            }
+        }
+
+        private SystemMutation original(TargetResultRecord first) {
+            final var input = originals.get(Bytes.hex(first.mutation().source().canonicalBytes()));
+            if (input == null
+                    || !Arrays.equals(
+                            Bytes.sha256(input.image().canonicalEnvelope()),
+                            first.mutation().mutationDigest())) {
+                throw new IllegalStateException("payload summary requires original signed Outcome history");
+            }
+            return input.image();
+        }
+
+        private void requireResolution(TargetCheckpointDependencies.Admission admission, TargetQuotaMutation at) {
+            final var budget = admission.attempt();
+            final var first = Objects.requireNonNull(
+                    byStamp.remove(Bytes.hex(at.canonicalBytes())),
+                    "payload summary lacks a unique original resolving Source first");
+            final var result = SystemMutationResult.decode(first.typedPayload());
+            byte[] logical = budget.publishAttemptId();
+            if (result.mutationType() == SystemMutationType.EVIDENCE_RESOLUTION) {
+                if (!at.equals(budget.resolvedAt())
+                        || AuthorIdentity.decode(result.authorIdentity()).kind() != AuthorIdentity.Kind.SERVICE) {
+                    throw new IllegalStateException("only SERVICE can resolve an existing UNKNOWN");
+                }
+                // The evidence ID is in the original signed body, never in the Budget or latest cursor.
+                final var body = PublishOutcomeBody.decodeEvidenceResolution(
+                        original(first).canonicalBody());
+                requireAppliedCode(result, body);
+                final int index = Collections.binarySearch(cursors, body.evidenceCursor());
+                if (index < 0 || !cursors.get(index).dominates(body.evidenceCursor())) {
+                    throw new IllegalStateException("Store evidence cursor does not cover the original resolution");
+                }
+                final var unknown = unknowns.get(Bytes.hex(logical));
+                if (!Arrays.equals(logical, body.publishAttemptId()) || unknown == null) {
+                    throw new IllegalStateException("resolution lacks its original APPLIED UNKNOWN");
+                }
+                unknown.mutation().requireAfter(admission.first().mutation());
+                at.requireAfter(unknown.mutation());
+                requireOutcomeFirst(unknown, logical);
+                logical = body.evidenceResolutionLogicalOperationIdentity();
+                pendingResolutions--;
+            } else if (result.mutationType() != SystemMutationType.PUBLISH_OUTCOME) {
+                throw new IllegalStateException("payload summary resolving first is not an Outcome");
+            }
+            requireOutcomeFirst(first, logical);
+        }
+
+        private void requireOutcomeFirst(TargetResultRecord first, byte[] logical) {
+            final var result = SystemMutationResult.decode(first.typedPayload());
+            if (!first.appliedFirst()
+                    || !Arrays.equals(
+                            result.mutationId(),
+                            SystemMutation.computeSystemMutationId(
+                                    dependencies.root().metadata().shardId(),
+                                    result.mutationType(),
+                                    logical,
+                                    result.mutationHash()))) {
+                throw new IllegalStateException("payload summary resolving first changed its exact attempt/Source");
+            }
+            dependencies.requireSystemPosition(first);
         }
 
         private void event(TargetCheckpointDependencies.Admission admission) {
@@ -382,13 +492,7 @@ public final class TargetPayloadObligationSummaryAudit {
     /** Full original signed Source images are correlated by the enclosing cold authentication path. */
     public static void requireOutcomeInputs(
             TargetCheckpointDependencies dependencies, List<TargetCheckpointDependencies.OutcomeImage> inputs) {
-        final var originals = new HashMap<String, TargetCheckpointDependencies.OutcomeImage>();
-        for (var input : inputs) {
-            final String stamp = Bytes.hex(input.source().canonicalBytes());
-            if (originals.putIfAbsent(stamp, input) != null) {
-                throw new IllegalStateException("payload summary repeats an original Outcome Source position");
-            }
-        }
+        final var originals = bySource(inputs);
         for (var admission : dependencies.admissions()) {
             final var budget = admission.attempt();
             final var at = budget.resolvedAt() == null
@@ -413,28 +517,16 @@ public final class TargetPayloadObligationSummaryAudit {
         }
     }
 
-    private static void requireResolution(
-            TargetCheckpointDependencies dependencies,
-            Map<String, TargetResultRecord> byStamp,
-            TargetQuotaAttemptBudget budget,
-            TargetQuotaMutation at) {
-        final var first = Objects.requireNonNull(
-                byStamp.get(Bytes.hex(at.canonicalBytes())),
-                "payload summary lacks the original resolving Source first");
-        final var result = SystemMutationResult.decode(first.typedPayload());
-        if (!first.appliedFirst()
-                || result.mutationType() != SystemMutationType.PUBLISH_OUTCOME
-                        && result.mutationType() != SystemMutationType.EVIDENCE_RESOLUTION
-                || !Arrays.equals(
-                        result.mutationId(),
-                        SystemMutation.computeSystemMutationId(
-                                dependencies.root().metadata().shardId(),
-                                result.mutationType(),
-                                budget.publishAttemptId(),
-                                result.mutationHash()))) {
-            throw new IllegalStateException("payload summary resolving first changed its exact attempt/Source");
+    private static Map<String, TargetCheckpointDependencies.OutcomeImage> bySource(
+            List<TargetCheckpointDependencies.OutcomeImage> inputs) {
+        final var originals = new HashMap<String, TargetCheckpointDependencies.OutcomeImage>();
+        for (var input : inputs) {
+            final String stamp = Bytes.hex(input.source().canonicalBytes());
+            if (originals.putIfAbsent(stamp, input) != null) {
+                throw new IllegalStateException("payload summary repeats an original Outcome Source position");
+            }
         }
-        dependencies.requireSystemPosition(first);
+        return originals;
     }
 
     private static String id(DelayMessageId message) {

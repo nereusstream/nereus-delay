@@ -10,6 +10,7 @@ import com.nereusstream.delay.protocol.SystemMutationType;
 import com.nereusstream.delay.protocol.TargetPublishAdmissionBody;
 import com.nereusstream.delay.runtime.ApplyStatus;
 import com.nereusstream.delay.runtime.SystemMutationResult;
+import com.nereusstream.delay.runtime.TargetPublishAdmissionVerifier;
 import com.nereusstream.delay.runtime.TargetPublishOutcomeVerifier;
 import com.nereusstream.delay.runtime.TargetResultRecord;
 import java.security.PublicKey;
@@ -23,6 +24,63 @@ public final class TargetCheckpointOutcomeAuthority implements TargetCheckpointD
     @FunctionalInterface
     public interface HistoryAuthority {
         void requireOriginal(TargetCheckpointDependencies.OutcomeImage input, TargetResultRecord first);
+    }
+
+    /** Frozen Source preimages for one live ledger fold. Only authenticate performs external work. */
+    public record Originals(
+            List<TargetCheckpointDependencies.AdmissionImage> admissions,
+            List<TargetCheckpointDependencies.OutcomeImage> outcomes,
+            int maximumRecords,
+            long maximumBytes,
+            TargetCheckpointDependencies.AdmissionHistoryAuthority admissionHistory,
+            TargetPublishAdmissionVerifier.Authority admissionAuthority,
+            HistoryAuthority outcomeHistory,
+            TargetPublishOutcomeVerifier.Authority outcomeAuthority) {
+        public Originals {
+            if (maximumRecords <= 0
+                    || maximumRecords == Integer.MAX_VALUE
+                    || maximumBytes <= 0
+                    || maximumBytes == Long.MAX_VALUE) {
+                throw new IllegalArgumentException("original Source inputs require finite record and byte bounds");
+            }
+            // Bound the snapshot before retaining it. No caller-owned collection reaches the Store lock.
+            if ((long) admissions.size() + outcomes.size() > maximumRecords) {
+                throw new IllegalArgumentException("too many original Source inputs");
+            }
+            admissions = List.copyOf(admissions);
+            outcomes = List.copyOf(outcomes);
+            if ((long) admissions.size() + outcomes.size() > maximumRecords) {
+                throw new IllegalArgumentException("original Source inputs grew beyond their bound");
+            }
+            long remaining = maximumBytes;
+            for (var input : admissions) {
+                remaining = charge(remaining, input.canonicalBytes());
+            }
+            for (var input : outcomes) {
+                remaining = charge(remaining, input.canonicalBytes());
+            }
+            Objects.requireNonNull(admissionHistory);
+            Objects.requireNonNull(admissionAuthority);
+            Objects.requireNonNull(outcomeHistory);
+            Objects.requireNonNull(outcomeAuthority);
+        }
+
+        private static long charge(long remaining, byte[] encoded) {
+            if (encoded.length > remaining) {
+                throw new IllegalArgumentException("original Source inputs exceed their byte bound");
+            }
+            return remaining - encoded.length;
+        }
+
+        /** Authenticate the complete fold outside the Store monitor under the same protection and deadline. */
+        public void authenticate(
+                TargetCheckpointDependencies dependencies, BoundedReadBudget budget, Runnable current) {
+            final var complete = dependencies.authenticateAdmissionImages(
+                    admissions, maximumBytes, budget, admissionHistory, admissionAuthority, current);
+            final var authority = new TargetCheckpointOutcomeAuthority(
+                    complete, admissions, outcomes, maximumBytes, outcomeHistory, outcomeAuthority, budget, current);
+            complete.requireOutcomeImages(outcomes, maximumBytes, budget, authority, current);
+        }
     }
 
     private final TargetCheckpointDependencies dependencies;

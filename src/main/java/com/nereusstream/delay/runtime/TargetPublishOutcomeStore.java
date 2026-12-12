@@ -4,9 +4,11 @@ import com.nereusstream.delay.ownership.TargetPayloadSummaryLegacyPrefix;
 import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.ChannelKind;
+import com.nereusstream.delay.protocol.EvidenceVerificationStatus;
 import com.nereusstream.delay.protocol.OrderingMode;
 import com.nereusstream.delay.protocol.OwnerIdentity;
 import com.nereusstream.delay.protocol.PublishEvidence;
+import com.nereusstream.delay.protocol.PublishEvidenceKind;
 import com.nereusstream.delay.protocol.PublishOutcomeBody;
 import com.nereusstream.delay.protocol.RetryPolicySemantic;
 import com.nereusstream.delay.protocol.SourcePosition;
@@ -1125,8 +1127,17 @@ public final class TargetPublishOutcomeStore {
                     TargetQuotaPayloadOwner.VALUE_TYPE,
                     nextOwner.canonicalBytes()));
         }
-        final var imported =
-                resolution ? null : importedOutcome(reader, generation, history, budget, stamp, payloadOwner);
+        // Only the independently authenticated positive Journal decision can settle this
+        // imported ordinary attempt without an ordinary grant. No additional SEND is authorized.
+        final boolean journalSettlement = resolution
+                && outcome.sideEffect() == 1
+                && admission.bodyVersion() == TargetPublishAdmissionBody.MATERIALIZED_BODY_VERSION
+                && admission.channel().context().kind() == ChannelKind.PULSAR_DEDUP_PRODUCER
+                && evidence.evidenceKind() == PublishEvidenceKind.PULSAR_ATTEMPT_JOURNAL
+                && evidence.verificationStatus() == EvidenceVerificationStatus.VERIFIED_PUBLISHED;
+        final var imported = !resolution || journalSettlement
+                ? importedOutcome(reader, generation, history, budget, stamp, payloadOwner)
+                : null;
         if (generation.runtime().terminal()) {
             final var terminalAfter = terminalEdits(
                     reader,
@@ -1497,7 +1508,10 @@ public final class TargetPublishOutcomeStore {
         payer.requireAttemptBudget(budget);
         final var migration =
                 TargetMembershipStoreAuthority.requireImportedBinding(reader, scope, lineage, binding, payer);
-        budget.mutation().requireAfter(migration.activatedAt());
+        history.result().mutation().requireAfter(migration.activatedAt());
+        if (budget.phase() == TargetQuotaAttemptBudget.Phase.UNKNOWN) {
+            budget.mutation().requireAfter(history.result().mutation());
+        }
         stamp.requireAfter(budget.mutation());
         // UNKNOWN retains the original obligation and reserve, so there is no payload-owner edit to reuse.
         final var owner = priorOwner != null

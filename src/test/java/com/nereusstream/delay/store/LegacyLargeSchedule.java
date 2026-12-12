@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.adapter.FilesystemPayloadObjectStore;
 import com.nereusstream.delay.ownership.SourceReplaySuccessor;
 import com.nereusstream.delay.protocol.ActiveLaneState;
+import com.nereusstream.delay.protocol.AdapterKind;
 import com.nereusstream.delay.protocol.AdapterMetadata;
 import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
@@ -45,6 +46,7 @@ import com.nereusstream.delay.protocol.PreparedCommand;
 import com.nereusstream.delay.protocol.ProfileSemanticEnvelope;
 import com.nereusstream.delay.protocol.ProtocolTuple;
 import com.nereusstream.delay.protocol.PublishAdmissionBody;
+import com.nereusstream.delay.protocol.PulsarMetadata;
 import com.nereusstream.delay.protocol.QuotaGrantRef;
 import com.nereusstream.delay.protocol.RetryPolicyRef;
 import com.nereusstream.delay.protocol.RetryPolicySemantic;
@@ -176,7 +178,9 @@ record LegacyLargeSchedule(
                 DeliveryMode.MANAGED,
                 order,
                 orderingKey,
-                AdapterMetadata.kafka(new KafkaMetadata(null, List.of())),
+                ((DestinationProfileSemantic) destination.body()).adapterKind() == AdapterKind.PULSAR
+                        ? AdapterMetadata.pulsar(new PulsarMetadata(null, null, null, List.of()))
+                        : AdapterMetadata.kafka(new KafkaMetadata(null, List.of())),
                 null,
                 null);
         final var payload = Bytes.utf8("payload");

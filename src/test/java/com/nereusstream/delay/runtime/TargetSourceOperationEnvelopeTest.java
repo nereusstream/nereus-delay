@@ -206,13 +206,17 @@ class TargetSourceOperationEnvelopeTest {
         for (var label : List.of(
                 "admission-1-strict-false-new-artifacts-0",
                 "outcome-unknown-0-strict-false",
-                "outcome-definitive-0-strict-false-transport-0-recovery-false",
-                "resolution-0-strict-false-transport-0-recovery-false")) {
+                "outcome-definitive-0-strict-false-transport-0-recovery-false")) {
             final var reads = planReads(plans.get(label), capabilities);
             assertEquals(4, countReads(reads, "STORE_SEQUENCE"), label);
             assertEquals(3, countReads(reads, "STORE_SOURCE"), label);
             assertEquals(4, countReads(reads, "TOTAL"), label);
         }
+        final var resolution = "resolution-0-strict-false-transport-0-recovery-false";
+        assertFrontier(plans, capabilities, resolution, 6, 5);
+        final var resolved = planReads(plans.get(resolution), capabilities);
+        assertEquals(3, countReads(resolved, "CURSORS"));
+        assertEquals(2, countReads(resolved, "FENCE"));
         final var root = planReads(plans.get("command/rejected-or-not-found/no-sample"), capabilities);
         assertEquals(1, countReads(root, "GRANT"));
         assertEquals(0, countReads(root, "TOTAL"));
@@ -433,18 +437,46 @@ class TargetSourceOperationEnvelopeTest {
             assertEquals(2, countReads(migrated.get(definitive), "POSITION"));
             assertEquals(6, countReads(migrated.get(unknown), "MIGRATION_ORIGIN"));
         }
+        final var legacy = directReads("attemptFamilies", true, false);
+        for (int phase : List.of(0, 2, 4, 5)) {
+            final var path = "resolution-" + phase + "-strict-false-transport-0-recovery-false";
+            final var reads = migrated.get(path);
+            assertEquals(phase == 2 ? 21 : 20, records(reads) - records(ordinary.get(path)), path);
+            assertEquals(6, countReads(reads, "MIGRATION_ORIGIN"), path);
+            assertEquals(1, countReads(reads, "MIGRATION_PREFIX"), path);
+            assertEquals(3, countReads(reads, "POSITION"), path);
+            // Both A1 and A2 may still encounter a protected v1 event. Eight actual permit checks
+            // cover owner retention and the accounting recheck, independent of the imported payer.
+            for (var input : List.of(reads, legacy.get(path))) {
+                assertEquals(phase == 2 ? 32 : 30, countReads(input, "AGGREGATE"), path);
+                assertTrue(countReads(input, "PAYLOAD_V1") >= 8, path);
+                assertEquals(2, countReads(input, "MIGRATION_GUARD"), path);
+                assertEquals(6, countReads(input, "MIGRATION_ORIGIN"), path);
+            }
+        }
         for (var path : List.of(
                 "admission-0-strict-false-new-artifacts-0",
                 "outcome-unknown-3-strict-false",
                 "outcome-definitive-3-strict-false-transport-0-recovery-false",
                 "outcome-definitive-0-strict-false-transport-1-recovery-false",
                 "outcome-definitive-0-strict-false-transport-2-recovery-false",
-                "resolution-0-strict-false-transport-0-recovery-false")) {
+                "resolution-1-strict-false-transport-0-recovery-false",
+                "resolution-3-strict-false-transport-0-recovery-false",
+                "resolution-6-strict-false-transport-0-recovery-false",
+                "resolution-7-strict-false-transport-0-recovery-false",
+                "resolution-8-strict-false-transport-0-recovery-false",
+                "resolution-0-strict-false-transport-1-recovery-false",
+                "resolution-0-strict-false-transport-2-recovery-false")) {
             assertEquals(0, countReads(migrated.get(path), "MIGRATION_ORIGIN"), path);
         }
     }
 
     private static Map<String, Object> directReads(String name, boolean migrated) throws ReflectiveOperationException {
+        return directReads(name, migrated, true);
+    }
+
+    private static Map<String, Object> directReads(String name, boolean migrated, boolean payloadV2)
+            throws ReflectiveOperationException {
         final var envelope = TargetSourceOperationEnvelope.class;
         final var type = Class.forName(envelope.getName() + "$Capabilities");
         final var constructor = type.getDeclaredConstructor();
@@ -455,7 +487,7 @@ class TargetSourceOperationEnvelopeTest {
         migration.setBoolean(capabilities, migrated);
         final var summary = type.getDeclaredField("payloadV2");
         summary.setAccessible(true);
-        summary.setBoolean(capabilities, true);
+        summary.setBoolean(capabilities, payloadV2);
         final var families = envelope.getDeclaredMethod(name, type);
         families.setAccessible(true);
         final var plans = new HashMap<String, Object>();

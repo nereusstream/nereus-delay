@@ -2239,15 +2239,47 @@ public final class TargetSourceOperationEnvelope {
                 .add(Row.FIRST, 1)
                 .add(Row.DESCRIPTOR, 1); // evidence Admission plus current/first retry Admission proofs
         if (resolution) {
-            reads.add(Row.POSITION, 1).add(Row.FIRST, 1).add(Row.DESCRIPTOR, 1);
+            // UNKNOWN first/POS, replay and decision frontiers, and the cursor read before assembly.
+            // Each of the three Admission proofs and the UNKNOWN proof reads two aggregates.
+            reads.add(Row.POSITION, 1)
+                    .add(Row.FIRST, 1)
+                    .add(Row.DESCRIPTOR, 1)
+                    .add(Row.STORE_SOURCE, 3)
+                    .add(Row.STORE_SEQUENCE, 1)
+                    .add(Row.FENCE, 2)
+                    .add(Row.CURSORS, 1)
+                    .add(Row.AGGREGATE, 8 + 1 + (wasTerminal ? 2 : 0));
+            // An activated v2 reader still accepts protected v1 events. Decision and accounting each
+            // check the permit twice, plus noUnresolved/noLegacy on retention. Every check verifies
+            // the aggregate and, for a folded owner, re-reads the aggregate and the original owner.
+            final boolean retain = newTerminal || wasTerminal;
+            final int checks = retain ? 8 : 4;
+            final var legacy = new Reads().add(Row.AGGREGATE, 1 + 2L * checks).add(Row.PAYLOAD_V1, checks);
+            if (retain) {
+                legacy.add(Row.MIGRATION_GUARD, 2, c.migration);
+            }
+            if (c.payloadV2) {
+                // Qualified owner and summary, plus entry and Source permit checks during prefix replay.
+                final var qualified = new Reads().add(Row.AGGREGATE, 4);
+                if (retain) {
+                    qualified.add(Row.MIGRATION_GUARD, 1, c.migration);
+                }
+                reads.add(Reads.either(legacy, qualified));
+            } else {
+                reads.add(legacy);
+            }
         } else if (c.migration && !historical && transport == 0) {
             reads.add(attemptImportedOutcomeReads());
         }
         if (transport == 1) {
             reads.add(attemptNativeTrustReads());
         }
-        // The accepted negative branch may read the current queue before a closed/permanent/retry decision.
-        if (!wasTerminal) {
+        // A positive current-generation P1 resolution can use the original imported payer.
+        // Only a negative decision consults the current queue for closure/permanence/retry.
+        if (resolution && c.migration && !historical && transport == 0 && (newTerminal || wasTerminal)) {
+            final var imported = attemptImportedOutcomeReads();
+            reads.add(wasTerminal ? imported : Reads.either(imported, new Reads().add(Row.QUEUE, 1)));
+        } else if (!wasTerminal) {
             reads.add(Row.QUEUE, 1);
         }
         final var extra = systemResults();
@@ -2270,7 +2302,7 @@ public final class TargetSourceOperationEnvelope {
         }
         reads.add(attemptPayload(c), 1);
         if (c.payloadV2) {
-            if (newTerminal || wasTerminal) {
+            if (!resolution && (newTerminal || wasTerminal)) {
                 reads.add(Row.MIGRATION_GUARD, 1, c.migration);
             }
             extra.add(replace(Row.PAYLOAD, 1));
