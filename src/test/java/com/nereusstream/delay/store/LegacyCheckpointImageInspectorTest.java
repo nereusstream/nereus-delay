@@ -3,6 +3,7 @@ package com.nereusstream.delay.store;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.ownership.LegacyCheckpointTailReplayer;
@@ -21,6 +22,7 @@ import com.nereusstream.delay.protocol.BrokerResourceIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalProtobuf;
 import com.nereusstream.delay.protocol.CanonicalScheduleIntent;
+import com.nereusstream.delay.protocol.CapacityDimension;
 import com.nereusstream.delay.protocol.CapacityVector;
 import com.nereusstream.delay.protocol.CheckpointResource;
 import com.nereusstream.delay.protocol.CommandCodec;
@@ -41,6 +43,7 @@ import com.nereusstream.delay.protocol.KafkaBrokerResourceIdentity;
 import com.nereusstream.delay.protocol.KafkaMetadata;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.LaneControlTarget;
+import com.nereusstream.delay.protocol.LaneQuotaUsageMap;
 import com.nereusstream.delay.protocol.LaneRecordEnvelope;
 import com.nereusstream.delay.protocol.NativeDeliveryPolicy;
 import com.nereusstream.delay.protocol.OrderingMode;
@@ -50,6 +53,7 @@ import com.nereusstream.delay.protocol.PayloadReference;
 import com.nereusstream.delay.protocol.PayloadReservationReceipt;
 import com.nereusstream.delay.protocol.PrepareLargeScheduleBody;
 import com.nereusstream.delay.protocol.PreparedCommand;
+import com.nereusstream.delay.protocol.PreparedControlOperation;
 import com.nereusstream.delay.protocol.ProfileKind;
 import com.nereusstream.delay.protocol.ProfileRef;
 import com.nereusstream.delay.protocol.ProfileSemanticEnvelope;
@@ -66,7 +70,10 @@ import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
+import com.nereusstream.delay.protocol.TargetControlScope;
+import com.nereusstream.delay.protocol.TargetDispatchCompatibility;
 import com.nereusstream.delay.protocol.TargetMigrationActivateRequest;
+import com.nereusstream.delay.protocol.TargetMigrationCustodyGuard;
 import com.nereusstream.delay.protocol.TargetMigrationObjectReference;
 import com.nereusstream.delay.protocol.TargetMigrationOrigin;
 import com.nereusstream.delay.protocol.TargetMigrationPayloadHistory;
@@ -76,6 +83,7 @@ import com.nereusstream.delay.protocol.TargetMigrationRecordReference;
 import com.nereusstream.delay.protocol.TargetMigrationRoot;
 import com.nereusstream.delay.protocol.TargetPartitionHashInput;
 import com.nereusstream.delay.protocol.TargetPartitionPolicy;
+import com.nereusstream.delay.protocol.TargetQueueState;
 import com.nereusstream.delay.protocol.TargetQuotaAccounting;
 import com.nereusstream.delay.protocol.TargetQuotaAggregate;
 import com.nereusstream.delay.protocol.TargetQuotaBookkeeping;
@@ -101,8 +109,12 @@ import com.nereusstream.delay.runtime.PublishAttemptLedger;
 import com.nereusstream.delay.runtime.RetiredMessageIdentityRecord;
 import com.nereusstream.delay.runtime.ScheduleResolver;
 import com.nereusstream.delay.runtime.SystemMutationResult;
+import com.nereusstream.delay.runtime.TargetExpiryRef;
+import com.nereusstream.delay.runtime.TargetMessageRecord;
+import com.nereusstream.delay.runtime.TargetMigrationImporter;
 import com.nereusstream.delay.runtime.TargetResultLedgerAudit;
 import com.nereusstream.delay.runtime.TargetResultRecord;
+import com.nereusstream.delay.runtime.TargetTimelineWorkRef;
 import com.nereusstream.delay.runtime.TerminalGenerationRecord;
 import com.nereusstream.delay.runtime.TimelineEntry;
 import com.nereusstream.delay.runtime.TimelineWorkKind;
@@ -376,17 +388,14 @@ class LegacyCheckpointImageInspectorTest {
                 key.getPrivate());
     }
 
-    private enum HistoryCase {
-        ORIGINAL,
-        CHANGED_UNRELATED_ROW,
-        CONFLICTING_FIRST,
-        TIGHT,
-        ENVELOPE_AS_FRAME
-    }
+    private record ObjectSchedule(
+            PendingImage pending,
+            LegacyMigrationBundle.LaneMapping mapping,
+            LegacyMigrationBundle.Conversion spec,
+            List<LegacyMigrationBundle.ExternalRecord> external,
+            TargetQuotaIncarnation target) {}
 
-    @ParameterizedTest
-    @EnumSource(HistoryCase.class)
-    void readsOnlyOriginalScheduleHistoryAfterCheckingAllFixedMigrationRecords(HistoryCase scenario) throws Exception {
+    private ObjectSchedule objectSchedule() throws Exception {
         final var capability = new ProfileSemanticEnvelope(
                 ProfileKind.DELIVERY_CAPABILITY,
                 Bytes.utf8("capability"),
@@ -442,10 +451,6 @@ class LegacyCheckpointImageInspectorTest {
                 bytes(32, 49));
         final var pending = pendingImage(PendingLane.OPEN, null, descriptor, destination.ref(), capability.ref());
         final var view = pending.view();
-        final var files = CheckpointFileInventory.collect(pending.image());
-        final var objects = Files.createDirectory(tempDir.resolve("history"));
-        final var writer = new LocalCompanionObjects(objects, view.manifest());
-        final var limits = new LegacyMigrationBundle.Limits(1024, 1 << 20, 8192, 128);
         final var command = pending.command();
         final var source = new LegacyMigrationBundle.ExternalRecord(
                 "SOURCE", command.commandId().bytes(), pending.cut(), CommandCodec.encodeFrame(command));
@@ -456,8 +461,6 @@ class LegacyCheckpointImageInspectorTest {
                         "PROFILE", capability.ref().profileId(), pending.cut(), capability.canonicalBytes()),
                 source);
         final var accounting = new TargetQuotaAccounting(bytes(32, 50), 4, 2, 2, 1);
-        final var spec = new LegacyMigrationBundle.Conversion(
-                bytes(32, 51), accounting, destination, capability, source, List.of());
         final var mapping = pending.mapping();
         final var scope = new TargetQuotaScope(
                 pending.cut().shardId(), mapping.legacyProjection().tenantRouteScopeDigest(), null);
@@ -469,13 +472,431 @@ class LegacyCheckpointImageInspectorTest {
                 new TargetQuotaMutation(
                         view.manifest().shardMutationSequence(), pending.cut(), pending.lastFrameDigest()),
                 (prior, next) -> assertEquals(scope, next.scope().shardScope()));
+        final var dispatch =
+                TargetDispatchCompatibility.fromProfiles(mapping.physicalTarget(), destination, capability);
+        final var controls = new TargetControlScope(dispatch.target(), scope.shard(), List.of(), List.of());
+        final var support = List.of(
+                new LegacyMigrationBundle.TargetRow(
+                        ColumnFamily.META,
+                        target.key(),
+                        TargetValueEnvelope.encode(TargetQuotaIncarnation.VALUE_TYPE, target.canonicalBytes())),
+                new LegacyMigrationBundle.TargetRow(
+                        ColumnFamily.META,
+                        TargetKeyCodec.dispatchCompatibility(dispatch.digest()),
+                        TargetValueEnvelope.encode(TargetDispatchCompatibility.VALUE_TYPE, dispatch.canonicalBytes())),
+                new LegacyMigrationBundle.TargetRow(
+                        ColumnFamily.META,
+                        TargetKeyCodec.controlScope(controls.digest()),
+                        TargetValueEnvelope.encode(TargetControlScope.VALUE_TYPE, controls.canonicalBytes())));
+        final var spec = new LegacyMigrationBundle.Conversion(
+                dispatch.digest(), accounting, destination, capability, source, support);
         final var mapped = new LegacyMigrationBundle.LaneMapping(
                 mapping.canonicalLaneTuple(),
-                mapping.credentialScope(),
-                mapping.controlScope(),
+                dispatch.authorizationScope(),
+                controls.digest(),
                 mapping.domain(),
                 target.identity().accountingIncarnation(),
-                mapping.dispatchCompatibility());
+                dispatch.digest());
+        return new ObjectSchedule(pending, mapped, spec, profiles, target);
+    }
+
+    @Test
+    void importsPhysicalScheduleIntoPreparedCheckpointAndResumesOnlyThroughMigration() throws Exception {
+        final var f = objectSchedule();
+        final var pending = f.pending();
+        final var originalFiles = CheckpointFileInventory.collect(pending.image());
+        final var objects = Files.createDirectory(tempDir.resolve("sealed"));
+        final var scope = f.target().scope().shardScope();
+        final var config = ShardStoreConfig.defaults(tempDir.resolve("target"));
+        final var bounds = new LegacyMigrationBundle.Limits(1024, 1 << 20, 8192, 128);
+        final var limits =
+                new TargetMigrationImporter.Limits(new TargetStoreBackend.WriteLimits(128, 1 << 20), 8, 1, 1, 1024);
+        try (var held = new ScheduleHold(pending, f.mapping(), f.spec(), f.external(), bounds.maxRetainedBytes());
+                var resources = new SharedRocksDbResources(config)) {
+            final var material = LegacyMigrationBundle.prepare(pending.view(), held, bounds);
+            final var writer = new LocalCompanionObjects(objects, pending.view().manifest());
+            final var sealed = LegacyMigrationBundle.seal(material, held, bounds, writer);
+            final var verified = LegacyMigrationBundle.verifyRecoveredCompanions(
+                    material,
+                    held,
+                    bounds,
+                    new LocalCompanionObjects(objects, pending.view().manifest()),
+                    held.retainedBytes(),
+                    sealed.mapping().manifest(),
+                    sealed.custody().manifest(),
+                    sealed.conservation().manifest());
+            final var recovered = new LegacyMigrationBundle.Sealed(
+                    material, verified.mapping(), verified.custody(), verified.conservation());
+            final PreparedImport check;
+            final TargetMigrationPlan plan;
+            final TargetMigrationObjectReference candidate;
+            try (var target = ShardStore.createTarget(config, scope.shard(), resources)) {
+                plan = migrationPlan(
+                        recovered, recovered.custody(), scope, f.target().recoveryLineage(), writer, target.metadata());
+                check = new PreparedImport(plan, recovered, held, f.target(), tempDir.resolve("prepared-c"));
+                final var importer = TargetMigrationImporter.begin(
+                        target, plan, f.target().accounting(), limits, check, importBudget());
+                final var projected = LegacyMigrationBundle.project(recovered, held, plan, bounds);
+                final var rows = TargetMigrationImporter.importedRows(
+                        plan,
+                        importer.root(),
+                        LegacyMigrationBundle.baselineInputs(projected, recovered, importer.root(), held),
+                        limits,
+                        held.retainedBytes() - projected.retainedBytes());
+                final var guards =
+                        LegacyMigrationBundle.baselineGuards(projected, recovered, plan, importer.root(), held);
+                assertTrue(guards.isEmpty());
+                importer.importBatch(rows, guards, importBudget());
+                final var sealedC = importer.seal(check, importBudget());
+                candidate = sealedC.candidate();
+                check.requireStore(target);
+                assertEquals(
+                        "MIGRATION_PREPARED image is not a normal restore/READY candidate",
+                        assertThrows(
+                                        IllegalArgumentException.class,
+                                        () -> TargetCheckpointRootVerifier.validate(
+                                                check.image, scope.shard(), finiteLimits()))
+                                .getMessage());
+            }
+            final var denied = assertThrows(
+                    IllegalStateException.class, () -> ShardStore.openTarget(config, scope.shard(), resources));
+            assertEquals(
+                    "MIGRATION_PREPARED is not a serviceable/restore-ready Target Store",
+                    denied.getCause().getMessage());
+            try (var reopened = ShardStore.openMigrationTarget(config, scope.shard(), resources)) {
+                final long sequence = reopened.latestSequenceNumber();
+                final var resumed = TargetMigrationImporter.resume(reopened, plan, limits, check, importBudget());
+                final var r = candidate.resource();
+                final var other = new TargetMigrationObjectReference(new CheckpointResource(
+                        r.recoveryLineageId(),
+                        r.checkpointId(),
+                        r.objectStoreProfile(),
+                        r.container(),
+                        r.objectKey(),
+                        Bytes.utf8("different-version"),
+                        r.manifestLength(),
+                        r.manifestSha256()));
+                assertEquals(
+                        "wrong prepared image",
+                        assertThrows(IllegalStateException.class, () -> resumed.resumeSealed(other, importBudget()))
+                                .getMessage());
+                final var restored = resumed.resumeSealed(candidate, importBudget());
+                assertEquals(candidate, restored.candidate());
+                check.requireStore(reopened);
+                assertEquals(sequence, reopened.latestSequenceNumber());
+            }
+        }
+        assertFileInventoriesEqual(originalFiles, CheckpointFileInventory.collect(pending.image()));
+    }
+
+    private static BoundedReadBudget importBudget() {
+        return new BoundedReadBudget(8192, 16 << 20, 60_000_000_000L, System::nanoTime);
+    }
+
+    /** One paid Schedule, a local fixed candidate and no authority for A or later writes. */
+    private static final class PreparedImport
+            implements TargetMigrationImporter.Held, TargetMigrationImporter.CandidateSealer {
+        private static final TargetCheckpointRootVerifier.QuotaAuditLimits QUOTA =
+                new TargetCheckpointRootVerifier.QuotaAuditLimits(1024, 1 << 20);
+        private static final TargetCheckpointRootVerifier.LedgerAuditLimits LEDGER =
+                new TargetCheckpointRootVerifier.LedgerAuditLimits(1024, 1 << 20, 8192, 16 << 20);
+        private final TargetMigrationPlan plan;
+        private final LegacyMigrationBundle.Sealed sealed;
+        private final ScheduleHold held;
+        private final TargetQuotaIncarnation target;
+        private final Path image;
+        private final Map<String, TargetMigrationOrigin> origins = new java.util.HashMap<>();
+        private TargetQuotaUsage targetUsage = TargetQuotaUsage.empty();
+        private TargetMigrationObjectReference candidate;
+        private TargetMigrationImporter.ImportSummary expected;
+
+        PreparedImport(
+                TargetMigrationPlan plan,
+                LegacyMigrationBundle.Sealed sealed,
+                ScheduleHold held,
+                TargetQuotaIncarnation target,
+                Path image) {
+            this.plan = plan;
+            this.sealed = sealed;
+            this.held = held;
+            this.target = target;
+            this.image = image;
+        }
+
+        @Override
+        public void requireExternalCurrent(TargetMigrationPlan exact, StoreMetadata metadata) {
+            requireLocalCurrent();
+            assertEquals(plan, exact);
+            assertArrayEquals(plan.newStore(), metadata.storeIncarnation());
+            assertArrayEquals(plan.newDbIdentity(), metadata.dbIdentity());
+            plan.oldManifest().requireContent(held.pending.view().manifest().canonicalJsonBytes());
+        }
+
+        @Override
+        public void requireLocalCurrent() {
+            held.requireCurrent();
+        }
+
+        @Override
+        public void requireRow(TargetMigrationPlan exact, TargetMigrationImporter.ImportedRow imported) {
+            assertEquals(plan, exact);
+            final var id = held.pending.command().delayMessageId();
+            final var value = TargetValueEnvelope.decodeAny(imported.value());
+            final var view = held.pending.view();
+            final var old =
+                    switch (value.valueType()) {
+                        case TargetMessageRecord.VALUE_TYPE,
+                                TargetTimelineWorkRef.VALUE_TYPE,
+                                TargetExpiryRef.VALUE_TYPE,
+                                TargetQuotaPayloadOwner.VALUE_TYPE ->
+                            row(view, KeyCodec.idMessage(id), ColumnFamily.ID);
+                        case TargetScheduleBinding.VALUE_TYPE ->
+                            row(view, KeyCodec.idScheduleBinding(id), ColumnFamily.ID);
+                        default -> row(view, KeyCodec.metaFixed(2), ColumnFamily.META);
+                    };
+            final var origin = imported.origin();
+            assertEquals(reference(sealed.originalRow(old.ordinal())), origin.oldRecord());
+            assertEquals(old.family(), origin.oldFamily());
+            assertArrayEquals(Bytes.sha256(old.key()), origin.oldKeyDigest());
+            assertArrayEquals(Bytes.sha256(old.value()), origin.oldValueDigest());
+            assertArrayEquals(target.canonicalBytes(), origin.owner().canonicalBytes());
+            if (value.valueType() == TargetMessageRecord.VALUE_TYPE) {
+                final var aggregate = row(view, KeyCodec.metaQuota(2), ColumnFamily.META);
+                final var oldUsage = CapacityVector.decode(
+                        ValueEnvelope.decode(aggregate.value(), 7).payload());
+                assertEquals(1, oldUsage.amount(CapacityDimension.LANE_COUNT));
+                assertEquals(1, oldUsage.amount(CapacityDimension.ACTIVE_MESSAGES));
+                assertEquals(7, oldUsage.amount(CapacityDimension.PENDING_PAYLOAD_BYTES));
+                assertEquals(oldUsage, origin.retainedLegacyCharge());
+            } else {
+                assertTrue(origin.retainedLegacyCharge().isZero());
+            }
+            final var charge = stateCharge(imported.key(), value.payload());
+            final var usage =
+                    switch (value.valueType()) {
+                        case TargetQuotaIncarnation.VALUE_TYPE -> target.ownContribution();
+                        case TargetQueueState.VALUE_TYPE -> new TargetQuotaUsage(charge, 1, 1, 0, 0);
+                        case TargetQuotaPayloadOwner.VALUE_TYPE ->
+                            resources(charge.add(TargetQuotaAccounting.activePayload(7)));
+                        default -> resources(charge);
+                    };
+            assertEquals(usage, origin.contribution());
+            assertNull(origins.putIfAbsent(Bytes.hex(origin.key()), origin));
+            targetUsage = targetUsage.add(usage).add(resources(stateCharge(origin.key(), origin.canonicalBytes())));
+        }
+
+        private CapacityVector stateCharge(byte[] key, byte[] payload) {
+            return target.accounting()
+                    .recordCharge(TargetQuotaAccounting.RecordClass.STATE, key.length, payload.length);
+        }
+
+        private static TargetQuotaUsage resources(CapacityVector charge) {
+            return new TargetQuotaUsage(charge, 0, 0, 0, 0);
+        }
+
+        @Override
+        public void requireComplete(TargetMigrationPlan exact, TargetMigrationImporter.ImportSummary summary) {
+            assertEquals(plan, exact);
+            final var root = TargetQuotaIncarnation.allocate(
+                    plan.scope(),
+                    target.accounting(),
+                    plan.newLineage(),
+                    TargetMigrationRoot.baselineFor(plan),
+                    (prior, next) -> requireLocalCurrent());
+            final var marker = TargetMigrationRoot.prepared(plan, root);
+            final var book = new TargetQuotaBookkeeping(
+                    root.identity(),
+                    root.tenantScope(),
+                    root.accounting(),
+                    new TargetQuotaBookkeeping.Inventory(4, 1, 0),
+                    1,
+                    TargetMigrationRoot.baselineFor(plan));
+            final var rootUsage = root.ownContribution()
+                    .add(resources(
+                            stateCharge(marker.key(), marker.canonicalBytes()).add(book.charge())));
+            assertEquals(1, targetUsage.resources().amount(CapacityDimension.ACTIVE_MESSAGES));
+            assertEquals(7, targetUsage.resources().amount(CapacityDimension.PENDING_PAYLOAD_BYTES));
+            final var charges = Map.of(
+                    root.identity(),
+                    rootUsage,
+                    root.tenantIdentity(),
+                    resources(rootUsage.resources()),
+                    target.identity(),
+                    targetUsage,
+                    target.tenantIdentity(),
+                    resources(targetUsage.resources()));
+            expected = new TargetMigrationImporter.ImportSummary(
+                    origins.size() + 1L, origins.size(), 0, charges, rootUsage.add(targetUsage));
+            assertEquals(expected, summary);
+        }
+
+        @Override
+        public TargetMigrationObjectReference seal(
+                TargetMigrationPlan exact, ShardStore store, ShardStore.ReadView cut) {
+            requireExternalCurrent(exact, store.metadata());
+            store.createMigrationPreparedCheckpoint(
+                    image, cut, plan, finiteLimits(), QUOTA, LEDGER, held::requireCurrent);
+            final var contents = inventory();
+            final var hash = Bytes.sha256(contents);
+            try {
+                Files.write(image.resolveSibling("prepared.pb"), contents, StandardOpenOption.CREATE_NEW);
+            } catch (IOException error) {
+                throw new UncheckedIOException(error);
+            }
+            candidate = new TargetMigrationObjectReference(new CheckpointResource(
+                    plan.newLineage(),
+                    Arrays.copyOf(hash, 16),
+                    LocalCompanionObjects.PROFILE,
+                    Bytes.utf8("fixture"),
+                    Bytes.utf8("prepared.pb"),
+                    hash,
+                    contents.length,
+                    hash));
+            return candidate;
+        }
+
+        private byte[] inventory() {
+            return CanonicalProtobuf.message(out -> {
+                CanonicalProtobuf.bytes(out, 1, plan.canonicalBytes());
+                for (var file : CheckpointFileInventory.collect(image, finiteLimits())) {
+                    CanonicalProtobuf.bytes(
+                            out,
+                            2,
+                            Bytes.concat(
+                                    Bytes.lp32(Bytes.utf8(file.name())), Bytes.u64be(file.length()), file.checksum()));
+                }
+            });
+        }
+
+        @Override
+        public void requireCandidate(
+                TargetMigrationPlan exact, TargetMigrationObjectReference actual, ShardStore.ReadView cut) {
+            assertEquals(plan, exact);
+            if (!candidate.equals(actual)) {
+                throw new IllegalStateException("wrong prepared image");
+            }
+            try {
+                actual.requireContent(Files.readAllBytes(image.resolveSibling("prepared.pb")));
+            } catch (IOException error) {
+                throw new UncheckedIOException(error);
+            }
+            actual.requireContent(inventory());
+            final var proof = TargetCheckpointRootVerifier.auditMigrationPreparedImage(
+                    image, plan, finiteLimits(), QUOTA, LEDGER);
+            final var d = proof.dependencies();
+            assertEquals(plan, d.migrationRoot().plan());
+            assertFalse(d.migrationRoot().activated());
+            assertEquals(plan.baseline().source(), proof.root().source());
+            assertEquals(plan.baseline().sequence(), proof.root().mutationSequence());
+            assertEquals(expected.primaryTotal(), proof.root().aggregate().usage());
+            assertEquals(expected.actualCharges().size(), d.quotaCounters().size());
+            d.quotaCounters()
+                    .forEach(
+                            counter -> assertEquals(expected.actualCharges().get(counter.identity()), counter.usage()));
+            assertEquals(origins.size(), d.migrationOrigins().size());
+            d.migrationOrigins().forEach(o -> assertEquals(origins.get(Bytes.hex(o.key())), o));
+            assertTrue(d.resultRecords().isEmpty());
+            assertTrue(d.migrationGuards().isEmpty());
+            final var id = held.pending.command().delayMessageId();
+            final var message = d.messageState(id);
+            final var binding = d.requireBinding(message.locator());
+            assertArrayEquals(held.pending.command().canonicalBody(), binding.canonicalBody());
+            assertEquals(plan.baseline().source(), binding.bindingSource());
+            final var originalBinding = row(held.pending.view(), KeyCodec.idScheduleBinding(id), ColumnFamily.ID);
+            assertEquals(reference(sealed.originalRow(originalBinding.ordinal())), binding.migrationRecord());
+            assertEquals(
+                    PayloadReference.fromDescriptor(binding.intent().committedPayload()),
+                    d.payloadOwner(id).committedPayload());
+            assertEquals(0, d.payloadOwner(id).unresolvedCount());
+            assertEquals(
+                    TargetQuotaPayloadOwner.SummaryOrigin.IMPORTED,
+                    d.payloadOwner(id).summaryOrigin());
+            assertEquals(
+                    held.pending.command().delayMessageId(),
+                    message.runtime().timeline().locator().messageId());
+        }
+
+        private void requireStore(ShardStore store) {
+            final var id = held.pending.command().delayMessageId();
+            assertEquals(plan.baseline().source(), store.appliedShardLogPosition());
+            assertEquals(plan.baseline().sequence(), store.shardMutationSequence());
+            final var message = TargetMessageRecord.decode(TargetValueEnvelope.decode(
+                            store.get(ColumnFamily.ID, TargetKeyCodec.message(id)), TargetMessageRecord.VALUE_TYPE)
+                    .payload());
+            assertEquals(held.pending.cut(), message.scheduleSource());
+            final var work = message.runtime().timeline();
+            message.requireTimelineProjection(
+                    work.ordinaryKey(),
+                    TargetValueEnvelope.decode(
+                                    store.get(ColumnFamily.TIMELINE, work.ordinaryKey()),
+                                    TargetTimelineWorkRef.VALUE_TYPE)
+                            .payload());
+            final var expiry = new TargetExpiryRef(message.locator(), message.expireAtEpochMs());
+            TargetExpiryRef.decodeForMessage(
+                    expiry.encodedKey(),
+                    TargetValueEnvelope.decode(
+                                    store.get(ColumnFamily.TIMELINE, expiry.encodedKey()), TargetExpiryRef.VALUE_TYPE)
+                            .payload(),
+                    message);
+            final var queue = TargetQueueState.decode(TargetValueEnvelope.decode(
+                            store.get(
+                                    ColumnFamily.META,
+                                    TargetKeyCodec.state(target.identity().target())),
+                            TargetQueueState.VALUE_TYPE)
+                    .payload());
+            final var head = queue.domains().getFirst().ordinaryHead();
+            assertEquals(id, head.messageId());
+            assertArrayEquals(work.ordinaryKey(), head.key());
+            assertEquals(message.deliverAtEpochMs(), head.timeEpochMs());
+        }
+
+        @Override
+        public void requireGuard(TargetMigrationPlan plan, TargetMigrationCustodyGuard guard) {
+            throw new AssertionError("converted Schedule cannot have a retained guard");
+        }
+
+        @Override
+        public void requirePrefix(
+                TargetMigrationPlan plan,
+                SourceReplayEntry original,
+                ShardStore legacyAfterApply,
+                List<TargetStoreBackend.Edit> completeProjection) {
+            throw new AssertionError("C only");
+        }
+
+        @Override
+        public void requireActivationAttempt(
+                TargetMigrationPlan plan, PreparedControlOperation control, SystemMutation input) {
+            throw new AssertionError("no activation");
+        }
+    }
+
+    private enum HistoryCase {
+        ORIGINAL,
+        CHANGED_UNRELATED_ROW,
+        CONFLICTING_FIRST,
+        TIGHT,
+        ENVELOPE_AS_FRAME
+    }
+
+    @ParameterizedTest
+    @EnumSource(HistoryCase.class)
+    void readsOnlyOriginalScheduleHistoryAfterCheckingAllFixedMigrationRecords(HistoryCase scenario) throws Exception {
+        final var fixture = objectSchedule();
+        final var pending = fixture.pending();
+        final var spec = fixture.spec();
+        final var source = spec.originalCommand();
+        final var profiles = fixture.external();
+        final var mapped = fixture.mapping();
+        final var target = fixture.target();
+        final var scope = target.scope().shardScope();
+        final var lineage = target.recoveryLineage();
+        final var view = pending.view();
+        final var command = pending.command();
+        final var files = CheckpointFileInventory.collect(pending.image());
+        final var objects = Files.createDirectory(tempDir.resolve("history"));
+        final var writer = new LocalCompanionObjects(objects, view.manifest());
+        final var limits = new LegacyMigrationBundle.Limits(1024, 1 << 20, 8192, 128);
         final var replay = ShardStoreConfig.defaults(tempDir.resolve("history-replay"));
         try (var held = new ScheduleHold(pending, mapped, spec, profiles, limits.maxRetainedBytes());
                 var resources = new SharedRocksDbResources(replay);
@@ -510,7 +931,13 @@ class LegacyCheckpointImageInspectorTest {
             final var oldBinding = reference(custody.locate(original.ordinal()));
             assertFalse(oldBinding.object().equals(oldSource.object()));
             assertTrue(custody.chunks().size() >= 3);
-            final var plan = historyPlan(sealed, custody, scope, lineage, writer);
+            final var plan = migrationPlan(
+                    sealed,
+                    custody,
+                    scope,
+                    lineage,
+                    writer,
+                    new StoreMetadata(2, scope.shard(), bytes(16, 54), bytes(32, 55)));
             final var prefix = fencePrefix(
                     copy.store(),
                     material,
@@ -681,12 +1108,13 @@ class LegacyCheckpointImageInspectorTest {
                 .orElseThrow();
     }
 
-    private static TargetMigrationPlan historyPlan(
+    private static TargetMigrationPlan migrationPlan(
             LegacyMigrationBundle.Sealed sealed,
             LegacyMigrationBundle.Companion custody,
             TargetQuotaScope scope,
             byte[] lineage,
-            LocalCompanionObjects writer) {
+            LocalCompanionObjects writer,
+            StoreMetadata target) {
         final var view = sealed.material().view();
         final var old = view.inventory().physicalProof().metadata();
         final var manifest = new TargetMigrationObjectReference(writer.put(
@@ -705,9 +1133,9 @@ class LegacyCheckpointImageInspectorTest {
                 view.manifest().recoveryLineageId(),
                 sealed.material().baseline(),
                 manifest,
-                bytes(16, 54),
-                bytes(32, 55),
-                2,
+                target.storeIncarnation(),
+                target.dbIdentity(),
+                target.storeFormatVersion(),
                 lineage,
                 new TargetMigrationObjectReference(sealed.mapping().manifest()),
                 new TargetMigrationObjectReference(custody.manifest()),
@@ -873,6 +1301,21 @@ class LegacyCheckpointImageInspectorTest {
                 LegacyMigrationBundle.LaneMapping mapping) {
             assertEquals(mappings().getFirst(), mapping);
             return spec;
+        }
+
+        @Override
+        public CapacityVector retainedLegacyCharge(DelayMessageId id, LegacyCheckpointStateInventory.LiveView actual) {
+            requireCurrent();
+            assertEquals(pending.command().delayMessageId(), id);
+            assertEquals(pending.cut(), actual.applied());
+            // The only scheduled message owns the sole Lane in this checkpoint.
+            final var perLane = row(pending.view(), KeyCodec.metaQuota(3), ColumnFamily.META);
+            final var lanes = LaneQuotaUsageMap.decode(
+                            ValueEnvelope.decode(perLane.value(), 7).payload())
+                    .entries();
+            assertEquals(1, lanes.size());
+            assertEquals(mappings().getFirst().lane(), lanes.getFirst().laneId());
+            return lanes.getFirst().usage().toCapacityVector();
         }
 
         @Override
