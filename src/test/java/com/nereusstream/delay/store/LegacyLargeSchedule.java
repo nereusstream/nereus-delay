@@ -127,7 +127,8 @@ record LegacyLargeSchedule(
             byte[] tenant,
             OrderingMode order,
             LegacyCheckpointImageInspectorTest.MigrationLog log,
-            RetryPolicySemantic publishing)
+            RetryPolicySemantic publishing,
+            boolean retryDuringClaim)
             throws Exception {
         final var shard = store.shardId();
         final boolean physicalLog = log != null;
@@ -261,8 +262,12 @@ record LegacyLargeSchedule(
         objects.upload(receipt, response.issued(), payload, preparedAt);
         final var attestation = objects.attest(receipt, response.issued(), preparedAt);
         assertEquals(PayloadAttestationOutcome.ATTESTED, attestation.outcome());
-        final var commit =
-                PreparedCommand.commitLarge(shard, prepare.delayMessageId(), id, attestation.proof(), deadline);
+        final var commit = PreparedCommand.commitLarge(
+                shard,
+                prepare.delayMessageId(),
+                id,
+                attestation.proof(),
+                retryDuringClaim ? preparedAt + 3_000 : deadline);
         assertEquals(prepare.protocolTuple(), commit.protocolTuple());
         return new LegacyLargeSchedule(
                 prepare,

@@ -3832,6 +3832,22 @@ class DelayShardTest {
                     StableCode.COMMAND_RETRY_WINDOW_EXPIRED,
                     reopened.apply(command, expiredPosition).stableCode());
             assertEquals(expiredPosition, reopened.lastAppliedSourcePosition());
+            final var changed = PreparedCommand.create(
+                    shardId,
+                    command.commandId(),
+                    command.delayMessageId(),
+                    command.type(),
+                    command.retryUntilEpochMs(),
+                    com.nereusstream.delay.protocol.CommandBodies.schedule(
+                            new com.nereusstream.delay.protocol.ScheduleIntent(
+                                    lane, 2_000, 5_000, OrderingMode.BEST_EFFORT, Bytes.utf8("changed"))));
+            final var later = position(shardId, 2, 2_002);
+            final var rejected = reopened.apply(changed, later);
+            assertEquals(StableCode.COMMAND_RETRY_WINDOW_EXPIRED, rejected.stableCode());
+            final long sequence = store.latestSequenceNumber();
+            assertEquals(rejected, reopened.apply(changed, later));
+            assertEquals(sequence, store.latestSequenceNumber());
+            assertEquals(first, reopened.getCommandResult(command.commandId()));
         }
     }
 

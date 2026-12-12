@@ -23,6 +23,7 @@ import com.nereusstream.delay.protocol.QueryCodecSupport;
 import com.nereusstream.delay.protocol.ScheduleBinding;
 import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.SourcePositionCodec;
+import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.TargetControlScope;
 import com.nereusstream.delay.protocol.TargetDispatchCompatibility;
 import com.nereusstream.delay.protocol.TargetDomainState;
@@ -1312,21 +1313,40 @@ public final class LegacyMigrationBundle {
         final var resultRow = Objects.requireNonNull(
                 rows.get(rowId(ColumnFamily.DEDUPE, KeyCodec.dedupeResult(command.commandId()))),
                 "original result sidecar");
+        final var firstPosition = SourcePositionCodec.decode(first.appliedSourcePosition());
         if (!Arrays.equals(ValueEnvelope.decode(resultRow.value(), 2).payload(), encoded)
-                || SourcePositionCodec.decode(first.appliedSourcePosition()).compareTo(original.position()) >= 0) {
+                || !firstPosition.sameSourceIdentity(original.position())
+                || firstPosition.compareTo(original.position()) >= 0) {
             throw new IllegalArgumentException("original Command first/result/source closure changed");
         }
+        // The old applier checks the physical retry window before looking up a logical first.
+        final var fence = rows.get(rowId(ColumnFamily.META, KeyCodec.metaFixed(4)));
+        final long closedThrough = fence == null
+                ? IngressFenceState.OPEN
+                : IngressFenceState.decode(
+                                ValueEnvelope.decode(fence.value(), 1).payload())
+                        .closedThroughEpochMs();
+        final var at = original.position();
+        final boolean expired = at.brokerPersistenceTimeEpochMs() > command.retryUntilEpochMs()
+                || closedThrough >= 0 && command.retryUntilEpochMs() <= closedThrough;
         final boolean exact = tuple.equals(command.protocolTuple()) && Arrays.equals(hash, command.commandHash());
-        if (exact
-                ? first.applyStatus() != outcome.applyStatus()
-                        || first.stableCode() != outcome.stableCode()
-                        || first.generation() != outcome.generation()
-                        || first.stateVersion() != outcome.stateVersion()
-                        || first.messageStatus() != outcome.messageStatus()
-                : outcome.applyStatus() != ApplyStatus.REJECTED
-                        || outcome.stableCode() != com.nereusstream.delay.protocol.StableCode.COMMAND_ID_CONFLICT) {
-            throw new IllegalArgumentException(
-                    "physical retained result changed the original first or command-ID conflict");
+        final var expected = expired || !exact
+                ? new CommandResult(
+                        ApplyStatus.REJECTED,
+                        expired ? StableCode.COMMAND_RETRY_WINDOW_EXPIRED : StableCode.COMMAND_ID_CONFLICT,
+                        -1,
+                        0,
+                        null,
+                        at.canonicalBytes())
+                : new CommandResult(
+                        first.applyStatus(),
+                        first.stableCode(),
+                        first.generation(),
+                        first.stateVersion(),
+                        first.messageStatus(),
+                        at.canonicalBytes());
+        if (!expected.equals(outcome)) {
+            throw new IllegalArgumentException("physical retained result differs from the old Command decision");
         }
     }
 

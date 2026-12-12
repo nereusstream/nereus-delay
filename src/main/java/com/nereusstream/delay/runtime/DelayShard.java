@@ -876,21 +876,15 @@ public final class DelayShard {
                 }
                 final CommandId positionCommandId = readPositionAuditCommandId(sourcePosition);
                 if (positionCommandId != null && positionCommandId.equals(command.commandId())) {
-                    if (prior != null) {
-                        // The position audit is the evidence that this exact
-                        // physical record already produced the conflict. Do
-                        // not append another audit or mutate the first command
-                        // identity while replaying after a lost source ACK.
-                        repairCommandAppliedStartAfterExistingApply(sourcePosition);
-                        return rejected(StableCode.COMMAND_ID_CONFLICT, sourcePosition, -1, 0, null);
-                    }
+                    // POSITION stores only the command ID. Preserve the first physical decision:
+                    // the retry window is checked before a conflicting tuple or hash.
                     if (commandRetryWindowExpired(command, sourcePosition)) {
-                        // A fence rejection deliberately has no logical
-                        // COMMAND/RESULT record. Its POSITION audit is still
-                        // sufficient to make the exact source record replay
-                        // idempotent after the RocksDB batch was acknowledged.
                         repairCommandAppliedStartAfterExistingApply(sourcePosition);
                         return rejected(StableCode.COMMAND_RETRY_WINDOW_EXPIRED, sourcePosition, -1, 0, null);
+                    }
+                    if (prior != null) {
+                        repairCommandAppliedStartAfterExistingApply(sourcePosition);
+                        return rejected(StableCode.COMMAND_ID_CONFLICT, sourcePosition, -1, 0, null);
                     }
                 }
                 throw new IllegalStateException("duplicate source position without matching command evidence");
