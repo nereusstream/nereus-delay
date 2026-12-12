@@ -17,6 +17,7 @@ import com.nereusstream.delay.protocol.CommandCodec;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.PreparedCommand;
 import com.nereusstream.delay.protocol.SourcePosition;
+import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.TargetMigrationCustodyGuard;
 import com.nereusstream.delay.protocol.TargetMigrationObjectReference;
 import com.nereusstream.delay.protocol.TargetMigrationPayloadHistory;
@@ -24,7 +25,11 @@ import com.nereusstream.delay.protocol.TargetMigrationPlan;
 import com.nereusstream.delay.protocol.TargetMigrationRecordReference;
 import com.nereusstream.delay.protocol.TargetMigrationSettlementRequest;
 import com.nereusstream.delay.protocol.TargetQuotaMutation;
+import com.nereusstream.delay.runtime.ApplyStatus;
+import com.nereusstream.delay.runtime.CommandResult;
 import com.nereusstream.delay.runtime.DelayShard;
+import com.nereusstream.delay.runtime.MessageStatus;
+import com.nereusstream.delay.runtime.TerminalGenerationRecord;
 import com.nereusstream.delay.store.LegacyCheckpointImageInspectorTest.SettlementLog;
 import java.util.Arrays;
 import java.util.List;
@@ -170,8 +175,7 @@ final class LegacyCustodySettlement {
             TargetMigrationCustodyGuard prior,
             LegacyMigrationBundle.Sealed sealed,
             LegacyLargeSchedule large,
-            PreparedCommand canceled,
-            ShardStore shadow) {
+            PreparedCommand canceled) {
         requireFenced();
         assertArrayEquals(storeId, plan.oldStore());
         assertArrayEquals(db, plan.oldDbIdentity());
@@ -182,8 +186,6 @@ final class LegacyCustodySettlement {
         assertFalse(prior.settled());
         assertEquals(prior.messageId(), canceled.delayMessageId());
         assertArrayEquals(prior.planDigest(), plan.digest());
-        large.requireCanceledHistory(shadow, canceled, cause);
-        requireNoWork(large.reopen(shadow), canceled);
         final var raw = sealed.material().view().entries();
         assertTrue(raw.stream()
                 .noneMatch(r ->
@@ -193,10 +195,33 @@ final class LegacyCustodySettlement {
                 .contains(e.kind())));
         assertEquals(3, external.stream().filter(e -> e.kind().equals("SOURCE")).count());
         final var originalTerminal = terminal(sealed, prior);
-        assertArrayEquals(originalTerminal.value(), shadow.get(ColumnFamily.TERMINAL, originalTerminal.key()));
-        final var first = shadow.get(ColumnFamily.DEDUPE, KeyCodec.dedupeCommand(canceled.commandId()));
-        final var result = shadow.get(ColumnFamily.DEDUPE, KeyCodec.dedupeResult(canceled.commandId()));
-        final var position = shadow.get(ColumnFamily.DEDUPE, KeyCodec.dedupePosition(cause.canonicalBytes()));
+        final var first = dedupe(sealed, KeyCodec.dedupeCommand(canceled.commandId()));
+        final var result = dedupe(sealed, KeyCodec.dedupeResult(canceled.commandId()));
+        final var position = dedupe(sealed, KeyCodec.dedupePosition(cause.canonicalBytes()));
+        final var canceledResult = new CommandResult(
+                ApplyStatus.APPLIED, StableCode.CANCELED, 0, 2, MessageStatus.CANCELED, cause.canonicalBytes());
+        assertArrayEquals(
+                Bytes.concat(
+                        Bytes.u32be(2),
+                        Bytes.lp32(canceled.protocolTuple().canonicalBytes()),
+                        canceled.commandHash(),
+                        Bytes.lp32(canceledResult.encode())),
+                ValueEnvelope.decode(first, 1).payload());
+        assertArrayEquals(
+                canceledResult.encode(), ValueEnvelope.decode(result, 2).payload());
+        assertArrayEquals(
+                canceled.commandId().bytes(), ValueEnvelope.decode(position, 3).payload());
+        assertArrayEquals(
+                new TerminalGenerationRecord(
+                                prior.messageId(),
+                                0,
+                                MessageStatus.CANCELED,
+                                StableCode.CANCELED,
+                                2,
+                                cause.canonicalBytes(),
+                                false)
+                        .encode(),
+                ValueEnvelope.decodeAny(originalTerminal.value()).payload());
         return Bytes.concat(
                 Bytes.utf8("isolated-canceled-generation-v1"),
                 closedDomain(),
@@ -207,7 +232,34 @@ final class LegacyCustodySettlement {
                 Bytes.lp32(result),
                 Bytes.lp32(position),
                 Bytes.lp32(large.receipt().frame()),
-                Bytes.lp32(terminal(sealed, prior).canonicalBytes()));
+                Bytes.lp32(originalTerminal.canonicalBytes()));
+    }
+
+    private static byte[] dedupe(LegacyMigrationBundle.Sealed sealed, byte[] key) {
+        return sealed.material().view().entries().stream()
+                .filter(r -> r.family() == ColumnFamily.DEDUPE && Arrays.equals(key, r.key()))
+                .findFirst()
+                .orElseThrow()
+                .value();
+    }
+
+    private void requireShadow(
+            ShardStore shadow,
+            LegacyMigrationBundle.Sealed sealed,
+            LegacyLargeSchedule large,
+            PreparedCommand canceled,
+            TargetMigrationCustodyGuard prior) {
+        assertFalse(Thread.holdsLock(shadow));
+        large.requireCanceledHistory(shadow, canceled, cause);
+        requireNoWork(large.reopen(shadow), canceled);
+        final var raw = terminal(sealed, prior);
+        assertArrayEquals(raw.value(), shadow.get(ColumnFamily.TERMINAL, raw.key()));
+        for (var key : List.of(
+                KeyCodec.dedupeCommand(canceled.commandId()),
+                KeyCodec.dedupeResult(canceled.commandId()),
+                KeyCodec.dedupePosition(cause.canonicalBytes()))) {
+            assertArrayEquals(dedupe(sealed, key), shadow.get(ColumnFamily.DEDUPE, key));
+        }
     }
 
     record Evidence(TargetMigrationMaintenanceInputs.Settlement proof, TargetMigrationCustodyGuard prior) {
@@ -234,7 +286,8 @@ final class LegacyCustodySettlement {
         final var record = new TargetMigrationRecordReference(
                 new TargetMigrationObjectReference(location.object()), location.ordinal());
         final var raw = original(sealed, held, bounds, files, record, terminal);
-        final var proof = noFuture(plan, prior, sealed, large, canceled, shadow);
+        requireShadow(shadow, sealed, large, canceled, prior);
+        final var proof = noFuture(plan, prior, sealed, large, canceled);
         assertTrue(proof.length <= bounds.maxChunkBytes());
         files.requireReserved(proof.length, 1);
         final var ref =
@@ -264,10 +317,18 @@ final class LegacyCustodySettlement {
             LegacyLargeSchedule large,
             PreparedCommand canceled,
             ShardStore shadow) {
-        assertFalse(Thread.holdsLock(shadow));
+        requireShadow(shadow, sealed, large, canceled, evidence.prior());
+        authenticateSealed(evidence, plan, sealed, held, bounds, files, large, canceled);
+    }
+
+    void requireHeldOrigin(
+            TargetMigrationCustodyGuard prior,
+            TargetMigrationPlan plan,
+            LegacyMigrationBundle.Sealed sealed,
+            LegacyMigrationBundle.Held held,
+            LegacyMigrationBundle.Limits bounds,
+            LegacyMigrationBundle.ImmutableObjects files) {
         held.requireCurrent();
-        final var request = evidence.proof().request();
-        final var prior = evidence.prior();
         final var closure = files.readExact(plan.closedWriterDomain().resource(), bounds.maxChunkBytes());
         plan.closedWriterDomain().requireContent(closure);
         assertArrayEquals(closedDomain(), closure);
@@ -277,12 +338,27 @@ final class LegacyCustodySettlement {
                 .findFirst()
                 .orElseThrow();
         original(sealed, held, bounds, files, prior.legacyRecord(), message);
+        held.requireLegacyCustody(sealed.material().view(), sealed.material().externalRecords());
+    }
+
+    void authenticateSealed(
+            Evidence evidence,
+            TargetMigrationPlan plan,
+            LegacyMigrationBundle.Sealed sealed,
+            LegacyMigrationBundle.Held held,
+            LegacyMigrationBundle.Limits bounds,
+            LegacyMigrationBundle.ImmutableObjects files,
+            LegacyLargeSchedule large,
+            PreparedCommand canceled) {
+        final var request = evidence.proof().request();
+        final var prior = evidence.prior();
+        requireHeldOrigin(prior, plan, sealed, held, bounds, files);
         final var raw = original(sealed, held, bounds, files, request.originalTerminal(), terminal(sealed, prior));
         assertArrayEquals(evidence.proof().terminalRaw(), raw);
         final var proof = files.readExact(request.noFutureProof().resource(), bounds.maxChunkBytes());
         request.noFutureProof().requireContent(proof);
         assertArrayEquals(evidence.proof().noFutureRaw(), proof);
-        assertArrayEquals(noFuture(plan, prior, sealed, large, canceled, shadow), proof);
+        assertArrayEquals(noFuture(plan, prior, sealed, large, canceled), proof);
         held.requireCurrent();
     }
 }

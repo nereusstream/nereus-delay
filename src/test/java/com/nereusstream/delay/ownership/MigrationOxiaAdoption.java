@@ -41,6 +41,8 @@ import com.nereusstream.delay.store.ShardStore;
 import com.nereusstream.delay.store.ShardStoreConfig;
 import com.nereusstream.delay.store.SharedRocksDbResources;
 import com.nereusstream.delay.store.TargetCheckpointRootVerifier.AuthenticatedImage;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
@@ -200,7 +202,8 @@ public final class MigrationOxiaAdoption {
             CheckpointUploadIntent pending,
             BiFunction<Path, CheckpointManifest, AuthenticatedImage> authenticate,
             BiConsumer<ShardStore, WorkerAssignmentAuthority.Publication> inspect,
-            RouteSnapshot pulsarRoute)
+            RouteSnapshot pulsarRoute,
+            Path settlementProof)
             throws Exception {
         withManagedClient(resources, prefix, resources::requireRuntimeBusinessAdmission, session -> {
             final var shard = plan.scope().shard();
@@ -254,7 +257,8 @@ public final class MigrationOxiaAdoption {
                     assertFalse(child);
                     current.requireRouteProjection(pulsarRoute);
                 }
-                final long generation = pulsarRoute != null ? 2 : child ? 4 : 3;
+                // The settlement child is recovered directly, without the earlier install of its A parent.
+                final long generation = pulsarRoute != null ? 2 : child && settlementProof == null ? 4 : 3;
                 final var floor = catalog.advanceFloor(manifest.checkpointId(), generation, manifest.evidenceCursors());
                 assertEquals(generation + 1, floor.catalogGeneration());
                 if (child) {
@@ -294,8 +298,37 @@ public final class MigrationOxiaAdoption {
                     held.accept(pin);
                     final var coordinator =
                             new CheckpointRestoreCoordinator(config, shard, restored, downloader, catalog, limits);
+                    final var work = restorationWorkClasses();
+                    if (settlementProof != null) {
+                        assertTrue(child);
+                        final var withheld = settlementProof.resolveSibling("missing-settlement-proof");
+                        moveProof(settlementProof, withheld);
+                        try {
+                            final var denied = assertThrows(
+                                    AssertionError.class, () -> installTarget(work, coordinator, download, pin, image));
+                            assertEquals("published Target restore failed", denied.getMessage());
+                            Throwable cause = denied;
+                            while (cause.getCause() != null) {
+                                cause = cause.getCause();
+                            }
+                            assertTrue(cause instanceof NoSuchFileException, denied::toString);
+                            assertEquals(settlementProof.toString(), ((NoSuchFileException) cause).getFile());
+                            final var root = config.rootPath()
+                                    .resolve("shards")
+                                    .resolve(shard.routeIncarnation().uuid().toString())
+                                    .resolve(Integer.toUnsignedString(shard.partition()));
+                            assertFalse(Files.exists(root.resolve("ACTIVE")));
+                            assertFalse(Files.exists(root.resolve("install-intents")));
+                            assertEquals(0, restored.registeredPhysicalUsageSources());
+                            held.accept(pin);
+                            System.out.println(
+                                    "Settlement noFuture unavailable at child installation, no ACTIVE or intent");
+                        } finally {
+                            moveProof(withheld, settlementProof);
+                        }
+                    }
                     final byte[] identity;
-                    try (var installed = installTarget(restorationWorkClasses(), coordinator, download, pin, image)) {
+                    try (var installed = installTarget(work, coordinator, download, pin, image)) {
                         identity = installed.metadata().encode();
                         verifyInstalled(installed, manifest, pin);
                         held.accept(pin);
@@ -414,6 +447,14 @@ public final class MigrationOxiaAdoption {
             }
             return null;
         });
+    }
+
+    private static void moveProof(Path from, Path to) {
+        try {
+            Files.move(from, to);
+        } catch (java.io.IOException failed) {
+            throw new java.io.UncheckedIOException(failed);
+        }
     }
 
     /** Controlled P1 generation, actual Store close, assignment/lease CAS and ephemeral Pin replacement. */
