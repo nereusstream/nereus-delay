@@ -15,6 +15,7 @@ import com.nereusstream.delay.protocol.CanonicalProtobuf;
 import com.nereusstream.delay.protocol.CapacityDimension;
 import com.nereusstream.delay.protocol.CapacityVector;
 import com.nereusstream.delay.protocol.ChannelResourceIdentity;
+import com.nereusstream.delay.protocol.ClaimMaterialization;
 import com.nereusstream.delay.protocol.DeliveryMode;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.OwnerIdentity;
@@ -31,12 +32,14 @@ import com.nereusstream.delay.protocol.SystemMutationType;
 import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
 import com.nereusstream.delay.runtime.ApplyStatus;
 import com.nereusstream.delay.runtime.AttemptLedgerState;
+import com.nereusstream.delay.runtime.ClaimRecord;
 import com.nereusstream.delay.runtime.DelayShard;
 import com.nereusstream.delay.runtime.DelayShardTestSupport;
 import com.nereusstream.delay.runtime.MessageStatus;
 import com.nereusstream.delay.runtime.OutcomeReserveUsage;
 import com.nereusstream.delay.runtime.PublishAttemptLedger;
 import com.nereusstream.delay.runtime.SystemMutationResult;
+import com.nereusstream.delay.runtime.TimelineWorkRef;
 import com.nereusstream.delay.scheduler.PersistentLaneScheduler;
 import com.nereusstream.delay.scheduler.SchedulerBudget;
 import java.io.IOException;
@@ -59,8 +62,70 @@ record LegacyPendingPublish(
         PreparedPublishDescriptor descriptor) {
     private static final StableCode UNKNOWN = StableCode.RECOVERY_FIRST_SEND_UNCERTAIN;
 
-    static LegacyPendingPublish freeze(Path dir, LegacyLargeSchedule large, ShardStore store, DelayShard old)
-            throws Exception {
+    record Claimed(
+            InMemoryOwnerLeaseStore leases,
+            OwnerLease active,
+            ClaimRecord record,
+            ClaimMaterialization material,
+            PublishAdmissionBody.ChargeVector charge) {
+        void requireOwner(ShardLifecycleState state) {
+            final var current = leases.current(active.shardId()).orElseThrow();
+            assertEquals(state, current.state());
+            assertTrue(active.sameIdentity(current));
+            assertTrue(current.validAt(material.actionAtEpochMs() + 1));
+            assertTrue(active.matchesTargetPublishOwner(OwnerIdentity.decode(record.ownerIdentity())));
+        }
+
+        void drain(ShardStore store, DelayShard old) {
+            requireOwner(ShardLifecycleState.ACTIVE_FOR_COMMANDS);
+            assertArrayEquals(store.metadata().storeIncarnation(), record.storeIncarnation());
+            assertArrayEquals(
+                    record.encode(),
+                    old.findClaimForMessage(record.delayMessageId()).encode());
+            assertTrue(old.listOpenPublishAttempts().isEmpty());
+            final var draining =
+                    leases.transition(active, ShardLifecycleState.DRAINING).orElseThrow();
+            requireOwner(ShardLifecycleState.DRAINING);
+            final var cut = store.appliedShardLogPosition();
+            assertEquals(1, old.revokeClaimsForOwner(draining.ownerEpoch()));
+            assertEquals(0, old.revokeClaimsForOwner(draining.ownerEpoch()));
+            assertEquals(cut, store.appliedShardLogPosition());
+            leases.transition(draining, ShardLifecycleState.FENCED).orElseThrow();
+            store.flushAndSync();
+            requireRestored(store, old);
+        }
+
+        void requireRestored(ShardStore store, DelayShard old) {
+            requireOwner(ShardLifecycleState.FENCED);
+            assertEquals(3, store.shardMutationSequence());
+            assertEquals(record.claimSequence(), old.claimSequence());
+            final var id = record.delayMessageId();
+            assertNull(old.findClaimForMessage(id));
+            assertTrue(old.listOpenPublishAttempts().isEmpty());
+            final var current = old.getMessage(id);
+            assertEquals(MessageStatus.SCHEDULED, current.status());
+            assertEquals(3, current.stateVersion());
+            final var before = TimelineWorkRef.decode(record.sourceTimelineWork());
+            final var after = current.runtimeIndex().timeline();
+            assertEquals(1, before.runtimeRevision());
+            assertEquals(3, after.runtimeRevision());
+            assertArrayEquals(before.semanticWorkDigest(), after.semanticWorkDigest());
+            assertFalse(Arrays.equals(before.workInstanceDigest(), after.workInstanceDigest()));
+            assertArrayEquals(record.timelineKey(), after.encodedTimelineKey());
+            for (var key : List.of(
+                    record.timelineKey(),
+                    KeyCodec.timelineExpiry(current.expireAtEpochMs(), current.laneId(), id, current.generation()))) {
+                assertArrayEquals(
+                        after.canonicalBytes(),
+                        store.getValue(ColumnFamily.TIMELINE, key, 1).payload());
+            }
+            assertEquals(0, old.quotaAggregateUsage().amount(CapacityDimension.INFLIGHT_MESSAGES));
+            assertEquals(0, old.quotaAggregateUsage().amount(CapacityDimension.INFLIGHT_BYTES));
+            assertTrue(old.outcomeReserveVector().isZero());
+        }
+    }
+
+    static Claimed claim(LegacyLargeSchedule large, ShardStore store, DelayShard old) {
         final var id = large.prepare().delayMessageId();
         final var lane = large.binding().laneId();
         final var commit = (KafkaSourcePosition) store.appliedShardLogPosition();
@@ -74,10 +139,8 @@ record LegacyPendingPublish(
                 Bytes.utf8("local"), Bytes.utf8(active.ownerId()), active.ownerEpoch(), active.leaseToken());
         final var author = AuthorIdentity.owner(
                 owner.deploymentId(), owner.workerRunId(), owner.ownerEpoch(), owner.leaseFencingDigest());
-        final var pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        store.recordOpenedOwnerEpoch(active.ownerEpoch());
         final var ready = DelayShardTestSupport.activateTypedLaneReadinessForTest(old, lane, owner, start);
-        final var certificate =
-                ReadyCertificate.decode(old.getActiveLaneState(lane).readyCertificate());
         final var material = old.resolveClaimMaterialization(id);
         final long due = material.actionAtEpochMs();
         final var clock = clock(due, 1);
@@ -94,6 +157,28 @@ record LegacyPendingPublish(
         scheduler.completeClaim(item);
         assertEquals(MessageStatus.CLAIMED, old.getMessage(id).status());
         assertEquals(commit, store.appliedShardLogPosition());
+        return new Claimed(leases, active, claim, material, charge);
+    }
+
+    static LegacyPendingPublish freeze(Path dir, LegacyLargeSchedule large, ShardStore store, DelayShard old)
+            throws Exception {
+        final var selected = claim(large, store, old);
+        final var leases = selected.leases();
+        final var active = selected.active();
+        final var claim = selected.record();
+        final var charge = selected.charge();
+        final var material = selected.material();
+        final var commit = (KafkaSourcePosition) store.appliedShardLogPosition();
+        final var id = claim.delayMessageId();
+        final var lane = claim.laneId();
+        final var due = material.actionAtEpochMs();
+        final var clock = clock(due, 1);
+        final var owner = OwnerIdentity.decode(claim.ownerIdentity());
+        final var author = AuthorIdentity.owner(
+                owner.deploymentId(), owner.workerRunId(), owner.ownerEpoch(), owner.leaseFencingDigest());
+        final var pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        final var certificate =
+                ReadyCertificate.decode(old.getActiveLaneState(lane).readyCertificate());
         final var attempt = SystemMutation.computePublishAttemptLogicalIdentity(claim.claimId(), id, 0, 1);
         final var reserved = new ReservedPublishMetadata(
                 store.shardId().routeIncarnation(),

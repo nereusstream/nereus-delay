@@ -566,6 +566,21 @@ public final class LegacyCheckpointStateInventory {
                         iterator.status();
                     }
                 }
+                final var claimedExpiries = auditClaimRecords(
+                        db,
+                        timeline,
+                        budget,
+                        messages,
+                        laneStates,
+                        claimRecords,
+                        proof.metadata().storeIncarnation(),
+                        claimSequenceHighWater,
+                        claimSequenceHighWaterReadable,
+                        proof.appliedSourcePosition(),
+                        conflicts);
+                auditTimelineIndexes(
+                        timelineIndexes, messages, claimedExpiries, proof.appliedSourcePosition(), budget, conflicts);
+                auditTerminalSummaries(messages, terminalSummaries, conflicts);
                 if (!budget.beforeTimedWork()) {
                     throw budget.incomplete();
                 }
@@ -588,17 +603,6 @@ public final class LegacyCheckpointStateInventory {
         } catch (RocksDBException failure) {
             throw new IllegalArgumentException("cannot enumerate legacy checkpoint column families", failure);
         }
-        auditTimelineIndexes(timelineIndexes, messages, proof.appliedSourcePosition(), budget, conflicts);
-        auditTerminalSummaries(messages, terminalSummaries, conflicts);
-        auditClaimRecords(
-                messages,
-                laneStates,
-                claimRecords,
-                proof.metadata().storeIncarnation(),
-                claimSequenceHighWater,
-                claimSequenceHighWaterReadable,
-                proof.appliedSourcePosition(),
-                conflicts);
         for (Map.Entry<String, PublishAttemptLedger> attemptEntry : attemptLedgers.entrySet()) {
             if (!budget.beforeTimedWork()) {
                 throw budget.incomplete();
@@ -758,7 +762,10 @@ public final class LegacyCheckpointStateInventory {
         }
     }
 
-    private static void auditClaimRecords(
+    private static Map<String, byte[]> auditClaimRecords(
+            final RocksDB db,
+            final ColumnFamilyHandle timeline,
+            final BoundedReadBudget budget,
             final Map<String, CurrentMessageState> messages,
             final Map<String, LaneStateSnapshot> laneStates,
             final List<ClaimRecordEntry> claimRecords,
@@ -766,7 +773,9 @@ public final class LegacyCheckpointStateInventory {
             final long claimSequenceHighWater,
             final boolean claimSequenceHighWaterReadable,
             final SourcePosition appliedSourcePosition,
-            final List<Conflict> conflicts) {
+            final List<Conflict> conflicts)
+            throws RocksDBException {
+        final Map<String, byte[]> claimedExpiries = new TreeMap<>();
         final TreeMap<String, List<ClaimRecordEntry>> claimsByMessage = new TreeMap<>();
         for (ClaimRecordEntry entry : claimRecords) {
             final ClaimRecord claim = entry.claim();
@@ -840,8 +849,30 @@ public final class LegacyCheckpointStateInventory {
                                             Bytes.hex(entry.claim().laneId().bytes()))));
             if (!represented) {
                 conflicts.add(conflict(message.key(), message.sourcePosition(), ConflictReason.CLAIM_RECORD_MISSING));
+            } else if (claims.size() == 1 && claimSequenceHighWaterReadable) {
+                final ClaimRecord claim = claims.getFirst().claim();
+                final byte[] source = claim.sourceTimelineWork();
+                // A v1 Claim has no retained work and cannot justify accepting another index.
+                if (source.length == 0
+                        || !Arrays.equals(storeIncarnation, claim.storeIncarnation())
+                        || Long.compareUnsigned(claim.claimSequence(), claimSequenceHighWater) > 0) {
+                    continue;
+                }
+                // Claim removes the send index, but leaves EXPIRY at the exact pre-Claim work revision.
+                final byte[] key = KeyCodec.timelineExpiry(
+                        message.expireAtEpochMs(), message.laneId(), message.messageId(), message.generation());
+                claimedExpiries.put(messageEntry.getKey(), key);
+                final byte[] expiry = readPoint(db, timeline, key, budget);
+                if (expiry == null) {
+                    conflicts.add(
+                            conflict(message.key(), message.sourcePosition(), ConflictReason.EXPIRY_INDEX_MISSING));
+                } else if (!Arrays.equals(expiry, ValueEnvelope.encode(1, source))) {
+                    conflicts.add(conflict(
+                            message.key(), message.sourcePosition(), ConflictReason.EXPIRY_INDEX_VALUE_MISMATCH));
+                }
             }
         }
+        return claimedExpiries;
     }
 
     private static boolean representsCurrentClaim(
@@ -984,6 +1015,7 @@ public final class LegacyCheckpointStateInventory {
     private static void auditTimelineIndexes(
             final List<TimelineIndexEntry> timelineIndexes,
             final Map<String, CurrentMessageState> messages,
+            final Map<String, byte[]> claimedExpiries,
             final SourcePosition appliedSourcePosition,
             final BoundedReadBudget budget,
             final List<Conflict> conflicts) {
@@ -991,8 +1023,11 @@ public final class LegacyCheckpointStateInventory {
             if (!budget.beforeTimedWork()) {
                 throw budget.incomplete();
             }
-            final CurrentMessageState message =
-                    messages.get(Bytes.hex(index.messageId().bytes()));
+            final String id = Bytes.hex(index.messageId().bytes());
+            if (index.kind() == 4 && Arrays.equals(claimedExpiries.get(id), index.key())) {
+                continue;
+            }
+            final CurrentMessageState message = messages.get(id);
             final SourcePosition sourcePosition = message == null ? appliedSourcePosition : message.sourcePosition();
             if (message == null
                     || message.status() != MessageStatus.SCHEDULED

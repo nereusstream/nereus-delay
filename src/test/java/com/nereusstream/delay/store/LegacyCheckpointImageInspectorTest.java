@@ -513,7 +513,8 @@ class LegacyCheckpointImageInspectorTest {
                         1,
                         bytes(32, 46)));
         final boolean strict = service == Service.STRICT_COMMITTED || service == Service.STRICT_EXPIRY;
-        final boolean committed = strict || service == Service.RETAINED || service == Service.UNRESOLVED;
+        final boolean takeClaim = service == Service.UNRESOLVED || service == Service.REVOKED;
+        final boolean committed = strict || service == Service.RETAINED || takeClaim;
         if (service == Service.LARGE || committed || service == Service.ORDINARY || service.reservedAtActivation()) {
             final var order = strict ? OrderingMode.DELIVERY_TIME_FIFO : OrderingMode.BEST_EFFORT;
             final var shard = log == null ? new ShardId(RouteIncarnation.random(), 0) : log.shard();
@@ -524,6 +525,7 @@ class LegacyCheckpointImageInspectorTest {
             final SourcePosition cut;
             PreparedCommand canceled = null;
             LegacyPendingPublish publishing = null;
+            LegacyPendingPublish.Claimed drained = null;
             final var config = ShardStoreConfig.defaults(tempDir.resolve("pending-store"));
             final var tuple = physical == null
                     ? ProtocolTestFixtures.canonicalKafkaLaneTuple(destination.ref(), capability.ref(), order)
@@ -543,12 +545,12 @@ class LegacyCheckpointImageInspectorTest {
                         destination,
                         capability,
                         LocalCompanionObjects.OBJECT,
-                        (service == Service.ABANDON || service == Service.UNRESOLVED ? ABANDON_RETRY : RETRY).ref(),
+                        (service == Service.ABANDON || takeClaim ? ABANDON_RETRY : RETRY).ref(),
                         tuple,
                         mapping.legacyProjection().tenantRouteScopeDigest(),
                         order,
                         log,
-                        service == Service.UNRESOLVED ? ABANDON_RETRY : null);
+                        takeClaim ? ABANDON_RETRY : null);
                 final var original = large.receipt().appliedSourcePosition();
                 large.requirePrepared(store);
                 if (committed) {
@@ -558,6 +560,10 @@ class LegacyCheckpointImageInspectorTest {
                     if (strict) {
                         cut = commitAt;
                         large.requireStrictCommitted(store);
+                    } else if (service == Service.REVOKED) {
+                        drained = LegacyPendingPublish.claim(large, store, old);
+                        cut = commitAt;
+                        requireClaimedCut(tempDir, store, old, drained, cut);
                     } else if (service == Service.UNRESOLVED) {
                         publishing = LegacyPendingPublish.freeze(tempDir, large, store, old);
                         cut = publishing.at();
@@ -598,7 +604,8 @@ class LegacyCheckpointImageInspectorTest {
                             mapping,
                             large,
                             canceled,
-                            publishing),
+                            publishing,
+                            drained),
                     destination,
                     capability);
         }
@@ -781,7 +788,69 @@ class LegacyCheckpointImageInspectorTest {
         migrateSchedule(tempDir, Service.UNRESOLVED, null);
     }
 
+    @Test
+    void auditsClaimedExpiryBeforeOwnerDrainAndConvertsOnlyTheRequeuedCut() throws Exception {
+        migrateSchedule(tempDir, Service.REVOKED, null);
+    }
+
+    private static void requireClaimedCut(
+            Path dir, ShardStore store, DelayShard old, LegacyPendingPublish.Claimed selected, SourcePosition cut)
+            throws Exception {
+        final var claim = selected.record();
+        final var image = dir.resolve("claimed");
+        final var checkpointId = bytes(16, 22);
+        store.createCheckpoint(image, checkpointId);
+        final var manifest = manifestFor(image, store.shardId(), store, checkpointId, cut);
+        final var files = CheckpointFileInventory.collect(image);
+        final var view = LegacyCheckpointStateInventory.inspectComplete(
+                image,
+                store.shardId(),
+                manifest,
+                finiteLimits(),
+                new LegacyCheckpointStateInventory.ReadLimits(1024, 1 << 20, 60_000_000_000L));
+        final var inventory = view.inventory();
+        final var reasons = inventory.conflicts().stream()
+                .map(LegacyCheckpointStateInventory.Conflict::reason)
+                .toList();
+        assertTrue(reasons.contains(
+                LegacyCheckpointStateInventory.ConflictReason.CLAIM_REQUIRES_SOURCE_CUT_RECONCILIATION));
+        assertFalse(
+                reasons.contains(LegacyCheckpointStateInventory.ConflictReason.TIMELINE_INDEX_ORPHANED_OR_STALE),
+                () -> reasons.toString());
+        assertArrayEquals(
+                claim.encode(),
+                ValueEnvelope.decodeAny(row(view, claim.encodedKey(), ColumnFamily.INFLIGHT)
+                                .value())
+                        .payload());
+        final var expiry = KeyCodec.timelineExpiry(
+                old.getMessage(claim.delayMessageId()).expireAtEpochMs(),
+                claim.laneId(),
+                claim.delayMessageId(),
+                claim.generation());
+        final var value = row(view, expiry, ColumnFamily.TIMELINE).value();
+        assertArrayEquals(
+                claim.sourceTimelineWork(), ValueEnvelope.decode(value, 1).payload());
+        assertEquals(inventory.scannedBytes() + expiry.length + value.length, inventory.chargedBytes());
+        assertFalse(reasons.contains(LegacyCheckpointStateInventory.ConflictReason.EXPIRY_INDEX_MISSING));
+        assertFalse(reasons.contains(LegacyCheckpointStateInventory.ConflictReason.EXPIRY_INDEX_VALUE_MISMATCH));
+        assertEquals(
+                BoundedReadBudget.Exhaustion.RECORDS,
+                assertThrows(
+                                ReadIncompleteException.class,
+                                () -> LegacyCheckpointStateInventory.inspect(
+                                        image,
+                                        store.shardId(),
+                                        manifest,
+                                        finiteLimits(),
+                                        new LegacyCheckpointStateInventory.ReadLimits(
+                                                Math.toIntExact(inventory.scannedRecords()), 1 << 20, 60_000_000_000L)))
+                        .reason());
+        selected.drain(store, old);
+        assertFileInventoriesEqual(files, CheckpointFileInventory.collect(image));
+    }
+
     private enum Service {
+        REVOKED,
         UNRESOLVED,
         RETAINED,
         ABANDON,
@@ -1002,6 +1071,7 @@ class LegacyCheckpointImageInspectorTest {
                     f.spec().capability().canonicalBytes(),
                     pending.large(),
                     pending.publishing(),
+                    pending.drained(),
                     serviceKind);
         }
         assertFileInventoriesEqual(originalFiles, CheckpointFileInventory.collect(pending.image()));
@@ -1058,6 +1128,7 @@ class LegacyCheckpointImageInspectorTest {
             byte[] capability,
             LegacyLargeSchedule large,
             LegacyPendingPublish frozen,
+            LegacyPendingPublish.Claimed drained,
             Service service)
             throws Exception {
         final var shard = large == null ? log.shard() : large.prepare().shardId();
@@ -1135,7 +1206,8 @@ class LegacyCheckpointImageInspectorTest {
                     legacyMapping(tuple),
                     large,
                     canceled,
-                    publishing);
+                    publishing,
+                    drained);
             final var f = mappedSchedule(
                     pending, ProfileSemanticEnvelope.decode(destination), ProfileSemanticEnvelope.decode(capability));
             try (var held = new ScheduleHold(pending, f.mapping(), f.spec(), f.external(), bounds.maxRetainedBytes())) {
@@ -1215,6 +1287,8 @@ class LegacyCheckpointImageInspectorTest {
                     } else if (!prefixCommit) {
                         if (canceled != null) {
                             large.requireCanceled(copy.store(), canceled, cut);
+                        } else if (drained != null) {
+                            drained.requireRestored(copy.store(), old);
                         } else if (committed) {
                             large.requireStrictCommitted(copy.store());
                         } else if (large != null) {
@@ -1286,6 +1360,11 @@ class LegacyCheckpointImageInspectorTest {
                         assertEquals(
                                 MessageStatus.CANCELED,
                                 old.getMessage(command.delayMessageId()).status());
+                    } else if (drained != null) {
+                        drained.requireOwner(ShardLifecycleState.FENCED);
+                        assertEquals(3, old.getMessage(command.delayMessageId()).stateVersion());
+                        assertTrue(old.listOpenPublishAttempts().isEmpty());
+                        large.requireCustody(old.getReservation(large.receipt().reservationId()), large.receipt());
                     } else if (large != null) {
                         final var accepted = service == Service.TARGET_COMMIT
                                 ? commitOnTarget(
@@ -2673,6 +2752,8 @@ class LegacyCheckpointImageInspectorTest {
         } else if (!prefixCommit) {
             if (check.retained != null) {
                 large.requireCanceled(copy.store(), check.held.pending.canceled(), cut);
+            } else if (check.held.pending.drained() != null) {
+                check.held.pending.drained().requireRestored(copy.store(), old);
             } else if (check.held.pending.committedAtC()) {
                 large.requireStrictCommitted(copy.store());
             } else if (large != null) {
@@ -4224,7 +4305,17 @@ class LegacyCheckpointImageInspectorTest {
                     .payload());
             final var head = queue.domains().getFirst().ordinaryHead();
             assertEquals(id, head.messageId());
-            if (held.pending.committedAtC()) {
+            if (held.pending.drained() != null) {
+                assertEquals(3, message.stateVersion());
+                assertEquals(3, work.runtimeRevision());
+                assertEquals(1, work.candidateAttemptNo());
+                assertEquals(1, reservationAtC.receiptAnchorStateVersion());
+                assertEquals(2, reservationAtC.stateVersion());
+                assertEquals(OrderingMode.BEST_EFFORT, message.locator().orderingMode());
+                assertEquals(1, queue.domains().size());
+                assertArrayEquals(work.ordinaryKey(), head.key());
+                assertEquals(held.pending.large().committedPayload(), message.payloadReference());
+            } else if (held.pending.committedAtC()) {
                 final var domain = held.pending.mapping().lane().bytes();
                 final var locator = message.locator();
                 final var at = held.pending.cut();
@@ -4772,6 +4863,9 @@ class LegacyCheckpointImageInspectorTest {
         @Override
         public void requireCurrent() {
             super.requireCurrent();
+            if (pending.drained() != null) {
+                pending.drained().requireOwner(ShardLifecycleState.FENCED);
+            }
             if (pending.publishing() != null) {
                 pending.publishing().requireWriterFenced();
             }
@@ -4818,6 +4912,17 @@ class LegacyCheckpointImageInspectorTest {
         public boolean noFuture(DelayMessageId id, MessageRecord message, ScheduleBinding binding) {
             assertEquals(pending.command().delayMessageId(), id);
             assertEquals(MessageStatus.SCHEDULED, message.status());
+            if (pending.drained() != null) {
+                requireCurrent();
+                final var claim = pending.drained().record();
+                assertEquals(claim.delayMessageId(), id);
+                assertEquals(3, message.stateVersion());
+                assertEquals(0, message.runtimeIndex().admissionsUsed());
+                assertTrue(message.runtimeIndex().attemptObligations().isEmpty());
+                assertTrue(pending.view().entries().stream().noneMatch(r -> r.family() == ColumnFamily.INFLIGHT));
+                assertArrayEquals(
+                        claim.timelineKey(), message.runtimeIndex().timeline().encodedTimelineKey());
+            }
             assertArrayEquals(pending.command().canonicalBody(), binding.canonicalBody());
             return true;
         }
@@ -5063,7 +5168,7 @@ class LegacyCheckpointImageInspectorTest {
                 finiteLimits(),
                 new LegacyCheckpointStateInventory.ReadLimits(1_024, 1 << 20, 60_000_000_000L));
         return new PendingImage(
-                image, view, command, cut, Bytes.sha256(lastFrame), legacyMapping(tuple), null, null, null);
+                image, view, command, cut, Bytes.sha256(lastFrame), legacyMapping(tuple), null, null, null, null);
     }
 
     private static LegacyMigrationBundle.LaneMapping legacyMapping(byte[] tuple) {
@@ -5141,7 +5246,8 @@ class LegacyCheckpointImageInspectorTest {
             LegacyMigrationBundle.LaneMapping mapping,
             LegacyLargeSchedule large,
             PreparedCommand canceled,
-            LegacyPendingPublish publishing) {
+            LegacyPendingPublish publishing,
+            LegacyPendingPublish.Claimed drained) {
         boolean retainedAtC() {
             return canceled != null || publishing != null;
         }

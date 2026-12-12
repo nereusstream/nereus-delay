@@ -712,6 +712,50 @@ class LegacyCheckpointClaimInventoryTest {
     }
 
     @Test
+    void rejectsClaimedExpiryWithTheRightSemanticWorkButTheWrongRevision() throws Exception {
+        final var shard = new ShardId(RouteIncarnation.random(), 1);
+        final var lane = DestinationLaneId.derive(Bytes.utf8("claim-expiry"));
+        final var schedule = PreparedCommand.schedule(
+                shard,
+                new ScheduleIntent(lane, 3_000, 9_000, OrderingMode.BEST_EFFORT, Bytes.utf8("claim-expiry")),
+                10_000);
+        final var source = new KafkaSourcePosition(shard, "legacy-cluster", UUID.randomUUID(), 0, null, 2_000);
+        final var owner = AuthorIdentity.owner(Bytes.utf8("deployment"), Bytes.utf8("worker"), 1, bytes(32, 8));
+        final var config = ShardStoreConfig.defaults(tempDir.resolve("claim-expiry"));
+        final var image = tempDir.resolve("wrong-revision");
+        final var checkpoint = bytes(16, 13);
+        final CheckpointManifest manifest;
+        try (var resources = new SharedRocksDbResources(config);
+                var store = ShardStore.open(config, shard, resources)) {
+            final var claim =
+                    ClaimRecordTestSupport.claimScheduled(store, schedule, source, lane, owner, 4_000, chargeVector());
+            final var original = TimelineWorkRef.decode(claim.sourceTimelineWork());
+            final var wrong =
+                    TimelineWorkRef.initial(claim.timelineKey(), original.actionAtEpochMs(), claim.runtimeRevision());
+            assertEquals(original.runtimeRevision() + 1, wrong.runtimeRevision());
+            assertTrue(Bytes.constantTimeEquals(original.semanticWorkDigest(), wrong.semanticWorkDigest()));
+            final var expiry = KeyCodec.timelineExpiry(9_000, lane, claim.delayMessageId(), claim.generation());
+            store.write(batch -> batch.putValue(ColumnFamily.TIMELINE, 1, expiry, wrong.canonicalBytes()));
+            store.createCheckpoint(image, checkpoint);
+            manifest = manifestFor(image, shard, store, checkpoint, source);
+        }
+        final var inventory = LegacyCheckpointStateInventory.inspect(
+                image,
+                shard,
+                manifest,
+                finiteLimits(),
+                new LegacyCheckpointStateInventory.ReadLimits(1_000, 1 << 20, 60_000_000_000L));
+        assertEquals(
+                1,
+                inventory.conflicts().stream()
+                        .filter(c ->
+                                c.reason() == LegacyCheckpointStateInventory.ConflictReason.EXPIRY_INDEX_VALUE_MISMATCH)
+                        .filter(c -> Bytes.constantTimeEquals(
+                                c.oldKeyDigest(), Bytes.sha256(KeyCodec.idMessage(schedule.delayMessageId()))))
+                        .count());
+    }
+
+    @Test
     void rejectsClaimSequenceAfterCheckpointHighWater() throws Exception {
         final ShardId shard = new ShardId(RouteIncarnation.random(), 11);
         final ShardStoreConfig config = ShardStoreConfig.defaults(tempDir.resolve("claim-sequence-store"));
