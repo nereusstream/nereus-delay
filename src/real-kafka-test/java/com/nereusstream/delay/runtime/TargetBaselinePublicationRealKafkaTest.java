@@ -167,6 +167,18 @@ class TargetBaselinePublicationRealKafkaTest {
             boolean appendOutcome,
             DestinationPhysicalAdmission physical)
             throws Exception {
+        return completePublication(state, opening, record, requireOwner, appendOutcome, physical, workClasses());
+    }
+
+    static Delivered completePublication(
+            TargetBaselinePublicationFixture state,
+            Callable<DestinationPublishAdapter> opening,
+            PublishedRecord record,
+            Runnable requireOwner,
+            boolean appendOutcome,
+            DestinationPhysicalAdmission physical,
+            WorkClassExecutionRegistry classes)
+            throws Exception {
         final var initial = physical.workerSnapshot();
         final var io = new ThreadPoolExecutor(
                 1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4), new ThreadPoolExecutor.AbortPolicy());
@@ -174,7 +186,7 @@ class TargetBaselinePublicationRealKafkaTest {
         final var result = new AtomicReference<DestinationPublishResult>();
         final var originalRequest = new AtomicReference<TargetOrdinaryPublishRequest>();
         final var stopped = new IllegalStateException("test interruption before original Source append");
-        try (var bounded = new BoundedDestinationPublishAdapter(opening.call(), physical, workClasses(), io)) {
+        try (var bounded = new BoundedDestinationPublishAdapter(opening.call(), physical, classes, io)) {
             final var sender = new TargetOrdinaryPublishExecutor(
                     bounded,
                     state.artifacts(),

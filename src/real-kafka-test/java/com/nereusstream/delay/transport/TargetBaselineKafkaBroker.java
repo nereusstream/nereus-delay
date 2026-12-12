@@ -80,6 +80,26 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
     public TargetBaselineKafkaBroker(
             String bootstrap, String sourceTopic, String targetTopic, ShardId shard, Map<String, Object> connection)
             throws Exception {
+        this(bootstrap, sourceTopic, targetTopic, shard, connection, null);
+    }
+
+    /** An independent writer for a different pre-created partition of this exact Source, targeting the same T. */
+    public TargetBaselineKafkaBroker sibling(ShardId other) throws Exception {
+        requireOpen();
+        if (!shard.routeIncarnation().equals(other.routeIncarnation()) || shard.partition() == other.partition()) {
+            throw new IllegalArgumentException("expected a sibling Source Shard");
+        }
+        return new TargetBaselineKafkaBroker(bootstrap, sourceTopic, targetTopic, other, connection, this);
+    }
+
+    private TargetBaselineKafkaBroker(
+            String bootstrap,
+            String sourceTopic,
+            String targetTopic,
+            ShardId shard,
+            Map<String, Object> connection,
+            TargetBaselineKafkaBroker original)
+            throws Exception {
         this.bootstrap = bootstrap;
         this.connection = Map.copyOf(connection);
         this.sourceTopic = sourceTopic;
@@ -91,20 +111,35 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
         admin = Admin.create(adminConfiguration);
         KafkaProducer<byte[], byte[]> opened = null;
         try {
-            final var configs = Map.of(
-                    "cleanup.policy", "delete", "message.timestamp.type", "LogAppendTime", "min.insync.replicas", "2");
-            admin.createTopics(List.of(
-                            new NewTopic(sourceTopic, Math.addExact(shard.partition(), 1), (short) 3).configs(configs),
-                            new NewTopic(targetTopic, 1, (short) 3).configs(configs)))
-                    .all()
-                    .get(20, TimeUnit.SECONDS);
+            if (original == null) {
+                final var configs = Map.of(
+                        "cleanup.policy",
+                        "delete",
+                        "message.timestamp.type",
+                        "LogAppendTime",
+                        "min.insync.replicas",
+                        "2");
+                admin.createTopics(List.of(
+                                new NewTopic(sourceTopic, Math.addExact(shard.partition(), 1), (short) 3)
+                                        .configs(configs),
+                                new NewTopic(targetTopic, 1, (short) 3).configs(configs)))
+                        .all()
+                        .get(20, TimeUnit.SECONDS);
+            }
             cluster = admin.describeCluster().clusterId().get(10, TimeUnit.SECONDS);
             final var topics = admin.describeTopics(List.of(sourceTopic, targetTopic))
                     .allTopicNames()
                     .get(10, TimeUnit.SECONDS);
             sourceId = uuid(topics.get(sourceTopic).topicId());
             targetId = uuid(topics.get(targetTopic).topicId());
-            opened = producer("target-baseline-source");
+            if (original != null) {
+                assertEquals(original.cluster, cluster);
+                assertEquals(original.sourceId, sourceId);
+                assertEquals(original.targetId, targetId);
+                assertTrue(topics.get(sourceTopic).partitions().stream()
+                        .anyMatch(partition -> partition.partition() == shard.partition()));
+            }
+            opened = producer(original == null ? "target-baseline-source" : "target-sibling-source");
             mutations = new KafkaClientArtifactShardLogMutationAppender(
                     opened, shard, cluster, sourceTopic, sourceId, Duration.ofSeconds(10));
             sourceProducer = opened;
@@ -322,6 +357,16 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
                 .get(partition)
                 .activeProducers()
                 .isEmpty());
+    }
+
+    public void requirePublishedPair(TargetOrdinaryPublishRequest first, TargetOrdinaryPublishRequest second)
+            throws Exception {
+        long offset = 0;
+        for (var expected : List.of(first, second)) {
+            final var actual = readGuarded(targetTopic, targetId, 0, offset++);
+            assertEquals(2, actual.lastStableOffset());
+            requireBusinessRecord(expected, actual.record());
+        }
     }
 
     public void requireOnlyPublished(TargetOrdinaryPublishRequest request) {
