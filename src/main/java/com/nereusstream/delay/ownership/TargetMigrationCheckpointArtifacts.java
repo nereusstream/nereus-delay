@@ -101,6 +101,21 @@ public final class TargetMigrationCheckpointArtifacts
     @Override
     public CheckpointResource put(
             LegacyMigrationBundle.Section section, int chunk, boolean manifest, byte[] exactBytes) {
+        return put(section, null, chunk, manifest, exactBytes);
+    }
+
+    @Override
+    public CheckpointResource putPrefix(
+            LegacyMigrationBundle.Prefix prefix, int chunk, boolean manifest, byte[] exactBytes) {
+        return put(LegacyMigrationBundle.Section.CUSTODY, Objects.requireNonNull(prefix), chunk, manifest, exactBytes);
+    }
+
+    private CheckpointResource put(
+            LegacyMigrationBundle.Section section,
+            LegacyMigrationBundle.Prefix prefix,
+            int chunk,
+            boolean manifest,
+            byte[] exactBytes) {
         enter.run();
         try {
             current.run();
@@ -112,23 +127,52 @@ public final class TargetMigrationCheckpointArtifacts
                     || exactBytes.length > limits.maxChunkBytes()) {
                 throw new IllegalArgumentException("migration companion is outside its fixed chunk reservation");
             }
-            final String name = Bytes.hex(opening.configuration().migrationId()) + "/bundle/"
-                    + Objects.requireNonNull(section).name().toLowerCase(java.util.Locale.ROOT) + "/"
-                    + (manifest ? "manifest-" : "chunk-") + chunk + ".pb";
-            protection.requireWrite(
-                    legacy.recoveryLineageId(),
-                    legacy.checkpointId(),
-                    name,
-                    exactBytes.length,
-                    Bytes.sha256(exactBytes));
-            final var object = adapter.putMigrationObject(
-                    legacy.recoveryLineageId(), legacy.checkpointId(), name, exactBytes, limits.maxChunkBytes());
+            final var object = putCompanion(
+                    opening.configuration().migrationId(),
+                    legacy,
+                    limits.maxChunkBytes(),
+                    protection,
+                    adapter::putMigrationObject,
+                    section,
+                    prefix,
+                    chunk,
+                    manifest,
+                    exactBytes);
             protection.requireLocalCurrent();
             current.run();
             return object;
         } finally {
             exit.run();
         }
+    }
+
+    @FunctionalInterface
+    interface CompanionPut {
+        CheckpointResource put(byte[] lineage, byte[] checkpoint, String name, byte[] bytes, int maximumBytes);
+    }
+
+    static CheckpointResource putCompanion(
+            byte[] migrationId,
+            CheckpointManifest legacy,
+            int maximumBytes,
+            Protection protection,
+            CompanionPut writer,
+            LegacyMigrationBundle.Section section,
+            LegacyMigrationBundle.Prefix prefix,
+            int chunk,
+            boolean manifest,
+            byte[] exactBytes) {
+        final byte[] digest = Bytes.sha256(exactBytes);
+        // Keep the original C keys. A prefix can be projected again at the same Source after a view change.
+        // The last hash input has fixed width, so different Source bytes and contents are unambiguous.
+        final String directory = prefix == null
+                ? Objects.requireNonNull(section).name().toLowerCase(java.util.Locale.ROOT)
+                : prefix.part().name().toLowerCase(java.util.Locale.ROOT) + "/"
+                        + Bytes.hex(Bytes.sha256(prefix.position().canonicalBytes(), digest));
+        final String name = Bytes.hex(migrationId) + "/bundle/" + directory + "/" + (manifest ? "manifest-" : "chunk-")
+                + chunk + ".pb";
+        protection.requireWrite(legacy.recoveryLineageId(), legacy.checkpointId(), name, exactBytes.length, digest);
+        return writer.put(legacy.recoveryLineageId(), legacy.checkpointId(), name, exactBytes, maximumBytes);
     }
 
     @Override

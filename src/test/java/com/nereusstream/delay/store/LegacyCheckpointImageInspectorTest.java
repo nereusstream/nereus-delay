@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.ownership.ControlTargetRegistrationAuthority;
 import com.nereusstream.delay.ownership.InMemoryControlTargetRegistrationAuthority;
 import com.nereusstream.delay.ownership.LegacyCheckpointTailReplayer;
+import com.nereusstream.delay.ownership.MigrationMinioObjects;
 import com.nereusstream.delay.ownership.ReplayTurnBudget;
 import com.nereusstream.delay.ownership.SourceAssignment;
 import com.nereusstream.delay.ownership.SourceRecordConsumer;
@@ -512,6 +513,17 @@ class LegacyCheckpointImageInspectorTest {
 
     @Test
     void resumesPreparedScheduleAndActivatesAfterDurableIntentAndLegacyPrefix() throws Exception {
+        migrateSchedule(false);
+    }
+
+    @Test
+    @org.junit.jupiter.api.Tag("real-service")
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "NEREUS_DELAY_MINIO_ENDPOINT", matches = ".+")
+    void storesBaselineAndPrefixInOneVersionedMinioBucket() throws Exception {
+        migrateSchedule(true);
+    }
+
+    private void migrateSchedule(boolean minio) throws Exception {
         final var f = objectSchedule();
         final var pending = f.pending();
         final var originalFiles = CheckpointFileInventory.collect(pending.image());
@@ -526,12 +538,23 @@ class LegacyCheckpointImageInspectorTest {
                 var resources = new SharedRocksDbResources(config)) {
             final var material = LegacyMigrationBundle.prepare(pending.view(), held, bounds);
             final var writer = new LocalCompanionObjects(objects, pending.view().manifest());
-            final var sealed = LegacyMigrationBundle.seal(material, held, bounds, writer);
+            final var service = minio
+                    ? new MigrationMinioObjects(
+                            bytes(32, 53),
+                            pending.view().manifest(),
+                            bounds,
+                            S3CompatibleMinioRealSmokeTest.migrationAdapter(),
+                            S3CompatibleMinioRealSmokeTest.migrationAdapter(),
+                            held::requireCurrent)
+                    : null;
+            final var sealed = LegacyMigrationBundle.seal(material, held, bounds, minio ? service : writer);
             final var verified = LegacyMigrationBundle.verifyRecoveredCompanions(
                     material,
                     held,
                     bounds,
-                    new LocalCompanionObjects(objects, pending.view().manifest()),
+                    minio
+                            ? service
+                            : new LocalCompanionObjects(objects, pending.view().manifest()),
                     held.retainedBytes(),
                     sealed.mapping().manifest(),
                     sealed.custody().manifest(),
@@ -633,7 +656,10 @@ class LegacyCheckpointImageInspectorTest {
                         check,
                         keys,
                         bounds,
-                        new LocalCompanionObjects(objects, pending.view().manifest(), "TAIL"));
+                        minio
+                                ? service
+                                : new LocalCompanionObjects(
+                                        objects, pending.view().manifest(), "TAIL"));
             }
         }
         assertFileInventoriesEqual(originalFiles, CheckpointFileInventory.collect(pending.image()));
@@ -760,7 +786,7 @@ class LegacyCheckpointImageInspectorTest {
             PreparedImport check,
             LocalActivation keys,
             LegacyMigrationBundle.Limits bounds,
-            LocalCompanionObjects objects)
+            LegacyMigrationBundle.ImmutableObjects objects)
             throws Exception {
         final var plan = check.plan;
         final var importer = TargetMigrationImporter.resume(store, plan, limits, check, importBudget());
@@ -799,6 +825,31 @@ class LegacyCheckpointImageInspectorTest {
                 new LegacyCheckpointStateInventory.ReadLimits(1024, 192 << 10, 60_000_000_000L),
                 bounds,
                 importBudget());
+        if (objects instanceof MigrationMinioObjects) {
+            final var again = new MigrationMinioObjects(
+                    plan.migrationId(),
+                    check.sealed.material().view().manifest(),
+                    bounds,
+                    S3CompatibleMinioRealSmokeTest.migrationAdapter(),
+                    S3CompatibleMinioRealSmokeTest.migrationAdapter(),
+                    check.held::requireCurrent);
+            final var retryProjection = LegacyMigrationBundle.projectPrefix(
+                    check.sealed,
+                    check.held,
+                    entry,
+                    SourceReplayOutcome.systemMutation(at, outcome),
+                    copy.store(),
+                    candidate,
+                    again,
+                    new LegacyCheckpointStateInventory.ReadLimits(1024, 192 << 10, 60_000_000_000L),
+                    bounds,
+                    importBudget());
+            assertEquals(tail.tailEvidence(), retryProjection.tailEvidence());
+            assertEquals(tail.projectionEvidence(), retryProjection.projectionEvidence());
+            assertFalse(tail.tailEvidence()
+                    .object()
+                    .equals(tail.projectionEvidence().object()));
+        }
         importer.applyLegacyPrefix(candidate, copy.store(), tail, importBudget(), check.commits());
         assertEquals(at, store.appliedShardLogPosition());
         assertEquals(at, copy.store().appliedShardLogPosition());
@@ -891,7 +942,7 @@ class LegacyCheckpointImageInspectorTest {
             PreparedImport check,
             TargetMigrationPrefixRecord prefix,
             LegacyMigrationBundle.Limits bounds,
-            LocalCompanionObjects objects) {
+            LegacyMigrationBundle.ImmutableObjects objects) {
         final var root = activated.migration();
         final var backend = activated.backend();
         final var read = backend.prepareRead(importBudget(), reader -> reader.auditLedger(PreparedImport.LEDGER));

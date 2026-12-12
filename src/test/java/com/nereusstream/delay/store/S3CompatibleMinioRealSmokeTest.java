@@ -442,6 +442,22 @@ class S3CompatibleMinioRealSmokeTest {
         }
     }
 
+    static S3CompatibleCheckpointObjectStoreAdapter migrationAdapter() {
+        final var endpoint = URI.create(required("NEREUS_DELAY_MINIO_ENDPOINT"));
+        final var accessKey = required("NEREUS_DELAY_MINIO_ACCESS_KEY");
+        final var region = valueOrDefault("NEREUS_DELAY_MINIO_REGION", DEFAULT_REGION);
+        final var bucket = required("NEREUS_DELAY_MINIO_BUCKET");
+        return new S3CompatibleCheckpointObjectStoreAdapter(
+                profile(endpoint, region, bucket, accessKey),
+                endpoint,
+                region,
+                bucket,
+                accessKey,
+                required("NEREUS_DELAY_MINIO_SECRET_KEY"),
+                null,
+                LIMITS);
+    }
+
     private static S3CompatibleCheckpointObjectStoreAdapter adapter(
             final Fixture fixture, final String accessKey, final String secretKey, final Duration timeout) {
         return adapter(fixture.profile(), accessKey, secretKey, timeout);

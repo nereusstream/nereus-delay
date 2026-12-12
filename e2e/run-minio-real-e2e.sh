@@ -117,6 +117,7 @@ NEREUS_DELAY_MINIO_REGION="$minio_region" \
 GRADLE_USER_HOME="$gradle_user_home" \
     "$delay_root/gradlew" test \
         --tests com.nereusstream.delay.store.S3CompatibleMinioRealSmokeTest \
+        --tests com.nereusstream.delay.store.LegacyCheckpointImageInspectorTest.storesBaselineAndPrefixInOneVersionedMinioBucket \
         --rerun-tasks \
         --no-daemon --console=plain
 

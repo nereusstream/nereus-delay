@@ -589,6 +589,19 @@ public final class LegacyMigrationBundle {
         CONSERVATION
     }
 
+    public enum PrefixPart {
+        SOURCE,
+        PROJECTION
+    }
+
+    /** Source and projection both use the CUSTODY wire section and start at chunk zero. */
+    public record Prefix(SourcePosition position, PrefixPart part) {
+        public Prefix {
+            Objects.requireNonNull(position);
+            Objects.requireNonNull(part);
+        }
+    }
+
     /**
      * Uses the deployment's original checkpoint Object Store Profile/container/version semantics. The provider
      * charges every proposed object to the original root before I/O, retains UNKNOWN writes under that custody,
@@ -598,6 +611,11 @@ public final class LegacyMigrationBundle {
         void requireReserved(long maximumEncodedBytes, int maximumObjects);
 
         CheckpointResource put(Section section, int chunk, boolean manifest, byte[] exactBytes);
+
+        /** Existing content-addressed providers already accept both prefix inventories as CUSTODY. */
+        default CheckpointResource putPrefix(Prefix prefix, int chunk, boolean manifest, byte[] exactBytes) {
+            return put(Section.CUSTODY, chunk, manifest, exactBytes);
+        }
 
         byte[] readExact(CheckpointResource object, int maximumBytes);
     }
@@ -1216,7 +1234,15 @@ public final class LegacyMigrationBundle {
             throw new IllegalStateException("retained first/POS evidence exceeds original flight's charged capacity");
         }
         objects.requireReserved(Math.addExact(bytes, 2L * limits.maxChunkBytes()), encoded.size() + 3);
-        final var raw = publish(sealed.material(), held, objects, limits, Section.CUSTODY, records.size(), encoded);
+        final var raw = publish(
+                sealed.material(),
+                held,
+                objects,
+                limits,
+                Section.CUSTODY,
+                new Prefix(original.position(), PrefixPart.SOURCE),
+                records.size(),
+                encoded);
         final List<byte[]> emptyProjection = List.of(
                 Bytes.concat(Bytes.u8(1), original.position().canonicalBytes(), Bytes.sha256(frame), Bytes.u32be(0)));
         final var projected = publish(
@@ -1225,6 +1251,7 @@ public final class LegacyMigrationBundle {
                 objects,
                 limits,
                 Section.CUSTODY,
+                new Prefix(original.position(), PrefixPart.PROJECTION),
                 1,
                 encodeChunks(Section.CUSTODY, emptyProjection, limits));
         held.requireCurrent();
@@ -1516,7 +1543,15 @@ public final class LegacyMigrationBundle {
             throw new IllegalStateException("original flight has no retained capacity for complete prefix material");
         }
         objects.requireReserved(Math.addExact(rawBytes, limits.maxChunkBytes()), rawChunks.size() + 1);
-        final var tail = publish(material, held, objects, limits, Section.CUSTODY, evidence.size(), rawChunks);
+        final var tail = publish(
+                material,
+                held,
+                objects,
+                limits,
+                Section.CUSTODY,
+                new Prefix(original.position(), PrefixPart.SOURCE),
+                evidence.size(),
+                rawChunks);
         final var byLane = mappingIndex(material.mappings());
         final var unresolvedStrict = unresolvedStrictLanes(after.entries());
         final var controls = laneControls(after.entries());
@@ -1947,8 +1982,15 @@ public final class LegacyMigrationBundle {
             projectionBytes = Math.addExact(projectionBytes, chunk.bytes().length);
         }
         objects.requireReserved(Math.addExact(projectionBytes, limits.maxChunkBytes()), projectionChunks.size() + 1);
-        final var projected =
-                publish(material, held, objects, limits, Section.CUSTODY, projection.size(), projectionChunks);
+        final var projected = publish(
+                material,
+                held,
+                objects,
+                limits,
+                Section.CUSTODY,
+                new Prefix(original.position(), PrefixPart.PROJECTION),
+                projection.size(),
+                projectionChunks);
         held.requirePrefixEvidence(original, outcome, after);
         held.requireCurrent();
         return new TailProjection(
@@ -2074,11 +2116,11 @@ public final class LegacyMigrationBundle {
         }
         objects.requireReserved(encodedBytes, count);
         final var sealedMapping =
-                publish(material, held, objects, limits, Section.MAPPING, mapping.size(), mappingChunks);
+                publish(material, held, objects, limits, Section.MAPPING, null, mapping.size(), mappingChunks);
         final var sealedCustody =
-                publish(material, held, objects, limits, Section.CUSTODY, custody.size(), custodyChunks);
-        final var sealedConservation =
-                publish(material, held, objects, limits, Section.CONSERVATION, conservation.size(), conservationChunks);
+                publish(material, held, objects, limits, Section.CUSTODY, null, custody.size(), custodyChunks);
+        final var sealedConservation = publish(
+                material, held, objects, limits, Section.CONSERVATION, null, conservation.size(), conservationChunks);
         held.requireCurrent();
         return new Sealed(material, sealedMapping, sealedCustody, sealedConservation);
     }
@@ -2481,12 +2523,13 @@ public final class LegacyMigrationBundle {
             ImmutableObjects objects,
             Limits limits,
             Section section,
+            Prefix prefix,
             int records,
             List<EncodedChunk> encoded) {
         final List<Chunk> chunks = new ArrayList<>();
         for (int index = 0; index < encoded.size(); index++) {
             final var chunk = encoded.get(index);
-            final var object = putExact(material, held, objects, section, index, false, chunk.bytes());
+            final var object = putExact(material, held, objects, section, prefix, index, false, chunk.bytes());
             chunks.add(new Chunk(chunk.first(), chunk.records(), object));
         }
         final byte[] manifest = encodeCompanionManifest(material, section, records, chunks);
@@ -2494,7 +2537,10 @@ public final class LegacyMigrationBundle {
             throw new IllegalStateException("fixed companion manifest exceeds byte bound");
         }
         return new Companion(
-                section, records, putExact(material, held, objects, section, chunks.size(), true, manifest), chunks);
+                section,
+                records,
+                putExact(material, held, objects, section, prefix, chunks.size(), true, manifest),
+                chunks);
     }
 
     static byte[] encodeCompanionManifest(Material material, Section section, int records, List<Chunk> chunks) {
@@ -2515,12 +2561,16 @@ public final class LegacyMigrationBundle {
             Held held,
             ImmutableObjects objects,
             Section section,
+            Prefix prefix,
             int chunk,
             boolean manifest,
             byte[] bytes) {
         held.requireCurrent();
-        final var ref =
-                Objects.requireNonNull(objects.put(section, chunk, manifest, bytes), "immutable companion resource");
+        final var ref = Objects.requireNonNull(
+                prefix == null
+                        ? objects.put(section, chunk, manifest, bytes)
+                        : objects.putPrefix(prefix, chunk, manifest, bytes),
+                "immutable companion resource");
         if (!Arrays.equals(ref.recoveryLineageId(), material.view().manifest().recoveryLineageId())
                 || !Arrays.equals(ref.checkpointId(), material.view().manifest().checkpointId())
                 || ref.manifestLength() != bytes.length
