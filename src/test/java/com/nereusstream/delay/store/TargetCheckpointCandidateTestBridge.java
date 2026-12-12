@@ -204,6 +204,18 @@ public final class TargetCheckpointCandidateTestBridge {
             CheckpointManifestLimits limits,
             Path objectRoot,
             java.util.function.BiConsumer<ShardStore, PublishedRecovery> recover) {
+        publishTargetFixture(resources, registry, image, limits, objectRoot, recover, false);
+    }
+
+    /** Selects the controlled barrier when creating the fixture assignment, before its lease or Pin exists. */
+    public static void publishTargetFixture(
+            SharedRocksDbResources resources,
+            WorkClassExecutionRegistry registry,
+            TargetCheckpointRootVerifier.AuthenticatedImage image,
+            CheckpointManifestLimits limits,
+            Path objectRoot,
+            java.util.function.BiConsumer<ShardStore, PublishedRecovery> recover,
+            boolean caughtUp) {
         final var profile = new com.nereusstream.delay.protocol.ProfileRef(
                 com.nereusstream.delay.protocol.Bytes.utf8("target-checkpoint-object-fixture"),
                 1,
@@ -218,7 +230,10 @@ public final class TargetCheckpointCandidateTestBridge {
                 recover,
                 profile,
                 new FilesystemCheckpointUploadAdapter(objectRoot, "fixture", limits),
-                new FilesystemCheckpointDownloadAdapter(objectRoot, limits));
+                new FilesystemCheckpointDownloadAdapter(objectRoot, limits),
+                null,
+                null,
+                caughtUp);
     }
 
     /** Uses one explicit provider/profile for publication, independent download and WorkClass restore. */
@@ -233,7 +248,18 @@ public final class TargetCheckpointCandidateTestBridge {
             CheckpointUploadAdapter adapter,
             CheckpointDownloadAdapter downloader) {
         publishTargetFixture(
-                resources, registry, image, limits, objectRoot, recover, profile, adapter, downloader, null, null);
+                resources,
+                registry,
+                image,
+                limits,
+                objectRoot,
+                recover,
+                profile,
+                adapter,
+                downloader,
+                null,
+                null,
+                false);
     }
 
     public record ManagedFloor(
@@ -264,7 +290,8 @@ public final class TargetCheckpointCandidateTestBridge {
                     new FilesystemCheckpointUploadAdapter(objectRoot, "fixture", limits),
                     new FilesystemCheckpointDownloadAdapter(objectRoot, limits),
                     session,
-                    java.util.Objects.requireNonNull(inspect));
+                    java.util.Objects.requireNonNull(inspect),
+                    false);
             return null;
         });
     }
@@ -358,7 +385,8 @@ public final class TargetCheckpointCandidateTestBridge {
             CheckpointUploadAdapter adapter,
             CheckpointDownloadAdapter downloader,
             OxiaSyncOwnerLeaseBackend.ClientHandle managedSession,
-            Consumer<ManagedFloor> inspect) {
+            Consumer<ManagedFloor> inspect,
+            boolean caughtUp) {
         final var manifest = image.manifest();
         final var catalog = new RecoveryCatalog();
         final var intentStore = new CheckpointUploadIntentStore();
@@ -502,7 +530,7 @@ public final class TargetCheckpointCandidateTestBridge {
                             manifest.shardId(),
                             source.authenticatedClusterId(),
                             source.nativeTopicUuid(),
-                            source.offset() + 2));
+                            caughtUp ? Math.addExact(source.offset(), 1L) : source.offset() + 2));
             final var leases = nativeSession == null
                     ? new com.nereusstream.delay.ownership.OxiaOwnerLeaseStore(
                             new com.nereusstream.delay.ownership.InMemoryOwnerLeaseStore())

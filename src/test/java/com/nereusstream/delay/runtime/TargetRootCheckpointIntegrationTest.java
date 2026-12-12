@@ -8,10 +8,19 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.ownership.InMemoryOwnerLeaseStore;
+import com.nereusstream.delay.ownership.OwnerLease;
+import com.nereusstream.delay.ownership.OwnerLeaseStore;
 import com.nereusstream.delay.ownership.OxiaOwnerLeaseStore;
+import com.nereusstream.delay.ownership.ReplayTurnBudget;
 import com.nereusstream.delay.ownership.ShardLifecycleState;
 import com.nereusstream.delay.ownership.SourceAssignment;
+import com.nereusstream.delay.ownership.SourceReplayCursor;
+import com.nereusstream.delay.ownership.SourceReplayEntry;
+import com.nereusstream.delay.ownership.SourceReplaySuccessor;
+import com.nereusstream.delay.ownership.TargetOwnerRecoveryCoordinator;
+import com.nereusstream.delay.ownership.TargetSourceApplyRuntime;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CheckpointUploadIntent;
 import com.nereusstream.delay.protocol.CheckpointUploadState;
@@ -22,6 +31,7 @@ import com.nereusstream.delay.protocol.OwnerIdentity;
 import com.nereusstream.delay.protocol.ProfileKind;
 import com.nereusstream.delay.protocol.ProfileRef;
 import com.nereusstream.delay.protocol.ProfileSemanticEnvelope;
+import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
 import com.nereusstream.delay.protocol.TrustedUtcIntervalEvidence;
 import com.nereusstream.delay.scheduler.SchedulerBudget;
@@ -55,6 +65,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.EnumMap;
 import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -75,8 +86,195 @@ class TargetRootCheckpointIntegrationTest {
     Path directory;
 
     @Test
+    void completesOpenRootWithoutExternalAuthorityUnderStoreLock() throws Exception {
+        final var fixture = new TargetProtocolStoreTestFixture();
+        final var config = ShardStoreConfig.defaults(directory.resolve("open"));
+        final var scope = fixture.scope;
+        final var cut = fixture.earlier;
+        final var writes = new TargetStoreBackend.WriteLimits(64, 2 << 20);
+        try (var resources = new SharedRocksDbResources(config)) {
+            try (var initial = ShardStore.createTarget(config, scope.shard(), resources)) {
+                fixture.bootstrap(initial, writes, cut);
+            }
+            try (var store = ShardStore.openTarget(config, scope.shard(), resources)) {
+                final var authority = new OxiaOwnerLeaseStore(new InMemoryOwnerLeaseStore());
+                final var assignment = new SourceAssignment(
+                        scope.shard(),
+                        bytes(32, 32),
+                        1,
+                        new KafkaActivationBarrier(
+                                scope.shard(), cut.authenticatedClusterId(), cut.nativeTopicUuid(), cut.offset() + 1));
+                final var lease = authority
+                        .acquire(assignment, "open-root", bytes(32, 33), System.currentTimeMillis(), 60_000)
+                        .orElseThrow();
+                final var root = TargetStoreBootstrap.reopen(store, scope, writes, budget(), (m, s) -> guard(), LEDGER);
+                finishRecovery(store, root, assignment, lease, authority, null, false);
+            }
+        }
+    }
+
+    private static void finishRecovery(
+            ShardStore store,
+            TargetStoreBootstrap.Reopened root,
+            SourceAssignment assignment,
+            OwnerLease lease,
+            OxiaOwnerLeaseStore authority,
+            TargetCheckpointCandidateTestBridge.PublishedRecovery recovery,
+            boolean loseAfterOpen) {
+        final var cut = store.appliedShardLogPosition();
+        final long sequence = store.shardMutationSequence();
+        final var leases = new OxiaOwnerLeaseStore(new OwnerLeaseStore() {
+            public Optional<OwnerLease> acquire(ShardId shard, String owner, long now, long duration) {
+                throw new AssertionError("no replacement Owner");
+            }
+
+            public Optional<OwnerLease> renew(OwnerLease expected, long now, long duration) {
+                return authority.renew(expected, now, duration);
+            }
+
+            public Optional<OwnerLease> transition(OwnerLease expected, ShardLifecycleState next) {
+                assertFalse(Thread.holdsLock(store));
+                return authority.transition(expected, next);
+            }
+
+            public boolean release(OwnerLease expected) {
+                return authority.release(expected);
+            }
+
+            public Optional<OwnerLease> current(ShardId shard) {
+                assertFalse(Thread.holdsLock(store), "lease lookup under Store lock");
+                return authority.current(shard);
+            }
+        });
+        final var inputs = new TargetSourceApplyRuntime.Authorities(
+                leases,
+                SourceReplaySuccessor.strictKafka(),
+                entry -> {
+                    throw new AssertionError("no grant");
+                },
+                entry -> {
+                    throw new AssertionError("no Fence");
+                },
+                entry -> {
+                    throw new AssertionError("no expiry");
+                },
+                entry -> {
+                    throw new AssertionError("no Close");
+                },
+                entry -> {
+                    throw new AssertionError("no membership");
+                },
+                (m, s, change) -> {
+                    throw new AssertionError("no duplicate write");
+                },
+                (m, s) -> guard(),
+                entry -> {
+                    throw new AssertionError("no command");
+                });
+        final var lost = new java.util.concurrent.atomic.AtomicBoolean();
+        final var cursor =
+                SourceReplayCursor.guarded(List.<SourceReplayEntry>of().iterator(), () -> {
+                    assertFalse(Thread.holdsLock(store), "full replay cursor under Store lock");
+                    assertEquals(cut, store.appliedShardLogPosition());
+                    if (loseAfterOpen
+                            && store.recoveryMetadata().installState().phase()
+                                    == com.nereusstream.delay.protocol.RecoveryInstallPhase.OPEN
+                            && lost.compareAndSet(false, true)) {
+                        final var current = authority.current(store.shardId()).orElseThrow();
+                        assertEquals(ShardLifecycleState.CATCHING_UP, current.state());
+                        assertTrue(lease.sameIdentity(current));
+                        assertTrue(authority.release(current));
+                    }
+                });
+        final var local = new java.util.concurrent.atomic.AtomicBoolean();
+        final Runnable held = () -> {
+            assertFalse(store.isClosed());
+            assertTrue(lease.validAt(System.currentTimeMillis()));
+            if (Thread.holdsLock(store)) {
+                local.set(true);
+            }
+        };
+        final var limits = new TargetSourceApplyRuntime.Limits(4096, 32L << 20, 60_000_000_000L, 16, 1);
+        final var turn = new ReplayTurnBudget(1, 4L << 20, 60_000_000_000L);
+        final var coordinator = recovery == null
+                ? new TargetOwnerRecoveryCoordinator(
+                        store,
+                        root,
+                        assignment,
+                        lease,
+                        inputs,
+                        limits,
+                        cursor,
+                        held,
+                        turn,
+                        workClasses(),
+                        System::currentTimeMillis,
+                        System::nanoTime,
+                        TargetProtocolStoreTestFixture::budget,
+                        LEDGER)
+                : new TargetOwnerRecoveryCoordinator(
+                        store,
+                        root,
+                        assignment,
+                        lease,
+                        inputs,
+                        limits,
+                        cursor,
+                        recovery.catalog(),
+                        recovery.pin(),
+                        held,
+                        turn,
+                        recovery.workClasses(),
+                        System::currentTimeMillis,
+                        System::nanoTime,
+                        TargetProtocolStoreTestFixture::budget,
+                        LEDGER);
+        if (loseAfterOpen) {
+            final var failure = assertThrows(IllegalStateException.class, coordinator::runTurn);
+            assertEquals("Target recovery Owner disappeared", failure.getMessage());
+            assertTrue(lost.get());
+            assertTrue(local.get());
+            assertTrue(authority.current(store.shardId()).isEmpty());
+            assertThrows(IllegalStateException.class, coordinator::activeLease);
+            assertThrows(IllegalStateException.class, coordinator::completedRoot);
+            assertEquals(cut, store.appliedShardLogPosition());
+            assertEquals(sequence, store.shardMutationSequence());
+            return;
+        }
+        final var result = coordinator.runTurn();
+        assertTrue(result.complete());
+        assertTrue(result.outcomes().isEmpty());
+        assertTrue(local.get());
+        final var active = coordinator.activeLease();
+        assertEquals(ShardLifecycleState.ACTIVE_FOR_COMMANDS, active.state());
+        assertTrue(lease.sameIdentity(active));
+        assertEquals(lease.ownerEpoch(), store.runtimeMetadata().lastOpenedOwnerEpoch());
+        assertArrayEquals(
+                root.root().canonicalBytes(), coordinator.completedRoot().root().canonicalBytes());
+        assertEquals(cut, store.appliedShardLogPosition());
+        assertEquals(sequence, store.shardMutationSequence());
+        assertTrue(authority.release(active));
+    }
+
+    private enum Completion {
+        INSTALL_ONLY,
+        COMPLETE,
+        LOSE_AFTER_OPEN
+    }
+
+    @Test
     void signedRootProducesAuthenticatedFormat2Candidate() throws Exception {
-        exerciseSignedRoot(false);
+        exerciseSignedRoot(false, Completion.INSTALL_ONLY);
+    }
+
+    @Test
+    void completesInstalledRootWithoutExternalAuthorityUnderStoreLock() throws Exception {
+        exerciseSignedRoot(false, Completion.COMPLETE);
+    }
+
+    @Test
+    void lossAfterOpeningInstalledRootCannotGrantActiveOwner() throws Exception {
+        exerciseSignedRoot(false, Completion.LOSE_AFTER_OPEN);
     }
 
     @Test
@@ -87,10 +285,10 @@ class TargetRootCheckpointIntegrationTest {
         required("NEREUS_DELAY_MINIO_BUCKET");
         required("NEREUS_DELAY_MINIO_ACCESS_KEY");
         required("NEREUS_DELAY_MINIO_SECRET_KEY");
-        exerciseSignedRoot(true);
+        exerciseSignedRoot(true, Completion.INSTALL_ONLY);
     }
 
-    private void exerciseSignedRoot(boolean realObjectStore) throws Exception {
+    private void exerciseSignedRoot(boolean realObjectStore, Completion completion) throws Exception {
         final var fixture = new TargetProtocolStoreTestFixture();
         final var config = ShardStoreConfig.defaults(directory.resolve("source"));
         try (var resources = new SharedRocksDbResources(config);
@@ -272,7 +470,7 @@ class TargetRootCheckpointIntegrationTest {
             assertArrayEquals(fixture.lineage, image.manifest().recoveryLineageId());
             assertEquals(fixture.earlier, image.manifest().appliedShardLogPosition());
             assertNotNull(image.restoreAuthentication(budget()));
-            publishAndRestore(fixture, initial, store, resources, registry, image, profile);
+            publishAndRestore(fixture, initial, store, resources, registry, image, profile, completion);
         }
     }
 
@@ -283,7 +481,9 @@ class TargetRootCheckpointIntegrationTest {
             SharedRocksDbResources resources,
             WorkClassExecutionRegistry registry,
             TargetCheckpointRootVerifier.AuthenticatedImage image,
-            ProfileSemanticEnvelope profile) {
+            ProfileSemanticEnvelope profile,
+            Completion completion) {
+        final boolean caughtUp = completion != Completion.INSTALL_ONLY;
         final byte[] controlKey = KeyCodec.metaFixed(10);
         final byte[] resultKey = Bytes.concat(
                 new byte[] {TargetKeyCodec.RESULT_SYSTEM_TAG, TargetKeyCodec.KEY_FORMAT},
@@ -317,10 +517,28 @@ class TargetRootCheckpointIntegrationTest {
                     assertEquals(
                             com.nereusstream.delay.protocol.RecoveryInstallPhase.INSTALLED,
                             installed.recoveryMetadata().installState().phase());
+                    if (caughtUp) {
+                        finishRecovery(
+                                installed,
+                                restored,
+                                recovery.assignment(),
+                                recovery.acquiring(),
+                                recovery.leases(),
+                                recovery,
+                                completion == Completion.LOSE_AFTER_OPEN);
+                        assertEquals(
+                                com.nereusstream.delay.protocol.RecoveryInstallPhase.OPEN,
+                                installed.recoveryMetadata().installState().phase());
+                        assertEquals(
+                                recovery.pin(),
+                                recovery.catalog().activeRecoveryPin().orElseThrow());
+                        assertArrayEquals(control, installed.get(ColumnFamily.META, controlKey));
+                        assertArrayEquals(first, installed.get(ColumnFamily.DEDUPE, resultKey));
+                    }
                 };
         if (profile == null) {
             TargetCheckpointCandidateTestBridge.publishTargetFixture(
-                    resources, registry, image, PHYSICAL, directory.resolve("published-objects"), verify);
+                    resources, registry, image, PHYSICAL, directory.resolve("published-objects"), verify, caughtUp);
             return;
         }
         try (var http =

@@ -323,18 +323,17 @@ public final class TargetOwnerRecoveryCoordinator {
             long maximumRetainedBytes, boolean afterTail) {
         requireSloAuditPhase(afterTail);
         beginReplay();
-        requireLease(false);
-        final var audit = TargetStoreBootstrap.reopenForSloRecovery(
-                store,
-                initial.root().scope(),
-                new TargetStoreBackend.WriteLimits(limits.records(), limits.bytes()),
-                Objects.requireNonNull(auditBudgets.get(), "SLO recovery audit budget"),
-                sloRecoveryReads(afterTail),
-                ledgerLimits,
-                maximumRetainedBytes,
-                TargetRecoveryOutcomeHistory.forAudit(outcomeHistory, store, assignment, lease));
-        requireLease(false);
-        requireSloAuditPhase(afterTail);
+        final var audit = readSloCut(
+                afterTail,
+                (budget, local) -> TargetStoreBootstrap.reopenForSloRecovery(
+                        store,
+                        initial.root().scope(),
+                        new TargetStoreBackend.WriteLimits(limits.records(), limits.bytes()),
+                        budget,
+                        local,
+                        ledgerLimits,
+                        maximumRetainedBytes,
+                        TargetRecoveryOutcomeHistory.forAudit(outcomeHistory, store, assignment, lease)));
         if (afterTail) {
             sloRecoveryReplayed = audit;
         } else {
@@ -343,38 +342,31 @@ public final class TargetOwnerRecoveryCoordinator {
         return audit;
     }
 
-    private TargetStoreBackend.ReadAuthority sloRecoveryReads(boolean afterTail) {
-        return (metadata, scope) -> {
-            requireLease(false);
-            requireSloAuditPhase(afterTail);
-            if (!scope.equals(initial.root().scope())
-                    || !Arrays.equals(metadata.encode(), store.metadata().encode())) {
-                throw new IllegalStateException("SLO recovery read changed its original Store/scope");
-            }
-            final var captured = lease;
-            final var original = Objects.requireNonNull(authorities.reads().acquire(metadata, scope));
-            return new TargetStoreBackend.CommitGuard() {
-                public void requireCurrent() {
-                    // No authoritative lease I/O while the native Store view is held.
-                    protection.run();
-                    requireSloAuditPhase(afterTail);
-                    final long now = clock.getAsLong();
-                    if (!lease.sameIdentity(captured)
-                            || lease.state() != ShardLifecycleState.CATCHING_UP
-                            || store.isCloseStarted()
-                            || store.runtimeMetadata().lastOpenedOwnerEpoch() != captured.ownerEpoch()
-                            || now < lastNow
-                            || !lease.validAt(now)) {
-                        throw new IllegalStateException("SLO recovery read lost its original local Owner");
-                    }
-                    original.requireCurrent();
-                }
+    /** Keep the same physical loan through final delivery. Its checks may do I/O. */
+    private TargetStoreBootstrap.SloRecoveryAudit readSloCut(
+            boolean afterTail,
+            java.util.function.BiFunction<
+                            BoundedReadBudget, TargetStoreBackend.ReadAuthority, TargetStoreBootstrap.SloRecoveryAudit>
+                    read) {
+        final var budget = Objects.requireNonNull(auditBudgets.get(), "SLO recovery audit budget");
+        requireSloReadAuthority(afterTail);
+        final var local = new LocalAudit(afterTail);
+        try (var physical = Objects.requireNonNull(
+                authorities.reads().acquire(store.metadata(), initial.root().scope()))) {
+            physical.requireCurrent();
+            final var audit = read.apply(budget, local);
+            physical.requireCurrent();
+            requireSloReadAuthority(afterTail);
+            return local.deliver(audit.reopened().view(), audit, budget);
+        }
+    }
 
-                public void close() {
-                    original.close();
-                }
-            };
-        };
+    private void requireSloReadAuthority(boolean afterTail) {
+        requireCatalog();
+        if (requireLease(false).state() != ShardLifecycleState.CATCHING_UP) {
+            throw new IllegalStateException("SLO recovery lost its catching-up Owner");
+        }
+        requireSloAuditPhase(afterTail);
     }
 
     private void requireSloAuditPhase(boolean afterTail) {
@@ -421,23 +413,28 @@ public final class TargetOwnerRecoveryCoordinator {
             throw new IllegalStateException("existing Fence changed its original actual recovery audit");
         }
         requireFenceCovers(original, Objects.requireNonNull(exactFence, "original already-applied Fence"));
-        store.withReadView(original.reopened().view(), () -> null);
-        original.reopened()
-                .backend()
-                .guardedRead(
-                        Objects.requireNonNull(auditBudgets.get()),
-                        reader -> {
-                            com.nereusstream.delay.runtime.TargetSloRecoveryFenceVerifier.requireApplied(
-                                    reader,
-                                    original.scope(),
-                                    original.lineage(),
-                                    exactFence.mutation(),
-                                    original.cut());
-                            return Boolean.TRUE;
-                        },
-                        sloRecoveryReads(false));
-        requireLease(false);
-        requireSloAuditPhase(false);
+        readSloFence(original, exactFence, false);
+    }
+
+    private void readSloFence(
+            TargetStoreBootstrap.SloRecoveryAudit audit,
+            TargetTimeFenceMutationFactory.Prepared fence,
+            boolean afterTail) {
+        readSloCut(afterTail, (budget, local) -> {
+            store.withReadView(audit.reopened().view(), () -> null);
+            audit.reopened()
+                    .backend()
+                    .guardedRead(
+                            budget,
+                            reader -> {
+                                com.nereusstream.delay.runtime.TargetSloRecoveryFenceVerifier.requireApplied(
+                                        reader, audit.scope(), audit.lineage(), fence.mutation(), audit.cut());
+                                return Boolean.TRUE;
+                            },
+                            local);
+            // The captured census, not just the later point read, must still be current after authentication.
+            return audit;
+        });
     }
 
     /** Exact APPLIED first/POS, not append return or an empty finite prefix, closes the expected Fence dependency. */
@@ -449,25 +446,12 @@ public final class TargetOwnerRecoveryCoordinator {
         if (sloRecoveryReplayed != replayed) {
             throw new IllegalStateException("SLO recovery changed its actual captured post-prefix census");
         }
-        store.withReadView(replayed.reopened().view(), () -> null);
         if (sloRecoveryFence != null) {
-            replayed.reopened()
-                    .backend()
-                    .guardedRead(
-                            Objects.requireNonNull(auditBudgets.get()),
-                            reader -> {
-                                com.nereusstream.delay.runtime.TargetSloRecoveryFenceVerifier.requireApplied(
-                                        reader,
-                                        replayed.scope(),
-                                        replayed.lineage(),
-                                        sloRecoveryFence.mutation(),
-                                        replayed.cut());
-                                return Boolean.TRUE;
-                            },
-                            sloRecoveryReads(true));
+            readSloFence(replayed, sloRecoveryFence, true);
+        } else {
+            requireSloReadAuthority(true);
+            store.withReadView(replayed.reopened().view(), () -> null);
         }
-        requireLease(false);
-        requireSloAuditPhase(true);
     }
 
     /**
@@ -612,12 +596,7 @@ public final class TargetOwnerRecoveryCoordinator {
         }
         final var applied = Objects.requireNonNull(store.appliedShardLogPosition(), "actual Source tail apply cut");
         if (replayTailAppliedAt != null) {
-            if (!applied.sameSourceIdentity(replayTailAppliedAt)
-                    || applied.compareTo(replayTailAppliedAt) < 0
-                    || applied.compareTo(replayTailAppliedAt) == 0
-                            && !Arrays.equals(applied.canonicalBytes(), replayTailAppliedAt.canonicalBytes())) {
-                throw new IllegalStateException("recovery lost its actual consumed tail cut");
-            }
+            requireAppliedTail(applied);
             return true;
         }
         if (!replayTailReader.replayTailReached(applied)) {
@@ -625,6 +604,15 @@ public final class TargetOwnerRecoveryCoordinator {
         }
         replayTailAppliedAt = applied;
         return true;
+    }
+
+    private void requireAppliedTail(SourcePosition applied) {
+        if (!applied.sameSourceIdentity(replayTailAppliedAt)
+                || applied.compareTo(replayTailAppliedAt) < 0
+                || applied.compareTo(replayTailAppliedAt) == 0
+                        && !Arrays.equals(applied.canonicalBytes(), replayTailAppliedAt.canonicalBytes())) {
+            throw new IllegalStateException("recovery lost its actual consumed tail cut");
+        }
     }
 
     /** Only the original Startup can switch from the live replay cursor to the retained Source hold. */
@@ -1236,15 +1224,17 @@ public final class TargetOwnerRecoveryCoordinator {
             final var audited = reopenAtCurrentCut();
             final var install = store.recoveryMetadata().installState();
             if (install != null && install.phase() == RecoveryInstallPhase.INSTALLED) {
-                try (var guard = heldGuard()) {
+                requireFinishAuthority();
+                try (var guard = new LocalAudit(true)) {
                     store.completeTargetRecovery(
                             audited.view(), store.recoveryMetadata().lineageBase(), guard);
                 }
+                // A failed external check here can leave OPEN durable. It must not issue an ACTIVE lease.
             }
-            requireCatalog();
+            requireFinishAuthority();
             lease = TargetWorkerOwnerActivation.activate(
                     audited, store, assignment, lease, authorities.leases(), clock);
-            requireLease(true);
+            requireFinishAuthority();
             if (lease.state() != ShardLifecycleState.ACTIVE_FOR_COMMANDS) {
                 throw new IllegalStateException("Target recovery activation did not retain ACTIVE Owner");
             }
@@ -1277,23 +1267,28 @@ public final class TargetOwnerRecoveryCoordinator {
     }
 
     private Runnable takeoverLocalProtection() {
+        final var local = boundLocalProtection();
+        // The independent no-reader path can still prove an empty range, never a revocation.
+        return local == null ? null : () -> requireBoundLocal(local);
+    }
+
+    private LocalRecoveryProtection boundLocalProtection() {
         final var local = localRecoveryProtection;
         if (local == null) {
             if (replayTailReader != null || boundReader != null) {
-                throw new IllegalStateException("configured takeover lost its retained local reader protection");
+                throw new IllegalStateException("configured recovery lost its retained local reader protection");
             }
-            // The independent no-reader path can still prove an empty range, never a revocation.
-            return null;
-        }
-        if (local.reader != replayTailReader
-                || local.input != sloRecoveryInput
+        } else if (local.reader != replayTailReader
+                || sloRecoveryBound && local.input != sloRecoveryInput
                 || boundReader != null && local.reader != boundReader) {
-            throw new IllegalStateException("Claim takeover changed its original recovery reader or hold");
+            throw new IllegalStateException("recovery changed its original reader or hold");
         }
-        return () -> {
-            local.requireBinding(store, initial.root().scope(), initial.root().recoveryLineage(), assignment, lease);
-            local.requireCurrent();
-        };
+        return local;
+    }
+
+    private void requireBoundLocal(LocalRecoveryProtection local) {
+        local.requireBinding(store, initial.root().scope(), initial.root().recoveryLineage(), assignment, lease);
+        local.requireCurrent();
     }
 
     private void finishReplay(boolean active) {
@@ -1311,32 +1306,97 @@ public final class TargetOwnerRecoveryCoordinator {
     }
 
     private TargetStoreBootstrap.Reopened reopenAtCurrentCut() {
-        return TargetStoreBootstrap.reopenForRecovery(
+        final var budget = Objects.requireNonNull(auditBudgets.get(), "recovery audit budget");
+        requireFinishAuthority();
+        final var local = new LocalAudit(true);
+        final var audited = TargetStoreBootstrap.reopenForRecovery(
                 store,
                 initial.root().scope(),
                 new TargetStoreBackend.WriteLimits(limits.records(), limits.bytes()),
-                Objects.requireNonNull(auditBudgets.get(), "recovery audit budget"),
-                (metadata, scope) -> heldGuard(),
+                budget,
+                local,
                 ledgerLimits,
                 TargetRecoveryOutcomeHistory.forAudit(outcomeHistory, store, assignment, lease));
+        requireFinishAuthority();
+        return local.deliver(audited.view(), audited, budget);
     }
 
-    private TargetStoreBackend.CommitGuard heldGuard() {
-        protection.run();
-        return new TargetStoreBackend.CommitGuard() {
-            @Override
-            public void requireCurrent() {
-                protection.run();
-                requireLease(true);
-                if (!assignment.activationBarrier().reachedBy(store.appliedShardLogPosition())
-                        || !replayTailReached()) {
-                    throw new IllegalStateException("Target recovery completion lost its Source barrier");
-                }
-            }
+    private void requireFinishAuthority() {
+        requireCatalog();
+        requireLease(true);
+        if (!assignment.activationBarrier().reachedBy(store.appliedShardLogPosition()) || !replayTailReached()) {
+            throw new IllegalStateException("Target recovery completion lost its Source barrier");
+        }
+    }
 
-            @Override
-            public void close() {}
-        };
+    /** A local projection of an externally verified recovery phase. No cursor or lease lookup under Store locks. */
+    private final class LocalAudit implements TargetStoreBackend.ReadAuthority, TargetStoreBackend.CommitGuard {
+        private final OwnerLease captured = lease;
+        private final LocalRecoveryProtection local = boundLocalProtection();
+        private final SourcePosition cut = Objects.requireNonNull(store.appliedShardLogPosition());
+
+        LocalAudit(boolean afterTail) {
+            if (afterTail && replayTailReader != null) {
+                if (!replayTailCaptured || replayTailAppliedAt == null) {
+                    throw new IllegalStateException("recovery lacks the actually consumed replay tail");
+                }
+                requireAppliedTail(cut);
+            }
+        }
+
+        @Override
+        public TargetStoreBackend.CommitGuard acquire(
+                com.nereusstream.delay.store.StoreMetadata metadata, TargetQuotaScope scope) {
+            if (!initial.root().scope().equals(scope)
+                    || !Arrays.equals(metadata.encode(), store.metadata().encode())) {
+                throw new IllegalStateException("recovery read changed its original Store or scope");
+            }
+            return this;
+        }
+
+        @Override
+        public void requireCurrent() {
+            if (local == null) {
+                // Standalone callers supply a held snapshot separately from the full guarded cursor.
+                heldProtection.run();
+            } else {
+                requireBoundLocal(local);
+            }
+            final long now = clock.getAsLong();
+            if (localRecoveryStopped
+                    || store.isCloseStarted()
+                    || store.nativeExposureFenceRaised()
+                    || !lease.sameIdentity(captured)
+                    || lease.state() != captured.state()
+                    || captured.state() != ShardLifecycleState.CATCHING_UP
+                            && captured.state() != ShardLifecycleState.ACTIVE_FOR_COMMANDS
+                    || now < lastNow
+                    || !captured.validAt(now)
+                    || !lease.validAt(now)
+                    || store.localOpenedOwnerEpoch() != captured.ownerEpoch()
+                    || !assignment.activationBarrier().reachedBy(cut)
+                    || !Arrays.equals(
+                            cut.canonicalBytes(),
+                            store.appliedShardLogPosition().canonicalBytes())) {
+                throw new IllegalStateException("recovery lost its held Owner, Store or Source cut");
+            }
+            lastNow = now;
+        }
+
+        <T> T deliver(ShardStore.ReadView view, T value, BoundedReadBudget budget) {
+            return store.withReadView(view, () -> {
+                requireCurrent();
+                if (!budget.beforeTimedWork()) {
+                    throw budget.incomplete();
+                }
+                return value;
+            });
+        }
+
+        @Override
+        public void close() {
+            // Borrows the existing protections. Their owning scopes outlive this local check.
+        }
     }
 
     private OwnerLease requireLease(boolean allowActive) {
