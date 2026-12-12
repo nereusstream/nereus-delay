@@ -625,12 +625,7 @@ public final class TargetSourceOperationEnvelope {
     }
 
     private record Edit(
-            Row row,
-            boolean before,
-            boolean after,
-            long count,
-            long aggregatePayloadBytes,
-            boolean reservedPayloadCommit) {
+            Row row, boolean before, boolean after, long count, long aggregatePayloadBytes, boolean unreleasedPayload) {
         private Edit(Row row, boolean before, boolean after, long count) {
             this(row, before, after, count, -1, false);
         }
@@ -638,8 +633,7 @@ public final class TargetSourceOperationEnvelope {
         private Edit {
             if (!before && !after
                     || count < 1
-                    || reservedPayloadCommit
-                            && ((row != Row.PAYLOAD && row != Row.PAYLOAD_V1) || !before || !after || count != 1)
+                    || unreleasedPayload && ((row != Row.PAYLOAD && row != Row.PAYLOAD_V1) || !after || count != 1)
                     || aggregatePayloadBytes < -1
                     || aggregatePayloadBytes >= 0 && (row != Row.ARCHIVE_COPY || before || !after)) {
                 throw new IllegalArgumentException("invalid repository edit shape");
@@ -780,8 +774,10 @@ public final class TargetSourceOperationEnvelope {
         return new Edit(row, true, true, count);
     }
 
-    private static Edit commitReservedPayload(Row row) {
-        return new Edit(row, true, true, 1, -1, true);
+    // Only first Schedule/Prepare (absent -> ACTIVE/RESERVED), Commit (RESERVED -> ACTIVE)
+    // and Cancel/Expire retention (RESERVED/ACTIVE -> RETAINED) prove both sides exclude RELEASED.
+    private static Edit unreleasedPayload(Row row, boolean before) {
+        return new Edit(row, before, true, 1, -1, true);
     }
 
     private static Edit delete(Row row, long count) {
@@ -801,11 +797,17 @@ public final class TargetSourceOperationEnvelope {
                 .add(Row.DESCRIPTOR, 1);
     }
 
-    private static Reads commandPrelude() {
+    private static Reads commandPrelude(Capabilities c) {
+        // Replay inspection, then first Command checks. One stamp for the decision and another
+        // in the accounting callback. Only the final returned projection is checked for preservation.
         return new Reads()
+                .add(Row.STORE_SOURCE, 3)
+                .add(Row.STORE_SEQUENCE, 2)
+                .add(Row.FENCE, 2)
+                .add(Row.SLO_STATE, 1, c.slo)
                 .add(Row.FIRST, 6, false)
                 .add(Row.POSITION, 3, false)
-                .add(Row.AGGREGATE, 1)
+                .add(Row.AGGREGATE, 3) // root identity, descriptor frontier, preserved projection
                 .add(Row.DESCRIPTOR, 1);
     }
 
@@ -906,6 +908,8 @@ public final class TargetSourceOperationEnvelope {
 
     private static Reads paidScope(Capabilities c) {
         return new Reads()
+                .add(Row.STORE_SOURCE, 2)
+                .add(Row.STORE_SEQUENCE, 1)
                 .add(Row.AGGREGATE, 1)
                 .add(Row.SCOPE, 1)
                 .add(Row.DESCRIPTOR, 1)
@@ -993,7 +997,7 @@ public final class TargetSourceOperationEnvelope {
             }
             case PAYLOAD, PAYLOAD_V1 -> {
                 reads.add(Row.DESCRIPTOR, 1);
-                if (!edit.reservedPayloadCommit) {
+                if (!edit.unreleasedPayload) {
                     reads.add(retirementPayloadReclaim(c));
                 }
                 if (importedPayload) {
@@ -1142,11 +1146,15 @@ public final class TargetSourceOperationEnvelope {
                 commandIngressFamilies(c, plans, registration, strict, nativeWork, true);
             }
         }
+        commandRegistrationClosed(c, plans);
         final var ownerChoices = new Row[] {Row.PAYLOAD_V1, Row.PAYLOAD};
         for (var owner : ownerChoices) {
+            commandIdentityConflict(c, plans, owner);
             final var reservationReads = new Reads()
-                    // Beyond commandPrelude's root ID, both descriptors, reservation and owner check the frontier.
-                    .add(Row.AGGREGATE, 4)
+                    // The reservation, payload and Target descriptor each check their own frontier.
+                    .add(Row.AGGREGATE, 3)
+                    .add(Row.STORE_SOURCE, 1) // closure authority checks the current cut
+                    .add(Row.FENCE, 1)
                     .add(Row.RESERVATION, 4)
                     .add(owner, 1)
                     .add(Row.DESCRIPTOR, 1)
@@ -1162,6 +1170,10 @@ public final class TargetSourceOperationEnvelope {
                         .add(Row.RESERVATION, 4)
                         .add(Row.MIGRATION_ORIGIN, 4);
             }
+            // Resolving the stored Close and any additional closure can compare each original
+            // Source and deadline. A closed reservation cannot enter the successful transition.
+            final var closure =
+                    new Reads().add(Row.STORE_SOURCE, 8).add(Row.FENCE, 2).add(Row.AGGREGATE, 1);
             // A terminal reservation can read its released history (or its retained Message) and
             // still write only the Command results. The successful reservation transition is a different path.
             commandFinish(
@@ -1172,7 +1184,7 @@ public final class TargetSourceOperationEnvelope {
                     new Reads()
                             .add(reservationReads)
                             .add(Reads.either(
-                                    new Reads(),
+                                    closure,
                                     new Reads().add(Row.MESSAGE, 1),
                                     retirementPayloadReclaim(c).add(Row.AGGREGATE, 1))),
                     2,
@@ -1186,7 +1198,7 @@ public final class TargetSourceOperationEnvelope {
                 final var commit = edits(
                         replace(Row.RESERVATION, 2),
                         delete(Row.RESERVATION, 2),
-                        commitReservedPayload(owner),
+                        unreleasedPayload(owner, true),
                         create(Row.MESSAGE, 1),
                         create(Row.EXPIRY, 1),
                         create(Row.WORK, nativeWork ? 2 : 1));
@@ -1227,7 +1239,7 @@ public final class TargetSourceOperationEnvelope {
                         false);
             }
             final var reservationCancel =
-                    edits(replace(Row.RESERVATION, 2), delete(Row.RESERVATION, 2), replace(owner, 1));
+                    edits(replace(Row.RESERVATION, 2), delete(Row.RESERVATION, 2), unreleasedPayload(owner, true));
             commandFinish(
                     c,
                     plans,
@@ -1247,8 +1259,8 @@ public final class TargetSourceOperationEnvelope {
                     List.of(),
                     new Reads()
                             .add(reservationReads)
-                            .add(retirementPayloadReclaim(c))
-                            .add(Row.AGGREGATE, 1),
+                            .add(Reads.either(
+                                    closure, retirementPayloadReclaim(c).add(Row.AGGREGATE, 1))),
                     2,
                     1,
                     1,
@@ -1268,7 +1280,7 @@ public final class TargetSourceOperationEnvelope {
                             cancel.add(delete(Row.CLAIM_CHARGE, 1));
                         }
                         if (retain) {
-                            cancel.add(replace(owner, 1));
+                            cancel.add(unreleasedPayload(owner, true));
                         }
                         if (strict) {
                             commandStrictEdits(cancel, false, claimed);
@@ -1277,9 +1289,8 @@ public final class TargetSourceOperationEnvelope {
                         if (claimed) {
                             reads.add(commandClaimReads());
                         }
-                        if (retain) {
-                            reads.add(Row.MIGRATION_GUARD, 1);
-                        }
+                        // A non-settled guard can itself prevent retention after the lookup.
+                        reads.add(Row.MIGRATION_GUARD, 1);
                         if (strict) {
                             reads.add(Row.ORDER, 1).add(commandStrictReads(false, claimed, claimed ? 0 : 1));
                         }
@@ -1337,7 +1348,7 @@ public final class TargetSourceOperationEnvelope {
                     plans,
                     "command/terminal-current/" + owner,
                     List.of(),
-                    commandCancelReads(c, owner).add(Row.TERMINAL, 1),
+                    commandCancelReads(c, owner).add(Row.TERMINAL, 1).add(Row.AGGREGATE, 1),
                     2,
                     1,
                     1,
@@ -1353,10 +1364,12 @@ public final class TargetSourceOperationEnvelope {
                                 .add(Row.MESSAGE, 1, false)
                                 .add(owner, 1)
                                 .add(Row.DESCRIPTOR, 1)
+                                .add(Row.AGGREGATE, 2) // release frontier and Target descriptor
                                 .add(retirementPayloadReclaim(c))
                                 .add(Row.TERMINAL, 1)
                                 .add(Row.BINDING, 1)
-                                .add(Row.QUEUE, 1),
+                                .add(Row.QUEUE, 1)
+                                .add(commandReservationControls()),
                         2,
                         1,
                         1,
@@ -1391,12 +1404,75 @@ public final class TargetSourceOperationEnvelope {
         return plans;
     }
 
+    private static void commandIdentityConflict(Capabilities c, List<Plan> plans, Row owner) {
+        // Both ingress commands stop before registration. An existing Message short-circuits
+        // the reservation lookup. A released identity without a committed payload proves its history.
+        final var noMessage = new Reads().add(Row.MESSAGE, 1, false).add(Row.RESERVATION, 1);
+        final var reads = new Reads()
+                .add(owner, 1)
+                .add(Row.DESCRIPTOR, 1)
+                .add(Row.AGGREGATE, 2)
+                .add(Reads.either(
+                        new Reads().add(Row.MESSAGE, 1),
+                        noMessage,
+                        new Reads().add(noMessage).add(Row.AGGREGATE, 1).add(retirementPayloadReclaim(c))));
+        if (c.migration) {
+            reads.add(commandPayloadAttribution(c));
+        }
+        commandFinish(c, plans, "command/ingress-identity-conflict/" + owner, List.of(), reads, 2, 1, 1, false, false);
+    }
+
+    private static Reads commandRegistrationStart() {
+        return new Reads()
+                .add(Row.MESSAGE, 1, false)
+                .add(Row.PAYLOAD, 1, false)
+                .add(Row.RESERVATION, 1, false)
+                .add(Row.FENCE, 1)
+                .add(Row.STORE_SOURCE, 2);
+    }
+
+    private static Reads commandMembership() {
+        return new Reads()
+                .add(Row.STORE_SOURCE, 1)
+                .add(Row.MEMBER, 1)
+                .add(Row.MEMBER_CLOSE, 1)
+                .add(Row.POLICY, 1);
+    }
+
+    private static void commandRegistrationClosed(Capabilities c, List<Plan> plans) {
+        // These are incarnation proofs, independent of payload release. A missing selected
+        // descriptor can still lead to membership rejection after the retained counter probe.
+        final var draining =
+                new Reads().add(Row.DESCRIPTOR, 1).add(Row.AGGREGATE, 1).add(retirementIncarnationOrigin(c));
+        final var absent = new Reads()
+                .add(Row.DESCRIPTOR, 1, false)
+                .add(Row.COUNTER, 1)
+                .add(Row.POSITION, 1)
+                .add(Row.HISTORY, 1);
+        final var retired = new Reads()
+                .add(absent)
+                .add(Row.AGGREGATE, 2)
+                .add(retirementFirst(c, retirementFenceFirst().add(retirementIncarnationApplied(c))));
+        final var unmatched = new Reads().add(absent).add(commandMembership()).add(Row.AGGREGATE, 1);
+        commandFinish(
+                c,
+                plans,
+                "command/registration-closed",
+                List.of(),
+                commandRegistrationStart().add(Reads.either(draining, retired, unmatched)),
+                1,
+                0,
+                1,
+                false,
+                false);
+    }
+
     private static void commandIngressFamilies(
             Capabilities c, List<Plan> plans, int registration, boolean strict, boolean nativeWork, boolean prepare) {
         final int slots = TargetQueueState.MAX_DOMAIN_SLOTS;
         final boolean freshTarget = registration == 0, newDomain = registration != 2;
         final int domains = freshTarget ? 0 : newDomain ? slots - 1 : slots;
-        final var rows = edits(create(Row.BINDING, 1), create(Row.PAYLOAD, 1));
+        final var rows = edits(create(Row.BINDING, 1), unreleasedPayload(Row.PAYLOAD, false));
         if (freshTarget) {
             rows.add(create(Row.IDENTITY, 1));
         }
@@ -1405,15 +1481,11 @@ public final class TargetSourceOperationEnvelope {
             rows.add(create(Row.CONTROL, 1));
             rows.add(freshTarget ? create(Row.QUEUE, 1) : replace(Row.QUEUE, 1));
         }
-        final var reads = new Reads()
-                .add(Row.MESSAGE, 1, false)
-                .add(Row.PAYLOAD, 1, false)
-                .add(Row.RESERVATION, 1, false)
+        final var reads = commandRegistrationStart()
+                .add(commandMembership())
                 .add(Row.DESCRIPTOR, 2)
                 .add(Row.GRANT, 1)
-                .add(Row.MEMBER, 1)
-                .add(Row.MEMBER_CLOSE, 1)
-                .add(Row.POLICY, 1)
+                .add(Row.AGGREGATE, 2) // grant activation and allocated descriptor
                 .add(Row.IDENTITY, 1, !freshTarget)
                 .add(Row.QUEUE, 1, !freshTarget)
                 .add(Row.DISPATCH, domains)
@@ -1429,10 +1501,11 @@ public final class TargetSourceOperationEnvelope {
         if (freshTarget) {
             reads.created(Row.QUEUE, 1);
         }
-        if (nativeWork) {
-            reads.add(Row.NATIVE_SCOPE, 1).add(commandNativeBindingReads());
-        } else {
-            reads.add(Row.NATIVE_SCOPE, 1);
+        reads.add(Row.NATIVE_SCOPE, 1);
+        if (!strict) {
+            // A closed common member can send the binding back to ordinary work after both
+            // Native control rows and their frontiers have already been read.
+            reads.add(commandNativeBindingReads());
         }
         if (prepare) {
             rows.add(create(Row.RESERVATION, 4));
@@ -1464,6 +1537,7 @@ public final class TargetSourceOperationEnvelope {
 
     private static Reads commandCurrentReads(Capabilities c, Row owner) {
         final var reads = new Reads()
+                .add(Row.AGGREGATE, 2) // current Target descriptor and payload
                 .add(Row.MESSAGE, 1)
                 .add(owner, 1)
                 .add(Row.DESCRIPTOR, 1)
@@ -1503,7 +1577,11 @@ public final class TargetSourceOperationEnvelope {
 
     private static Reads commandNativeBindingReads() {
         // firstBinding calls only member(); publisher/activation trust is a later Admission operation.
-        return new Reads().add(Row.NATIVE_SCOPE, 1).add(Row.NATIVE_CONTROL, 2);
+        return new Reads()
+                .add(Row.NATIVE_SCOPE, 1)
+                .add(Row.NATIVE_CONTROL, 2)
+                .add(Row.STORE_SOURCE, 2)
+                .add(Row.AGGREGATE, 2);
     }
 
     private static Reads commandImportedBinding(Capabilities c, boolean prefix) {
@@ -1524,6 +1602,7 @@ public final class TargetSourceOperationEnvelope {
 
     private static Reads commandPayloadAttribution(Capabilities c) {
         return new Reads()
+                .add(Row.AGGREGATE, 1) // requireActivated for the baseline import
                 .add(Row.BINDING, 1)
                 .add(commandImportedBinding(c, false))
                 .add(Row.MIGRATION, 1);
@@ -1554,9 +1633,12 @@ public final class TargetSourceOperationEnvelope {
 
     private static Reads expiryDecisionReads(Capabilities c, Row owner) {
         // A closed queue or an outstanding attempt can leave the Message unchanged after all these reads.
-        // Beyond systemPrelude's root lookup, expiry checks both the root and payload mutation frontiers.
+        // System replay probes the frontier once. Expiry reads it twice and stamps its decision.
+        // The final preserved projection adds one aggregate to the root and payload frontier checks.
         final var reads = new Reads()
-                .add(Row.AGGREGATE, 2)
+                .add(Row.STORE_SOURCE, 3)
+                .add(Row.STORE_SEQUENCE, 1)
+                .add(Row.AGGREGATE, 3)
                 .add(Row.MESSAGE, 1)
                 .add(owner, 1)
                 .add(Row.DESCRIPTOR, 1)
@@ -1582,9 +1664,7 @@ public final class TargetSourceOperationEnvelope {
         if (claimed) {
             reads.add(commandClaimReads());
         }
-        if (retain) {
-            reads.add(Row.MIGRATION_GUARD, 1);
-        }
+        reads.add(Row.MIGRATION_GUARD, 1);
         if (path == 1) {
             reads.add(Row.ORDER, 1).add(commandStrictReads(false, claimed, claimed ? 0 : 1));
         }
@@ -1653,7 +1733,7 @@ public final class TargetSourceOperationEnvelope {
             commandQueue(complete, false);
         }
         final int headTargets = commandHeadTarget(input) ? targets : 0;
-        final var base = commandPrelude()
+        final var base = commandPrelude(c)
                 .add(direct)
                 .add(replacementReads(input))
                 .add(headReads(input, headTargets, headTargets == 0 ? 0 : domains, false));
@@ -1663,6 +1743,9 @@ public final class TargetSourceOperationEnvelope {
             final var rejection = commandResults();
             final var rejectedReads = new Reads()
                     .add(base)
+                    // Re-read the root and stamp the replacement decision and its accounting callback.
+                    .add(Row.AGGREGATE, 2)
+                    .add(Row.STORE_SEQUENCE, 2)
                     .add(Row.DESCRIPTOR, 1)
                     .add(Row.FIRST, 2, false)
                     .add(Row.POSITION, 1, false)
@@ -1834,7 +1917,7 @@ public final class TargetSourceOperationEnvelope {
                 reads.add(Row.DUE_SAMPLE, 1, false).add(Row.DUE_SAMPLE_REF, 2, false);
             }
             if (c.scoped) {
-                reads.add(paidScope(c));
+                reads.add(paidScope(c)).add(Row.AGGREGATE, 1); // append rechecks the stamp once per batch
             }
             final var plan = new Plan(label + "/samples-" + samples, frame, owners, targets, domains).reads(reads);
             plan.nativeClaim = inactive.nativeClaim;
@@ -1874,7 +1957,7 @@ public final class TargetSourceOperationEnvelope {
                     .add(Row.COMMAND_SAMPLE, 2, false)
                     .add(Row.COMMAND_SAMPLE_REF, 2, false);
             if (c.scoped) {
-                reads.add(paidScope(c));
+                reads.add(paidScope(c)).add(Row.AGGREGATE, 1); // append rechecks the stamp once per batch
             }
             plans.add(new Plan("command/expired-physical/sample", frame, 1, 0, 1)
                     .reads(reads)
@@ -2667,7 +2750,14 @@ public final class TargetSourceOperationEnvelope {
         final var activation = edits(create(Row.ACTIVATION, 1));
         activation.addAll(results);
         final long activationFrame = controlFrame(TargetProtocolActivationBody.MAX_BYTES);
-        final var activationProof = controlActivationRootReads(c);
+        // The replay probe checks the frontier, fence and prior activation. Store preparation
+        // checks expiry twice, stamps its decision, and verifies root and authorization frontiers.
+        final var activationProof = controlActivationRootReads(c)
+                .add(Row.STORE_SOURCE, 3)
+                .add(Row.STORE_SEQUENCE, 1)
+                .add(Row.FENCE, 3)
+                .add(Row.ACTIVATION, 1, false)
+                .add(Row.AGGREGATE, 3);
         final var activated = controlPlan(
                 "control/protocol-activate",
                 activationFrame,
@@ -2689,7 +2779,11 @@ public final class TargetSourceOperationEnvelope {
                 0,
                 false,
                 results,
-                new Reads().add(activationProof).add(Row.ACTIVATION, 1).add(activationApplied(c))));
+                new Reads()
+                        .add(activationProof)
+                        .add(Row.ACTIVATION, 1)
+                        .add(Row.AGGREGATE, 1)
+                        .add(activationApplied(c))));
 
         final long grantFrame = controlFrame(TargetQuotaGrantControlBody.MAX_CANONICAL_BYTES);
         final var grant = edits(replace(Row.GRANT, 1));
@@ -4128,7 +4222,71 @@ public final class TargetSourceOperationEnvelope {
                 ordinary.material.alternative(tail.material));
     }
 
+    /**
+     * A bound backend verifies its original service once before the final write checks. Only a
+     * new protocol activation re-selects the actual Root and verifies a prospective service too.
+     */
+    private static Reads sourceServiceReads(Plan plan, Capabilities c) {
+        final var reads = new Reads().add(Row.STORE_SOURCE, 4);
+        if (!plan.activation) {
+            return reads;
+        }
+        // required(reader, M) and the second requireService each check the binding twice.
+        // retirementRootProof contributes its own pair. The newly activated key is absent
+        // from this pre-write view; charge the other selector keys at their maximum hit size.
+        return reads.add(Row.STORE_SOURCE, 8)
+                .local(Row.ACTIVATION, 1)
+                .add(Row.AGGREGATE, 1)
+                .add(Row.BOOKKEEPING, 1)
+                .add(Row.DESCRIPTOR, 1)
+                .add(Row.STORE_SOURCE, 1)
+                .add(Row.STORE_SEQUENCE, 1)
+                .add(Row.INITIAL, 1)
+                .add(Row.ACTIVATION, ACTIVATIONS.size() - 1L)
+                .add(Row.ACTIVATION, 1, false)
+                .add(Row.MIGRATION, 1, c.migration)
+                .add(Row.MIGRATION_ATTEMPT, c.migration ? 1 : 0);
+    }
+
     private static PlanCost planCost(Plan plan, Capabilities c, ReadCosts costs, boolean tail) {
+        final long frame = costs.frame;
+        final var complete = preparationCost(plan, c, costs, tail, false);
+        var reads = complete.reads;
+        var material = complete.material;
+        if (c.sourceFrameBytes >= 0 && plan.activation) {
+            // SourceOperationEnvelopeRequired retains the original input and numerical bounds,
+            // not the planner's temporary rows. One enlargement may replan under the same budget.
+            final var prefix = preparationCost(plan, c, costs, tail, true);
+            reads = new Reads().add(prefix.reads).add(reads);
+            material = prefix.material.drop(material);
+        }
+        if (c.sourceFrameBytes >= 0) {
+            final var input =
+                    Material.array(frame).hold(Material.typed(TargetRecordAccounting.envelopeSourceMaterial(frame)));
+            // Work-class sizing encodes once. Cursor sameEntry compares two separately encoded complete frames.
+            final var submission = f2FrameMaterial(frame, 1, 0)
+                    .hold(Material.array(TargetSourcePosition.MAX_CANONICAL_BYTES))
+                    .temporary(Material.array(Math.addExact(
+                                    frame,
+                                    Math.addExact(
+                                            TargetSourcePosition.MAX_CANONICAL_BYTES,
+                                            "nereus-delay-source-apply-task\0".length())))
+                            .hold(Material.array(32)));
+            final var cursor = f2FrameMaterial(frame, 2, 0)
+                    .hold(Material.arrays(2L * TargetSourcePosition.MAX_CANONICAL_BYTES, 2))
+                    .temporary(Material.arrays(64, 2));
+            material = input.hold(material)
+                    .temporary(submission)
+                    .temporary(cursor)
+                    .temporary(f2FrameMaterial(frame, plan.sourceFrameEncodings, plan.sourceFrameCopies))
+                    .temporary(f2FrameMaterial(frame, plan.assemblies.isEmpty() ? 0 : 1, 0))
+                    .temporary(Material.typed(TargetRecordAccounting.envelopeSystemResultFromMaterial(frame)));
+        }
+        return new PlanCost(reads, complete.writeRecords, complete.writeBytes, material);
+    }
+
+    private static PlanCost preparationCost(
+            Plan plan, Capabilities c, ReadCosts costs, boolean tail, boolean stopAtService) {
         final long frame = costs.frame;
         final var reads = new Reads().add(plan.direct);
         var material = readMaterial(plan.direct, costs, null);
@@ -4143,7 +4301,8 @@ public final class TargetSourceOperationEnvelope {
         long writeRecords = 0, writeBytes = 0;
         for (int index = 0; index < plan.assemblies.size(); index++) {
             final var original = plan.assemblies.get(index);
-            final boolean last = index == plan.assemblies.size() - 1;
+            final boolean finalAssembly = index == plan.assemblies.size() - 1;
+            final boolean last = finalAssembly && !stopAtService;
             final var business = new ArrayList<>(original.business);
             final var assemblyReads = new Reads();
             // Ordinary Source batches before T append their privately prepared actual tail in this same pass.
@@ -4221,6 +4380,9 @@ public final class TargetSourceOperationEnvelope {
             if (original.grant != null) {
                 original.grant.addReads(assemblyReads);
             }
+            if (finalAssembly && c.sourceFrameBytes >= 0 && !bootstrap && !plan.migrationActivation) {
+                assemblyReads.add(sourceServiceReads(plan, c));
+            }
             // SourceAccounting checks B before images; backend.prepare later checks E=B+bookkeeping.
             assemblyReads.add(beforeChecks(business));
             final var complete = new ArrayList<>(business);
@@ -4268,7 +4430,7 @@ public final class TargetSourceOperationEnvelope {
                 pass = pass.temporary(
                         editAccessors(business, frame, 1, 1, 1).repeat(assemblyReads.retirementRangeCalls));
             }
-            material = last ? material.hold(pass) : material.temporary(pass);
+            material = finalAssembly ? material.hold(pass) : material.temporary(pass);
             var arithmetic = Material.typed(TargetRecordAccounting.envelopeUsageArithmeticMaterial());
             // Per-counter Source subtraction/addition, per-primary aggregate delta, and per-target-counter total delta.
             final long primaryCounters = plan.ownerPairs;
@@ -4363,28 +4525,6 @@ public final class TargetSourceOperationEnvelope {
                 projections = projections.temporary(Material.array(8).hold(Material.array(20)));
                 material = material.temporary(projections);
             }
-        }
-        if (c.sourceFrameBytes >= 0) {
-            final var input =
-                    Material.array(frame).hold(Material.typed(TargetRecordAccounting.envelopeSourceMaterial(frame)));
-            // Work-class sizing encodes once. Cursor sameEntry compares two separately encoded complete frames.
-            final var submission = f2FrameMaterial(frame, 1, 0)
-                    .hold(Material.array(TargetSourcePosition.MAX_CANONICAL_BYTES))
-                    .temporary(Material.array(Math.addExact(
-                                    frame,
-                                    Math.addExact(
-                                            TargetSourcePosition.MAX_CANONICAL_BYTES,
-                                            "nereus-delay-source-apply-task\0".length())))
-                            .hold(Material.array(32)));
-            final var cursor = f2FrameMaterial(frame, 2, 0)
-                    .hold(Material.arrays(2L * TargetSourcePosition.MAX_CANONICAL_BYTES, 2))
-                    .temporary(Material.arrays(64, 2));
-            material = input.hold(material)
-                    .temporary(submission)
-                    .temporary(cursor)
-                    .temporary(f2FrameMaterial(frame, plan.sourceFrameEncodings, plan.sourceFrameCopies))
-                    .temporary(f2FrameMaterial(frame, plan.assemblies.isEmpty() ? 0 : 1, 0))
-                    .temporary(Material.typed(TargetRecordAccounting.envelopeSystemResultFromMaterial(frame)));
         }
         return new PlanCost(reads, writeRecords, writeBytes, material);
     }

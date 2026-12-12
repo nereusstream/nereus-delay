@@ -59,7 +59,7 @@ class TargetSourceOperationEnvelopeTest {
     }
 
     @Test
-    void commitBudgetsReleasedHistoryOnlyOnPathsThatCanReadIt() throws ReflectiveOperationException {
+    void payloadEditsExcludeOnlyProvenUnreleasedTransitions() throws ReflectiveOperationException {
         // Inspect the calculated branches: the public maximum can hide a missing history allowance.
         final var envelope = TargetSourceOperationEnvelope.class;
         final var capabilities = Class.forName(envelope.getName() + "$Capabilities");
@@ -94,8 +94,71 @@ class TargetSourceOperationEnvelopeTest {
             assertEquals(2, historyReads(unchanged, defaults));
             assertEquals(4, countReads(planReads(unchanged, defaults), "TOTAL"));
         }
-        // The phase claim is local to the Commit edit. An unclassified payload edit retains its allowance.
-        assertTrue(historyReads(plans.get("command/cancel/PAYLOAD/1/true/true/no-sample"), defaults) >= 2);
+        for (String payload : payloadRows) {
+            for (String path : List.of(
+                    "command/cancel-reservation/" + payload + "/no-sample",
+                    "command/cancel/" + payload + "/1/true/true/no-sample",
+                    "command/cancel/" + payload + "/1/false/true/retained-other-barrier/no-sample",
+                    "expiry/current/" + payload + "/1/true/true",
+                    "expiry/retained-other-barrier/" + payload + "/true")) {
+                assertEquals(0, historyReads(plans.get(path), defaults), path);
+                assertTrue(countReads(planReads(plans.get(path), defaults), "DESCRIPTOR") > 0, path);
+            }
+            final var conflict =
+                    planReads(plans.get("command/ingress-identity-conflict/" + payload + "/no-sample"), defaults);
+            assertTrue(countReads(conflict, "HISTORY") >= 1);
+            assertEquals(4, countReads(conflict, "TOTAL"));
+            assertEquals(1, countReads(conflict, "RESERVATION"));
+            assertTrue(countReads(conflict, "MESSAGE") > 0);
+        }
+        for (String path : List.of("schedule", "prepare")) {
+            for (String outcome : List.of("/no-sample", "/quota-rejected/no-sample")) {
+                final var plan = plans.get("command/" + path + "/0/false/false" + outcome);
+                assertEquals(0, historyReads(plan, defaults));
+            }
+        }
+        final var registration = plans.get("command/registration-closed/no-sample");
+        final var closed = planReads(registration, defaults);
+        assertTrue(countReads(closed, "HISTORY") >= 2);
+        final var branches = (Object[]) ((List<?>) member(member(registration, "direct"), "alternatives")).getFirst();
+        boolean draining = false, retired = false;
+        for (var branch : branches) {
+            if (misses(branch, "DESCRIPTOR") == 0) {
+                draining |= countReads(branch, "ACTIVATION") > 0 && countReads(branch, "HISTORY") > 0;
+            } else if (countReads(branch, "COUNTER") > 1) {
+                retired |= countReads(branch, "HISTORY") >= 2 && countReads(branch, "POSITION") >= 2;
+            }
+        }
+        assertTrue(draining && retired);
+        assertEquals(0, countReads(closed, "TOTAL"));
+        assertEquals(0, countReads(closed, "QUEUE"));
+    }
+
+    @Test
+    void genericPayloadEditsAndActualReleaseStillBudgetHistory() throws ReflectiveOperationException {
+        final var type = Class.forName(TargetSourceOperationEnvelope.class.getName() + "$Capabilities");
+        final var constructor = type.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        final var c = constructor.newInstance();
+        final var generation = type.getDeclaredField("generation");
+        generation.setAccessible(true);
+        generation.setInt(c, 11);
+        final var plans = plans(c, "commandFamilies", "retirementFamilies", "attemptFamilies");
+        for (String label : List.of(
+                "self-contained INLINE release",
+                "OBJECT confirmed release",
+                "uncommitted OBJECT confirmed release",
+                "outcome-definitive-0-strict-false-transport-0-recovery-false")) {
+            final var plan = plans.get(label);
+            assertTrue(historyReads(plan, c) > countReads(member(plan, "direct"), "HISTORY"), label);
+        }
+        for (String label : List.of(
+                "command/released-current/PAYLOAD/no-sample",
+                "command/ingress-identity-conflict/PAYLOAD/no-sample",
+                "command/reservation-unchanged/PAYLOAD/no-sample",
+                "command/commit-existing-reservation-result/PAYLOAD/no-sample")) {
+            assertTrue(historyReads(plans.get(label), c) >= 3, label);
+        }
     }
 
     @Test
@@ -108,18 +171,11 @@ class TargetSourceOperationEnvelopeTest {
         final var slo = type.getDeclaredField("slo");
         slo.setAccessible(true);
         slo.setBoolean(capabilities, true);
-        final var plans = new HashMap<String, Object>();
-        for (var name : List.of("commandFamilies", "attemptFamilies", "sourceReplayFamilies", "controlFamilies")) {
-            final var family = envelope.getDeclaredMethod(name, type);
-            family.setAccessible(true);
-            for (var plan : (List<?>) family.invoke(null, capabilities)) {
-                plans.put((String) member(plan, "source"), plan);
-            }
-        }
+        final var plans =
+                plans(capabilities, "commandFamilies", "attemptFamilies", "sourceReplayFamilies", "controlFamilies");
         // One sequence to stamp each projection, one frontier pair for its Delta, an independent pair
         // per grant check and one pair on the final backend.prepare. A probe has no accounting pass.
-        for (var label :
-                List.of("command/later-logical-replay", "expiry/rejected-or-unchanged", "source/time-fence/true")) {
+        for (var label : List.of("command/later-logical-replay", "source/time-fence/true")) {
             final var reads = planReads(plans.get(label), capabilities);
             assertEquals(3, countReads(reads, "STORE_SEQUENCE"), label);
             assertEquals(2, countReads(reads, "STORE_SOURCE"), label);
@@ -132,11 +188,22 @@ class TargetSourceOperationEnvelopeTest {
         assertEquals(6, misses(bootstrap, "STORE_SEQUENCE"));
         assertEquals(5, misses(bootstrap, "STORE_SOURCE"));
 
-        for (var label : List.of(
-                "command/commit-existing-reservation-result/PAYLOAD/no-sample",
+        // Include the independent replay probe and business decision before the first accounting pass.
+        final var unchanged = planReads(plans.get("expiry/rejected-or-unchanged"), capabilities);
+        assertEquals(5, countReads(unchanged, "STORE_SOURCE"));
+        assertEquals(4, countReads(unchanged, "STORE_SEQUENCE"));
+        assertEquals(0, countReads(unchanged, "GRANT"));
+        assertEquals(0, countReads(unchanged, "TOTAL"));
+        assertFrontier(plans, capabilities, "expiry/current/PAYLOAD/1/true/true", 6, 5);
+        assertFrontier(plans, capabilities, "command/terminal-current/PAYLOAD/no-sample", 6, 6);
+        assertFrontier(plans, capabilities, "command/commit-existing-reservation-result/PAYLOAD/no-sample", 15, 6);
+        assertFrontier(
+                plans,
+                capabilities,
                 "command/commit-strict-rejected-after-reservation-projection/PAYLOAD/no-sample",
-                "command/terminal-current/PAYLOAD/no-sample",
-                "expiry/current/PAYLOAD/1/true/true",
+                7,
+                6);
+        for (var label : List.of(
                 "admission-1-strict-false-new-artifacts-0",
                 "outcome-unknown-0-strict-false",
                 "outcome-definitive-0-strict-false-transport-0-recovery-false",
@@ -150,16 +217,94 @@ class TargetSourceOperationEnvelopeTest {
         assertEquals(1, countReads(root, "GRANT"));
         assertEquals(0, countReads(root, "TOTAL"));
         final var sampled = planReads(plans.get("command/schedule/0/false/false/samples-2"), capabilities);
-        assertEquals(7, countReads(sampled, "STORE_SEQUENCE"));
-        assertEquals(5, countReads(sampled, "STORE_SOURCE"));
+        assertEquals(9, countReads(sampled, "STORE_SEQUENCE"));
+        assertEquals(13, countReads(sampled, "STORE_SOURCE"));
+        assertEquals(0, countReads(sampled, "HISTORY"));
         final var rejected =
                 planReads(plans.get("command/schedule/0/false/false/quota-rejected/samples-1"), capabilities);
-        assertEquals(10, countReads(rejected, "STORE_SEQUENCE"));
-        assertEquals(7, countReads(rejected, "STORE_SOURCE"));
+        assertEquals(14, countReads(rejected, "STORE_SEQUENCE"));
+        assertEquals(15, countReads(rejected, "STORE_SOURCE"));
+        assertEquals(0, countReads(rejected, "HISTORY"));
         // The two result-only passes after hard rejection never acquire another Target grant.
         final var noSample =
                 planReads(plans.get("command/schedule/0/false/false/quota-rejected/no-sample"), capabilities);
         assertEquals(1, countReads(rejected, "GRANT") - countReads(noSample, "GRANT"));
+
+        final var scoped = type.getDeclaredField("scoped");
+        scoped.setAccessible(true);
+        scoped.setBoolean(capabilities, true);
+        final var paid = plans(capabilities, "commandFamilies");
+        for (String label : List.of(
+                "command/schedule/0/false/false/samples-2",
+                "command/schedule/0/false/false/quota-rejected/samples-1")) {
+            final var unscopedReads = label.endsWith("samples-2") ? sampled : rejected;
+            final var paidReads = planReads(paid.get(label), capabilities);
+            // One append and one settlement regardless of how many samples are appended together.
+            assertEquals(4, countReads(paidReads, "STORE_SOURCE") - countReads(unscopedReads, "STORE_SOURCE"));
+            assertEquals(2, countReads(paidReads, "STORE_SEQUENCE") - countReads(unscopedReads, "STORE_SEQUENCE"));
+            assertEquals(3, countReads(paidReads, "AGGREGATE") - countReads(unscopedReads, "AGGREGATE"));
+        }
+    }
+
+    @Test
+    void onlyAProtocolEnlargementReservesASecondPreparationAndNeverASecondWrite() throws ReflectiveOperationException {
+        // Exercise the arithmetic with a frame size. No contract, authorization or Store is manufactured.
+        final var type = Class.forName(TargetSourceOperationEnvelope.class.getName() + "$Capabilities");
+        final var constructor = type.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        final var maximum = type.getDeclaredField("sourceFrameBytes");
+        final var migration = type.getDeclaredField("migration");
+        maximum.setAccessible(true);
+        migration.setAccessible(true);
+        for (boolean migrated : List.of(false, true)) {
+            final var c = constructor.newInstance();
+            migration.setBoolean(c, migrated);
+            final var plans = plans(c, "controlFamilies", "migrationFamilies", "sourceReplayFamilies");
+            final var activation = plans.get("control/protocol-activate");
+            final var fixed = planCost(activation, c);
+            final var rejected = plans.get("control/protocol-rejected");
+            final var rejectedFixed = planReads(rejected, c);
+            maximum.setLong(c, 4096);
+            final var combined = planCost(activation, c);
+            final var reads = member(combined, "reads");
+            // Each round checks service twice, selector binding twice, and the Root pair once.
+            // 3 Source + 1 sequence for the decision, 1 + 2 for assembly and 13 + 1 for service.
+            // The second round alone reaches the backend's final frontier pair and write.
+            assertEquals(2 * (3 + 1 + 13) + 1, countReads(reads, "STORE_SOURCE"));
+            assertEquals(2 * (1 + 2 + 1) + 1, countReads(reads, "STORE_SEQUENCE"));
+            assertEquals(2 * 3, countReads(reads, "FENCE"));
+            assertEquals(member(fixed, "writeRecords"), member(combined, "writeRecords"));
+            assertEquals(member(fixed, "writeBytes"), member(combined, "writeBytes"));
+            assertEquals(
+                    countReads(rejectedFixed, "STORE_SOURCE") + 4, countReads(planReads(rejected, c), "STORE_SOURCE"));
+            assertEquals(0, countReads(planReads(plans.get("control/root-bootstrap-with-initial"), c), "STORE_SOURCE"));
+            assertEquals(0, countReads(planReads(plans.get("source/same-system-position"), c), "STORE_SOURCE"));
+            if (migrated) {
+                assertEquals(2, countReads(planReads(plans.get("migration/A/2"), c), "STORE_SOURCE"));
+            }
+        }
+    }
+
+    private static Map<String, Object> plans(Object capabilities, String... families)
+            throws ReflectiveOperationException {
+        final var plans = new HashMap<String, Object>();
+        for (var name : families) {
+            final var family = TargetSourceOperationEnvelope.class.getDeclaredMethod(name, capabilities.getClass());
+            family.setAccessible(true);
+            for (var plan : (List<?>) family.invoke(null, capabilities)) {
+                plans.put((String) member(plan, "source"), plan);
+            }
+        }
+        return plans;
+    }
+
+    private static void assertFrontier(
+            Map<String, Object> plans, Object capabilities, String label, long sources, long sequences)
+            throws ReflectiveOperationException {
+        final var reads = planReads(plans.get(label), capabilities);
+        assertEquals(sources, countReads(reads, "STORE_SOURCE"), label);
+        assertEquals(sequences, countReads(reads, "STORE_SEQUENCE"), label);
+        assertEquals(4, countReads(reads, "TOTAL"), label);
     }
 
     private static long misses(Object reads, String name) throws ReflectiveOperationException {
@@ -189,7 +334,7 @@ class TargetSourceOperationEnvelopeTest {
             final boolean releasedHistory = path.startsWith("command/commit-existing-reservation-result/")
                     || path.startsWith("command/reservation-unchanged/");
             assertEquals(releasedHistory ? 2 : 0, countReads(reads, "HISTORY"), path);
-            assertEquals(releasedHistory ? 6 : 5, countReads(base, "AGGREGATE"), path);
+            assertEquals(releasedHistory ? 7 : 6, countReads(base, "AGGREGATE"), path);
             assertEquals(2, countReads(reads, "AGGREGATE") - countReads(base, "AGGREGATE"), path);
         }
     }
@@ -254,7 +399,8 @@ class TargetSourceOperationEnvelopeTest {
             assertEquals(6, countReads(reads, "MIGRATION_ORIGIN"), path);
             assertEquals(1, countReads(reads, "MIGRATION_PREFIX"), path);
             assertEquals(2, countReads(reads, "BINDING"), path);
-            assertEquals(5, countReads(reads, "AGGREGATE"), path);
+            // Even unchanged decisions return a MessageStore projection for final preservation.
+            assertEquals(6, countReads(reads, "AGGREGATE"), path);
         }
         final var unchanged = migrated.get("expiry/rejected-or-unchanged");
         assertEquals(1, countReads(unchanged, "PAYLOAD"));
@@ -330,13 +476,18 @@ class TargetSourceOperationEnvelopeTest {
     }
 
     private static Object planReads(Object plan, Object capabilities) throws ReflectiveOperationException {
+        return member(planCost(plan, capabilities), "reads");
+    }
+
+    private static Object planCost(Object plan, Object capabilities) throws ReflectiveOperationException {
         final var envelope = TargetSourceOperationEnvelope.class;
         final var costs = Class.forName(envelope.getName() + "$ReadCosts");
         final var constructor = costs.getDeclaredConstructor(long.class);
         constructor.setAccessible(true);
         final var planCost = envelope.getDeclaredMethod("planCost", plan.getClass(), capabilities.getClass(), costs);
         planCost.setAccessible(true);
-        return member(planCost.invoke(null, plan, capabilities, constructor.newInstance(0L)), "reads");
+        final long frame = Math.max(0, (long) member(capabilities, "sourceFrameBytes"));
+        return planCost.invoke(null, plan, capabilities, constructor.newInstance(frame));
     }
 
     private static long countReads(Object reads, String rowName) throws ReflectiveOperationException {

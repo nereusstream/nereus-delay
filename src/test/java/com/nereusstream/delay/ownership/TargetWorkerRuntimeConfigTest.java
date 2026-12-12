@@ -90,9 +90,15 @@ public class TargetWorkerRuntimeConfigTest {
 
     @Test
     void schedulerCannotAdmitAnEnvelopeItCanNeverServe() {
+        final var shortByOne = values();
+        final long required = Math.max(FIXED_SOURCE.fixedReadBytes(), FIXED_SOURCE.fixedWriteBytes());
+        shortByOne.put("target.sourceReadBytes", Long.toString(required - 1));
+        assertEquals(
+                "Source limits cannot serve the complete legal Native operation family",
+                assertThrows(IllegalArgumentException.class, () -> TargetWorkerRuntimeConfigLoader.load(shortByOne))
+                        .getMessage());
         for (String key : java.util.List.of(
                 "target.sourceReadRecords",
-                "target.sourceReadBytes",
                 "target.maximumAffectedCounters",
                 "target.maximumDomains",
                 "target.maximumSourceFrameBytes")) {
