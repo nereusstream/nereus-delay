@@ -22,6 +22,7 @@ import com.nereusstream.delay.protocol.ScheduleCommandBody;
 import com.nereusstream.delay.protocol.SourcePosition;
 import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.TargetMessageLocator;
+import com.nereusstream.delay.protocol.TargetMigrationRoot;
 import com.nereusstream.delay.protocol.TargetPayloadReference;
 import com.nereusstream.delay.protocol.TargetQueueState;
 import com.nereusstream.delay.protocol.TargetQuotaAccounting;
@@ -178,10 +179,22 @@ public final class TargetCommandStore {
     static final class ImportedCommit extends TargetQuotaStoreGate.ImportedWork {
         private ImportedCommit(
                 TargetStoreBackend.Reader reader,
-                com.nereusstream.delay.protocol.TargetMigrationRoot root,
+                TargetMigrationRoot root,
                 TargetQuotaIncarnation payer,
                 TargetQuotaMutation stamp) {
             super(reader, root.owner(), payer, stamp, TargetQuotaGrantGate.Operation.RESERVATION_COMMIT);
+            stamp.requireAfter(root.activatedAt());
+        }
+    }
+
+    /** Distinct from Message Cancel. No Message has been created for this reservation. */
+    static final class ImportedReservationCancel extends TargetQuotaStoreGate.ImportedWork {
+        private ImportedReservationCancel(
+                TargetStoreBackend.Reader reader,
+                TargetMigrationRoot root,
+                TargetQuotaIncarnation payer,
+                TargetQuotaMutation stamp) {
+            super(reader, root.owner(), payer, stamp, TargetQuotaGrantGate.Operation.CANCEL);
             stamp.requireAfter(root.activatedAt());
         }
     }
@@ -1002,23 +1015,8 @@ public final class TargetCommandStore {
                     reader.aggregate().mutation());
         }
         final var owner = descriptor(reader, payloadOwner.primaryIdentity());
-        final byte[] bindingKey =
-                TargetKeyCodec.scheduleBinding(reservation.locator().scheduleBindingDigest());
-        final var binding = TargetScheduleBinding.decodeForStore(
-                bindingKey,
-                payload(reader, ColumnFamily.ID, bindingKey, TargetScheduleBinding.VALUE_TYPE),
-                scope.shard());
-        reservation.requireBinding(binding);
-        final var migration = TargetMembershipStoreAuthority.requireImportedReservation(
-                reader, scope, lineage, reservation, binding, owner);
-        if (migration != null
-                && binding.schemaVersion() == 2
-                && payloadOwner.mutation().sequence() == owner.allocation().sequence()) {
-            owner.requireImportedPayloadOwner(payloadOwner, binding, migration.plan());
-        } else {
-            owner.requirePayloadOwner(payloadOwner);
-        }
-        payloadOwner.requireInitialBinding(binding);
+        final var verified = reservationBinding(reader, reservation, payloadOwner, owner);
+        final var binding = verified.binding();
         final var prepare = PrepareLargeScheduleBody.decode(binding.canonicalBody());
         final byte[] queueKey = TargetKeyCodec.state(binding.target());
         final var queue =
@@ -1039,12 +1037,8 @@ public final class TargetCommandStore {
             if (reader.get(ColumnFamily.ID, TargetKeyCodec.message(command.delayMessageId())) != null) {
                 throw new IllegalStateException("uncommitted reservation already owns a Message");
             }
-            if (migration != null
-                    && reservation.migrationOrigin().originalStatus() == PayloadReservationStatus.RESERVED
-                    && reservation
-                            .mutation()
-                            .equals(reservation.migrationOrigin().importedAt())) {
-                imported[0] = new ImportedCommit(reader, migration, owner, stamp);
+            if (verified.reservedImport() != null) {
+                imported[0] = new ImportedCommit(reader, verified.reservedImport(), owner, stamp);
             }
             if (effectiveStatus == PayloadReservationStatus.ABANDONED) {
                 return unchanged(rejected(StableCode.PAYLOAD_RESERVATION_CLOSED, source), owner);
@@ -1164,6 +1158,37 @@ public final class TargetCommandStore {
                 false);
     }
 
+    private record ReservationBinding(TargetScheduleBinding binding, TargetMigrationRoot reservedImport) {}
+
+    private ReservationBinding reservationBinding(
+            TargetStoreBackend.Reader reader,
+            TargetReservationRecord reservation,
+            TargetQuotaPayloadOwner payloadOwner,
+            TargetQuotaIncarnation owner) {
+        final byte[] bindingKey =
+                TargetKeyCodec.scheduleBinding(reservation.locator().scheduleBindingDigest());
+        final var binding = TargetScheduleBinding.decodeForStore(
+                bindingKey,
+                payload(reader, ColumnFamily.ID, bindingKey, TargetScheduleBinding.VALUE_TYPE),
+                scope.shard());
+        reservation.requireBinding(binding);
+        final var migration = TargetMembershipStoreAuthority.requireImportedReservation(
+                reader, scope, lineage, reservation, binding, owner);
+        if (migration != null
+                && binding.schemaVersion() == 2
+                && payloadOwner.mutation().sequence() == owner.allocation().sequence()) {
+            owner.requireImportedPayloadOwner(payloadOwner, binding, migration.plan());
+        } else {
+            owner.requirePayloadOwner(payloadOwner);
+        }
+        payloadOwner.requireInitialBinding(binding);
+        final boolean reserved = migration != null
+                && reservation.status() == PayloadReservationStatus.RESERVED
+                && reservation.migrationOrigin().originalStatus() == PayloadReservationStatus.RESERVED
+                && reservation.mutation().equals(reservation.migrationOrigin().importedAt());
+        return new ReservationBinding(binding, reserved ? migration : null);
+    }
+
     private Decision modifyReservation(
             TargetStoreBackend.Reader reader,
             PreparedCommand command,
@@ -1171,7 +1196,8 @@ public final class TargetCommandStore {
             byte[] payloadKey,
             byte[] payloadRaw,
             TargetQuotaMutation stamp,
-            TargetReservationControls.Authority controls) {
+            TargetReservationControls.Authority controls,
+            TargetQuotaStoreGate.ImportedWork[] imported) {
         final var source = stamp.source();
         final byte[] key = Bytes.concat(
                 new byte[] {TargetKeyCodec.RESERVATION_TAG, 1},
@@ -1200,22 +1226,31 @@ public final class TargetCommandStore {
                 scope.tenantScope());
         reservation.requireOwner(payloadOwner);
         final var owner = descriptor(reader, payloadOwner.primaryIdentity());
-        requirePayloadAttribution(reader, owner, payloadOwner);
         payloadOwner.mutation().requireAtOrBefore(reader.aggregate().mutation());
-        if ((precondition.expectedGeneration() != null && precondition.expectedGeneration() != 0)
+        final boolean conflict = (precondition.expectedGeneration() != null && precondition.expectedGeneration() != 0)
                 || (precondition.expectedStateVersion() != null
-                        && precondition.expectedStateVersion() != reservation.stateVersion())) {
+                        && precondition.expectedStateVersion() != reservation.stateVersion());
+        if (conflict && reservation.migrationOrigin() == null) {
+            requirePayloadAttribution(reader, owner, payloadOwner);
             return unchanged(applied(StableCode.VERSION_CONFLICT, source, null), owner);
         }
-        final var bindingKey =
-                TargetKeyCodec.scheduleBinding(reservation.locator().scheduleBindingDigest());
-        final var binding = TargetScheduleBinding.decodeForStore(
-                bindingKey,
-                payload(reader, ColumnFamily.ID, bindingKey, TargetScheduleBinding.VALUE_TYPE),
-                scope.shard());
-        reservation.requireBinding(binding);
-        TargetMembershipStoreAuthority.requireImportedReservation(reader, scope, lineage, reservation, binding);
-        payloadOwner.requireInitialBinding(binding);
+        final var verified = reservationBinding(reader, reservation, payloadOwner, owner);
+        final var binding = verified.binding();
+        final var cancel = command.type() == CommandType.CANCEL ? verified.reservedImport() : null;
+        if (reservation.status() == PayloadReservationStatus.RESERVED) {
+            final var index =
+                    payload(reader, ColumnFamily.TIMELINE, reservation.expiryKey(), TargetReservationRecord.VALUE_TYPE);
+            if (!Arrays.equals(index, reservation.canonicalBytes())) {
+                throw new IllegalStateException("reservation expiry projection differs");
+            }
+        }
+        if (conflict) {
+            // Pay only for this result. A version conflict precedes the external closure decision.
+            if (cancel != null) {
+                imported[0] = new ImportedReservationCancel(reader, cancel, owner, stamp);
+            }
+            return unchanged(applied(StableCode.VERSION_CONFLICT, source, null), owner);
+        }
         final var queueKey = TargetKeyCodec.state(binding.target());
         final var queue =
                 TargetQueueState.decode(payload(reader, ColumnFamily.META, queueKey, TargetQueueState.VALUE_TYPE));
@@ -1234,13 +1269,11 @@ public final class TargetCommandStore {
                     };
             return unchanged(applied(code, source, null), owner);
         }
-        final var index =
-                payload(reader, ColumnFamily.TIMELINE, reservation.expiryKey(), TargetReservationRecord.VALUE_TYPE);
-        if (!Arrays.equals(index, reservation.canonicalBytes())) {
-            throw new IllegalStateException("reservation expiry projection differs");
-        }
         final var effectiveStatus = TargetReservationControls.resolve(reader, reservation, binding, queue, controls)
                 .status();
+        if (cancel != null) {
+            imported[0] = new ImportedReservationCancel(reader, cancel, owner, stamp);
+        }
         if (effectiveStatus == PayloadReservationStatus.EXPIRED) {
             return unchanged(applied(StableCode.RESERVATION_EXPIRED, source, null), owner);
         }
@@ -1348,7 +1381,7 @@ public final class TargetCommandStore {
                     }
                 }
                 return modifyReservation(
-                        reader, command, precondition, payloadKey, payloadRaw, stamp, reservationControls);
+                        reader, command, precondition, payloadKey, payloadRaw, stamp, reservationControls, imported);
             }
             return unchanged(applied(StableCode.NOT_FOUND, source, null), root);
         }

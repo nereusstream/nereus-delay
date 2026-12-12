@@ -1116,7 +1116,7 @@ public final class TargetSourceOperationEnvelope {
         }
         final var ownerChoices = new Row[] {Row.PAYLOAD_V1, Row.PAYLOAD};
         for (var owner : ownerChoices) {
-            final var commitReads = new Reads()
+            final var reservationReads = new Reads()
                     // Beyond commandPrelude's root ID, both descriptors, reservation and owner check the frontier.
                     .add(Row.AGGREGATE, 4)
                     .add(Row.RESERVATION, 4)
@@ -1127,9 +1127,9 @@ public final class TargetSourceOperationEnvelope {
                     .add(Row.MESSAGE, 1, false)
                     .add(commandReservationControls());
             if (c.migration) {
-                // Commit shares the authenticated binding, payer and A with payload attribution.
+                // Reservation commands share the authenticated binding, payer and A with payload attribution.
                 // A RESERVED import also checks all four stored projections against their own origins.
-                commitReads
+                reservationReads
                         .add(importedBindingReads(true))
                         .add(Row.RESERVATION, 4)
                         .add(Row.MIGRATION_ORIGIN, 4);
@@ -1142,7 +1142,7 @@ public final class TargetSourceOperationEnvelope {
                     "command/commit-existing-reservation-result/" + owner,
                     List.of(),
                     new Reads()
-                            .add(commitReads)
+                            .add(reservationReads)
                             .add(Reads.either(
                                     new Reads(),
                                     new Reads().add(Row.MESSAGE, 1),
@@ -1165,7 +1165,7 @@ public final class TargetSourceOperationEnvelope {
                 if (strict) {
                     commandStrictEdits(commit, false, false);
                 }
-                final var pathReads = new Reads().add(commitReads);
+                final var pathReads = new Reads().add(reservationReads);
                 if (strict) {
                     commandFinish(
                             c,
@@ -1200,36 +1200,29 @@ public final class TargetSourceOperationEnvelope {
             }
             final var reservationCancel =
                     edits(replace(Row.RESERVATION, 2), delete(Row.RESERVATION, 2), replace(owner, 1));
-            final var reservationReads = new Reads()
-                    .add(Row.MESSAGE, 1, false)
-                    .add(owner, 1)
-                    .add(Row.RESERVATION, 4)
-                    .add(Row.DESCRIPTOR, 1)
-                    .add(Row.BINDING, 1)
-                    .add(Row.QUEUE, 1)
-                    .add(commandReservationControls());
-            if (c.migration) {
-                reservationReads.add(commandPayloadAttribution(c)).add(commandImportedReservation(c));
-            }
             commandFinish(
                     c,
                     plans,
                     "command/cancel-reservation/" + owner,
                     reservationCancel,
-                    reservationReads,
+                    new Reads().add(reservationReads),
                     2,
                     1,
                     slots,
                     false,
                     false);
+            // A RELEASED uncommitted owner needs its history. Even result-only decisions bill the Target.
             commandFinish(
                     c,
                     plans,
                     "command/reservation-unchanged/" + owner,
                     List.of(),
-                    reservationReads,
+                    new Reads()
+                            .add(reservationReads)
+                            .add(retirementPayloadReclaim(c))
+                            .add(Row.AGGREGATE, 1),
                     2,
-                    0,
+                    1,
                     1,
                     false,
                     false);
@@ -1506,13 +1499,6 @@ public final class TargetSourceOperationEnvelope {
                 .add(Row.BINDING, 1)
                 .add(commandImportedBinding(c, false))
                 .add(Row.MIGRATION, 1);
-    }
-
-    private static Reads commandImportedReservation(Capabilities c) {
-        return commandImportedBinding(c, true)
-                .add(Row.MIGRATION, 1)
-                .add(Row.RESERVATION, 4)
-                .add(Row.MIGRATION_ORIGIN, 4);
     }
 
     private static void commandStrictEdits(List<Edit> rows, boolean fresh, boolean claimed) {

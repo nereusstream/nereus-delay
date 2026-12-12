@@ -1954,6 +1954,13 @@ reservation 消息数/字节归零，字节转入 RETAINED_PAYLOAD_BYTES；对�
 同位置重放零写，新 Cancel 返回 ALREADY_ABANDONED；不能取消已 committed Message 的
 reservation 来绕过其已有 Message/attempt 义务。COMMITTED 缺 Message 为不一致而 fail closed。
 
+对已在 C 冻结并保持 RESERVED 到 A 的预约，首次新域 Cancel 由同一 Reader 复核原
+付款方及完整四份投影。初始费用及签证分别绑定原分配和原 Prepare 的实际凭据。
+版本冲突只支付真实结果和位置费用，不查外部关闭依据。版本匹配后仍须核实适用的
+队列与关闭历史。成功时还要删除 Target 本地预约索引并扣除其原 STATE 费用。
+各自结算沿用 §26，未命中、已终态和 Reschedule 不能借用该授权。对象保留期从
+实际 Cancel 的 Source 持久时间算起，未提交对象候选本身不证明已满足保留期或可删除。
+
 必要九项开发检查包含实际 Worker Prepare、双 ID/expiry、无 Message、reservation grant
 拒绝、同位置重放和 Cancel 后配额转移。生产认证、strict/损坏/溢出边界、Commit、签名
 receipt/query/upload、正式 expiry WorkClass/source writer、Floor/GC 与完整恢复矩阵仍待实现或

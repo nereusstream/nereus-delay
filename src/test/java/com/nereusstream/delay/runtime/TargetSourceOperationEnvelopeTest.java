@@ -88,20 +88,25 @@ class TargetSourceOperationEnvelopeTest {
                     historyReads(
                             plans.get("command/commit-existing-reservation-result/" + payload + "/no-sample"),
                             defaults));
+            final var unchanged = plans.get("command/reservation-unchanged/" + payload + "/no-sample");
+            assertEquals(2, historyReads(unchanged, defaults));
+            assertEquals(3, countReads(planReads(unchanged, defaults), "TOTAL"));
         }
         // The phase claim is local to the Commit edit. An unclassified payload edit retains its allowance.
         assertTrue(historyReads(plans.get("command/cancel/PAYLOAD/1/true/true/no-sample"), defaults) >= 2);
     }
 
     @Test
-    void importedCommitSharesTheBindingProofAcrossAllReservationProjections() throws ReflectiveOperationException {
+    void importedReservationCommandsShareTheBindingProofAcrossProjections() throws ReflectiveOperationException {
         final var ordinary = directReads("commandFamilies", false);
         final var migrated = directReads("commandFamilies", true);
         for (var path : List.of(
                 "command/commit/PAYLOAD/1/no-sample",
                 "command/commit/PAYLOAD_V1/1/retained-other-barrier/no-sample",
                 "command/commit-strict-rejected-after-reservation-projection/PAYLOAD/no-sample",
-                "command/commit-existing-reservation-result/PAYLOAD/no-sample")) {
+                "command/commit-existing-reservation-result/PAYLOAD/no-sample",
+                "command/cancel-reservation/PAYLOAD/no-sample",
+                "command/reservation-unchanged/PAYLOAD_V1/no-sample")) {
             final var reads = migrated.get(path);
             final var base = ordinary.get(path);
             assertEquals(25, records(reads) - records(base), path);
@@ -110,7 +115,9 @@ class TargetSourceOperationEnvelopeTest {
             assertEquals(2, countReads(reads, "BINDING"), path);
             assertEquals(10, countReads(reads, "MIGRATION_ORIGIN"), path);
             assertEquals(4, countReads(reads, "RESERVATION") - countReads(base, "RESERVATION"), path);
-            final boolean releasedHistory = path.startsWith("command/commit-existing-reservation-result/");
+            final boolean releasedHistory = path.startsWith("command/commit-existing-reservation-result/")
+                    || path.startsWith("command/reservation-unchanged/");
+            assertEquals(releasedHistory ? 2 : 0, countReads(reads, "HISTORY"), path);
             assertEquals(releasedHistory ? 6 : 5, countReads(base, "AGGREGATE"), path);
             assertEquals(2, countReads(reads, "AGGREGATE") - countReads(base, "AGGREGATE"), path);
         }
