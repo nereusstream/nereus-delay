@@ -26,6 +26,8 @@ import com.nereusstream.delay.ownership.OxiaOwnerLeaseStore;
 import com.nereusstream.delay.ownership.SourceReplayMutation;
 import com.nereusstream.delay.ownership.SourceReplayRecord;
 import com.nereusstream.delay.ownership.TargetSourceApplyRuntime;
+import com.nereusstream.delay.ownership.TargetSourceRecoveryInputs;
+import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CheckpointUploadIntent;
 import com.nereusstream.delay.protocol.CheckpointUploadState;
@@ -371,25 +373,117 @@ final class ManagedPulsarCheckpoint {
                         assertEquals(
                                 List.of(body.evidenceCursor()),
                                 installed.runtimeMetadata().evidenceCursors());
-                        final var opened = TargetStoreBootstrap.reopen(
+                        final var sequence = installed.latestSequenceNumber();
+                        final TargetStoreBackend.ReadAuthority reads =
+                                (m, s) -> leaseGuard(recovery.leases(), recovery.acquiring(), installed, false);
+                        final var writes = new TargetStoreBackend.WriteLimits(128, 4 << 20);
+                        final var missing = assertThrows(
+                                IllegalStateException.class,
+                                () -> TargetStoreBootstrap.reopen(
+                                        installed, prior.scope(), writes, budget(), reads, LEDGER));
+                        assertEquals("payload summary requires original signed Outcome history", missing.getMessage());
+                        final Runnable local = () -> {
+                            assertFalse(Thread.holdsLock(installed));
+                            current.run();
+                            if (permission.get() != settlement.authorization()) {
+                                throw new IllegalStateException("held SERVICE history withdrawn");
+                            }
+                        };
+                        final var held = CheckpointHistoryTestBridge.recoveryHistory(
                                 installed,
-                                prior.scope(),
-                                new TargetStoreBackend.WriteLimits(128, 4 << 20),
-                                budget(),
-                                (m, s) -> leaseGuard(recovery.leases(), recovery.acquiring(), installed, false),
-                                LEDGER,
-                                originals);
-                        final var after = opened.backend()
+                                recovery,
+                                identity(recovery.acquiring(), 0xc1),
+                                owner,
+                                deps,
+                                SEMANTIC,
+                                TargetProtocolStoreTestFixture::budget,
+                                local,
+                                () -> {
+                                    local.run();
+                                    requireCurrent(recovery.leases(), recovery.acquiring());
+                                    final var frozen = loadHistory(originals, deps);
+                                    requireCurrent(recovery.leases(), recovery.acquiring());
+                                    return frozen;
+                                });
+                        final var completeHistory = held.originals();
+                        final var incomplete = new TargetCheckpointOutcomeAuthority.Originals(
+                                completeHistory.admissions(),
+                                completeHistory.outcomes().stream()
+                                        .filter(input -> !at.equals(input.source()))
+                                        .toList(),
+                                completeHistory.maximumRecords(),
+                                completeHistory.maximumBytes(),
+                                completeHistory.admissionHistory(),
+                                completeHistory.admissionAuthority(),
+                                completeHistory.outcomeHistory(),
+                                completeHistory.outcomeAuthority());
+                        assertEquals(2, incomplete.outcomes().size());
+                        final var absent =
+                                new TargetStoreBootstrap.RecoveryHistory(at, cut, held.lineage(), incomplete, local);
+                        assertEquals(
+                                "Target Outcome closure needs finite bytes and every original input",
+                                assertThrows(
+                                                IllegalArgumentException.class,
+                                                () -> TargetStoreBootstrap.reopenForRecovery(
+                                                        installed,
+                                                        prior.scope(),
+                                                        writes,
+                                                        budget(),
+                                                        reads,
+                                                        LEDGER,
+                                                        absent))
+                                        .getMessage());
+                        final var opened = TargetStoreBootstrap.reopenForRecovery(
+                                installed, prior.scope(), writes, budget(), reads, LEDGER, held);
+                        final var slo = TargetStoreBootstrap.reopenForSloRecovery(
+                                installed, prior.scope(), writes, budget(), reads, LEDGER, 4 << 20, held);
+                        assertTrue(slo.generations().isEmpty());
+                        assertTrue(slo.writers().isEmpty());
+                        assertEquals(at, slo.cut().source());
+                        assertEquals(cut, slo.cut().sequence());
+                        final var wrong = new TargetStoreBootstrap.RecoveryHistory(
+                                at, cut - 1, held.lineage(), held.originals(), local);
+                        assertEquals(
+                                "recovery history changed its exact Source cut or lineage",
+                                assertThrows(
+                                                IllegalStateException.class,
+                                                () -> TargetStoreBootstrap.reopenForRecovery(
+                                                        installed,
+                                                        prior.scope(),
+                                                        writes,
+                                                        budget(),
+                                                        reads,
+                                                        LEDGER,
+                                                        wrong))
+                                        .getMessage());
+                        final var audited = TargetStoreBootstrap.reopenForRecovery(
+                                installed, prior.scope(), writes, budget(), reads, LEDGER, held);
+                        installed.withReadView(opened.view(), () -> null);
+                        installed.withReadView(slo.reopened().view(), () -> null);
+                        final var after = audited.backend()
                                 .guardedRead(
                                         budget(),
                                         reader -> reader.auditLedger(LEDGER, originals),
                                         (m, s) ->
                                                 leaseGuard(recovery.leases(), recovery.acquiring(), installed, false));
                         requireSame(deps, after);
-                        final var sequence = installed.latestSequenceNumber();
+                        assertEquals(sequence, installed.latestSequenceNumber());
                         // Repeat the same published download while its Pin and all physical data are still held.
                         // Withdraw only the historical SERVICE authorization for the signed resolution.
                         assertSame(settlement.authorization(), permission.getAndSet(null));
+                        assertEquals(
+                                "held SERVICE history withdrawn",
+                                assertThrows(
+                                                IllegalStateException.class,
+                                                () -> TargetStoreBootstrap.reopenForRecovery(
+                                                        installed,
+                                                        prior.scope(),
+                                                        writes,
+                                                        budget(),
+                                                        reads,
+                                                        LEDGER,
+                                                        held))
+                                        .getMessage());
                         requireDenied(directory.resolve("denied"), image, recovery, published.get(), download);
                         assertEquals(at, deniedAt.get());
                         assertEquals(sequence, installed.latestSequenceNumber());
@@ -410,6 +504,8 @@ final class ManagedPulsarCheckpoint {
                                 recovery.catalog().activeRecoveryPin().orElseThrow());
                         System.out.printf(
                                 "P1 checkpoint installed under new Store at K1 offset %d, "
+                                        + "bound recovery and empty SLO audit verified, retired Owner, wrong cut, "
+                                        + "short hold and missing settlement refused, "
                                         + "UNKNOWN, rejected and resolved first/POS retained, "
                                         + "second install without SERVICE history refused before ACTIVE%n",
                                 at.offset());
@@ -422,6 +518,57 @@ final class ManagedPulsarCheckpoint {
                         return downloaded;
                     });
         }
+    }
+
+    private static TargetSourceRecoveryInputs.OutcomeCut loadHistory(
+            TargetCheckpointOutcomeAuthority.Originals originals, TargetCheckpointDependencies deps) {
+        final var scope = deps.root().root().scope();
+        final var admitted = originals.admissions().getFirst();
+        final var first = deps.admissions().getFirst().first();
+        deps.requireSystemPosition(first);
+        originals.admissionHistory().requireOriginal(admitted, first);
+        final var authorization = originals
+                .admissionAuthority()
+                .resolve(
+                        scope,
+                        AuthorIdentity.decode(admitted.image().authorIdentity()),
+                        admitted.image(),
+                        admitted.source());
+        final var outcomes = new java.util.ArrayList<TargetSourceRecoveryInputs.OriginalOutcome>();
+        for (final var ref : deps.outcomeReferences()) {
+            final var input = originals.outcomes().stream()
+                    .filter(value -> value.source().equals(ref.source()))
+                    .findFirst()
+                    .orElseThrow();
+            ref.requireImage(input.image(), input.source());
+            deps.requireSystemPosition(ref.first());
+            originals.outcomeHistory().requireOriginal(input, ref.first());
+            final var applied =
+                    SystemMutationResult.decode(ref.first().typedPayload()).applyStatus() == ApplyStatus.APPLIED;
+            final var resolved = applied
+                    ? originals
+                            .outcomeAuthority()
+                            .resolve(
+                                    scope,
+                                    AuthorIdentity.decode(input.image().authorIdentity()),
+                                    input.image(),
+                                    input.source())
+                    : null;
+            assertEquals(((KafkaSourcePosition) input.source()).offset() == 7, resolved == null);
+            outcomes.add(new TargetSourceRecoveryInputs.OriginalOutcome(input, resolved));
+        }
+        assertEquals(3, outcomes.size());
+        // The controlled hold reserves one MiB for the local verifier snapshots and physical receipts.
+        long retained = (1L << 20) + admitted.canonicalBytes().length;
+        for (final var outcome : outcomes) {
+            retained += outcome.original().canonicalBytes().length;
+        }
+        return new TargetSourceRecoveryInputs.OutcomeCut(
+                deps.root().source(),
+                deps.root().mutationSequence(),
+                retained,
+                List.of(new TargetSourceRecoveryInputs.OriginalAdmission(admitted, authorization)),
+                outcomes);
     }
 
     private static void requireDenied(

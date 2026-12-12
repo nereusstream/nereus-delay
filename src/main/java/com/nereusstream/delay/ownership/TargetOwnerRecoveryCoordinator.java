@@ -60,6 +60,7 @@ public final class TargetOwnerRecoveryCoordinator {
     private SourceReplayEntry pendingEntry;
     private SourceApplyWorkClassExecutor.Submission pending;
     private TargetClaimTakeoverCoordinator claimTakeover;
+    private TargetRecoveryOutcomeHistory outcomeHistory;
     private com.nereusstream.delay.protocol.OwnerIdentity recoveryOwner;
     private com.nereusstream.delay.adapter.PulsarAttemptJournal recoveryJournal;
     private Runnable recoveryJournalProtection;
@@ -330,7 +331,8 @@ public final class TargetOwnerRecoveryCoordinator {
                 Objects.requireNonNull(auditBudgets.get(), "SLO recovery audit budget"),
                 sloRecoveryReads(afterTail),
                 ledgerLimits,
-                maximumRetainedBytes);
+                maximumRetainedBytes,
+                TargetRecoveryOutcomeHistory.forAudit(outcomeHistory, store, assignment, lease));
         requireLease(false);
         requireSloAuditPhase(afterTail);
         if (afterTail) {
@@ -969,6 +971,14 @@ public final class TargetOwnerRecoveryCoordinator {
             com.nereusstream.delay.protocol.OwnerIdentity owner,
             com.nereusstream.delay.adapter.PulsarAttemptJournal journal,
             Runnable journalProtection) {
+        configureClaimTakeover(owner, journal, journalProtection, null);
+    }
+
+    synchronized void configureClaimTakeover(
+            com.nereusstream.delay.protocol.OwnerIdentity owner,
+            com.nereusstream.delay.adapter.PulsarAttemptJournal journal,
+            Runnable journalProtection,
+            TargetRecoveryOutcomeHistory history) {
         if (turnNumber != 0 || claimTakeover != null || recoveryOwner != null) {
             throw new IllegalStateException("Claim takeover must be configured before recovery begins");
         }
@@ -980,6 +990,7 @@ public final class TargetOwnerRecoveryCoordinator {
                     "Claim takeover identity/Journal protection does not match current recovery");
         }
         recoveryOwner = owner;
+        outcomeHistory = history;
         recoveryJournal = journal;
         recoveryJournalProtection = journalProtection;
     }
@@ -1247,6 +1258,7 @@ public final class TargetOwnerRecoveryCoordinator {
                     protection,
                     recoveryJournal,
                     recoveryJournalProtection,
+                    outcomeHistory,
                     auditBudgets,
                     ledgerLimits,
                     limits,
@@ -1276,13 +1288,14 @@ public final class TargetOwnerRecoveryCoordinator {
     }
 
     private TargetStoreBootstrap.Reopened reopenAtCurrentCut() {
-        return TargetStoreBootstrap.reopen(
+        return TargetStoreBootstrap.reopenForRecovery(
                 store,
                 initial.root().scope(),
                 new TargetStoreBackend.WriteLimits(limits.records(), limits.bytes()),
                 Objects.requireNonNull(auditBudgets.get(), "recovery audit budget"),
                 (metadata, scope) -> heldGuard(),
-                ledgerLimits);
+                ledgerLimits,
+                TargetRecoveryOutcomeHistory.forAudit(outcomeHistory, store, assignment, lease));
     }
 
     private TargetStoreBackend.CommitGuard heldGuard() {

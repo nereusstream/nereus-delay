@@ -217,9 +217,69 @@ public final class TargetStoreBootstrap {
             final TargetStoreBackend.ReadAuthority reads,
             final TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,
             final TargetCheckpointOutcomeAuthority.Originals originals) {
-        return reopen0(store, scope, limits, budget, reads, ledgerLimits, 0, false, Objects.requireNonNull(originals))
+        return reopen0(
+                        store,
+                        scope,
+                        limits,
+                        budget,
+                        reads,
+                        ledgerLimits,
+                        0,
+                        false,
+                        Objects.requireNonNull(originals),
+                        null)
                 .reopened();
     }
+    /** Exact preloaded Source cut. This never substitutes for a fresh Native view or authentication. */
+    public record RecoveryHistory(
+            SourcePosition source,
+            long sequence,
+            byte[] lineage,
+            TargetCheckpointOutcomeAuthority.Originals originals,
+            Runnable localProtection) {
+        public RecoveryHistory {
+            Objects.requireNonNull(source);
+            lineage = lineage.clone();
+            Objects.requireNonNull(originals);
+            Objects.requireNonNull(localProtection);
+        }
+
+        @Override
+        public byte[] lineage() {
+            return lineage.clone();
+        }
+
+        private void requireCut(TargetCheckpointRootVerifier.RootProof proof) {
+            if (sequence != proof.mutationSequence()
+                    || !Arrays.equals(source.canonicalBytes(), proof.source().canonicalBytes())
+                    || !Arrays.equals(lineage, proof.root().recoveryLineage())) {
+                throw new IllegalStateException("recovery history changed its exact Source cut or lineage");
+            }
+        }
+    }
+
+    public static Reopened reopenForRecovery(
+            ShardStore store,
+            TargetQuotaScope scope,
+            TargetStoreBackend.WriteLimits limits,
+            BoundedReadBudget budget,
+            TargetStoreBackend.ReadAuthority reads,
+            TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,
+            RecoveryHistory history) {
+        return reopen0(
+                        store,
+                        scope,
+                        limits,
+                        budget,
+                        reads,
+                        ledgerLimits,
+                        0,
+                        false,
+                        history == null ? null : history.originals(),
+                        history)
+                .reopened();
+    }
+
     /** Retains this existing complete fold only while post-T startup authenticates its original raw archive inputs. */
     public static Reopened reopenForArchiveRecovery(
             final ShardStore store,
@@ -228,7 +288,7 @@ public final class TargetStoreBootstrap {
             final BoundedReadBudget budget,
             final TargetStoreBackend.ReadAuthority reads,
             final TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits) {
-        return reopen0(store, scope, limits, budget, reads, ledgerLimits, 0, true, null)
+        return reopen0(store, scope, limits, budget, reads, ledgerLimits, 0, true, null, null)
                 .reopened();
     }
 
@@ -252,10 +312,32 @@ public final class TargetStoreBootstrap {
             final TargetStoreBackend.ReadAuthority reads,
             final TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,
             final long maximumRetainedBytes) {
+        return reopenForSloRecovery(store, scope, limits, budget, reads, ledgerLimits, maximumRetainedBytes, null);
+    }
+
+    public static SloRecoveryAudit reopenForSloRecovery(
+            ShardStore store,
+            TargetQuotaScope scope,
+            TargetStoreBackend.WriteLimits limits,
+            BoundedReadBudget budget,
+            TargetStoreBackend.ReadAuthority reads,
+            TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,
+            long maximumRetainedBytes,
+            RecoveryHistory history) {
         if (maximumRetainedBytes <= 0 || maximumRetainedBytes == Long.MAX_VALUE) {
             throw new IllegalArgumentException("SLO recovery facts require an independent finite retained-byte bound");
         }
-        return reopen0(store, scope, limits, budget, reads, ledgerLimits, maximumRetainedBytes)
+        return reopen0(
+                        store,
+                        scope,
+                        limits,
+                        budget,
+                        reads,
+                        ledgerLimits,
+                        maximumRetainedBytes,
+                        false,
+                        history == null ? null : history.originals(),
+                        history)
                 .slo();
     }
 
@@ -267,7 +349,7 @@ public final class TargetStoreBootstrap {
             final TargetStoreBackend.ReadAuthority reads,
             final TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,
             final long maximumRetainedBytes) {
-        return reopen0(store, scope, limits, budget, reads, ledgerLimits, maximumRetainedBytes, false, null);
+        return reopen0(store, scope, limits, budget, reads, ledgerLimits, maximumRetainedBytes, false, null, null);
     }
 
     private static ReopenResult reopen0(
@@ -279,7 +361,8 @@ public final class TargetStoreBootstrap {
             final TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,
             final long maximumRetainedBytes,
             final boolean retainArchiveDependencies,
-            final TargetCheckpointOutcomeAuthority.Originals originals) {
+            final TargetCheckpointOutcomeAuthority.Originals originals,
+            final RecoveryHistory history) {
         Objects.requireNonNull(store, "store");
         Objects.requireNonNull(scope, "scope");
         Objects.requireNonNull(limits, "limits");
@@ -354,6 +437,9 @@ public final class TargetStoreBootstrap {
                 bookkeeping.mutation().requireAtOrBefore(aggregate.mutation());
                 final var proof = new TargetCheckpointRootVerifier.RootProof(
                         store.metadata(), source, sequence, persistedRoot, bookkeeping, aggregate);
+                if (history != null) {
+                    history.requireCut(proof);
+                }
                 final var dependencies = TargetCheckpointRootVerifier.auditLiveStoreDependencies(
                         store, proof, ledgerLimits, budget, originals);
                 return new ReopenFacts(
@@ -362,9 +448,12 @@ public final class TargetStoreBootstrap {
                         maximumRetainedBytes == 0 ? null : sloFacts(proof, dependencies, maximumRetainedBytes));
             });
             if (originals != null) {
-                originals.authenticate(plan.value().dependencies(), budget, guard::requireCurrent);
+                originals.authenticate(
+                        plan.value().dependencies(),
+                        budget,
+                        history == null ? guard::requireCurrent : history.localProtection());
             }
-            return store.withReadView(plan.view(), () -> {
+            final var result = store.withReadView(plan.view(), () -> {
                 guard.requireCurrent();
                 if (originals != null && !budget.beforeTimedWork()) {
                     throw budget.incomplete();
@@ -378,6 +467,18 @@ public final class TargetStoreBootstrap {
                         retainArchiveDependencies ? plan.value().dependencies() : null);
                 final var facts = plan.value().slo();
                 return new ReopenResult(reopened, facts == null ? null : new SloRecoveryAudit(reopened, facts));
+            });
+            if (history == null) {
+                return result;
+            }
+            // Keep even the held local verifier outside the Native monitor. Check the original view
+            // again after it returns, without acquiring a new read window or looking up another Owner.
+            history.localProtection().run();
+            return store.withReadView(plan.view(), () -> {
+                if (!budget.beforeTimedWork()) {
+                    throw budget.incomplete();
+                }
+                return result;
             });
         }
     }

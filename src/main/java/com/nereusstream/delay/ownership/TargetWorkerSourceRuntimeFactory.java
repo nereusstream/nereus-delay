@@ -617,6 +617,7 @@ public final class TargetWorkerSourceRuntimeFactory {
                 ownerClock,
                 nanos,
                 null,
+                null,
                 null);
     }
 
@@ -666,10 +667,11 @@ public final class TargetWorkerSourceRuntimeFactory {
                 ownerClock,
                 nanos,
                 Objects.requireNonNull(catalog),
-                Objects.requireNonNull(pin));
+                Objects.requireNonNull(pin),
+                null);
     }
 
-    private static Recovery reopenInternal(
+    static Recovery reopenInternal(
             TargetWorkerOxiaRuntime oxia,
             TargetWorkerRuntimeConfig config,
             WorkClassExecutionRegistry classes,
@@ -690,7 +692,11 @@ public final class TargetWorkerSourceRuntimeFactory {
             LongSupplier ownerClock,
             LongSupplier nanos,
             com.nereusstream.delay.store.RecoveryCatalogAuthority catalog,
-            com.nereusstream.delay.protocol.RecoveryPin pin) {
+            com.nereusstream.delay.protocol.RecoveryPin pin,
+            TargetRecoveryOutcomeHistory history) {
+        if ((catalog == null) != (pin == null)) {
+            throw new IllegalArgumentException("installed recovery requires its original Catalog and Pin");
+        }
         requireResolvedScopeResources(content);
         config.requireRuntime(classes, resources);
         var assignment = accept(oxia, tenant, publication, workerId);
@@ -704,14 +710,15 @@ public final class TargetWorkerSourceRuntimeFactory {
         try {
             var guardedReads = startupReads(
                     oxia, tenant, publication, workerId, store, assignment, lease, content.reads(), ownerClock);
-            var reopened = TargetStoreBootstrap.reopen(
+            var reopened = TargetStoreBootstrap.reopenForRecovery(
                     store,
                     scope,
                     new TargetStoreBackend.WriteLimits(
                             config.source().records(), config.source().bytes()),
                     config.checkpoint().newReadBudget(nanos),
                     guardedReads,
-                    config.checkpoint().ledger());
+                    config.checkpoint().ledger(),
+                    TargetRecoveryOutcomeHistory.forAudit(history, store, assignment, lease));
             bindOperationEnvelope(reopened.backend(), store, config, classes, resources, content);
             preparation.bindSourcePlanInputs(content.sourcePlanInputs());
             final var turn = new ReplayTurnBudget(
@@ -752,7 +759,7 @@ public final class TargetWorkerSourceRuntimeFactory {
                             () -> config.checkpoint().newReadBudget(nanos),
                             config.checkpoint().ledger());
             recovery.configureAuthorityPreparation(preparation, evidenceCatalog(content, catalog, resources, oxia));
-            recovery.configureClaimTakeover(identity, journal, journalProtection);
+            recovery.configureClaimTakeover(identity, journal, journalProtection, history);
             return new Recovery(
                     oxia, config, classes, resources, store, assignment, tenant, publication, workerId, recovery);
         } catch (RuntimeException | Error failure) {

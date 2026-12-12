@@ -2,7 +2,13 @@ package com.nereusstream.delay.ownership;
 
 import com.nereusstream.delay.adapter.PulsarAttemptJournal;
 import com.nereusstream.delay.protocol.OwnerIdentity;
+import com.nereusstream.delay.protocol.SourcePosition;
+import com.nereusstream.delay.runtime.TargetPublishAdmissionVerifier;
+import com.nereusstream.delay.runtime.TargetPublishOutcomeVerifier;
 import com.nereusstream.delay.runtime.TargetStoreBootstrap;
+import com.nereusstream.delay.store.TargetCheckpointDependencies.AdmissionImage;
+import com.nereusstream.delay.store.TargetCheckpointDependencies.OutcomeImage;
+import java.util.List;
 
 /** One deployment-owned immutable recovery hold for one exact startup Owner, not an apply/runtime authority. */
 public interface TargetSourceRecoveryInputs extends AutoCloseable {
@@ -58,6 +64,52 @@ public interface TargetSourceRecoveryInputs extends AutoCloseable {
     default TargetRecoveryFenceWriter fenceWriter() {
         return null;
     }
+
+    /**
+     * Optional original Source/Journal protection, retained and closed with this exact Owner's hold.
+     * Return the same instance throughout. Its entire reservation is included in retainedBytes().
+     */
+    default OutcomeHistory outcomeHistory() {
+        return null;
+    }
+
+    interface OutcomeHistory {
+        /** Combined charge across opening, barrier and replay tail, including authority material and partial I/O. */
+        long reservedBytes();
+
+        /**
+         * Only on the original opening and paused barrier/tail I/O flights. Fetch the complete
+         * protected history for this cut and resolve original issuer, time, credential and physical
+         * evidence before returning. All nested verifier inputs must be retained local snapshots.
+         * Guard and bound actual reads before allocation. Keep cleanup with the owning input.
+         */
+        OutcomeCut load(HistoryRequest request, Runnable guard);
+    }
+
+    /** Remaining acquisition window after the fixed Root reads. The returned frames are charged once. */
+    record HistoryRequest(
+            SourcePosition source,
+            long sequence,
+            long remainingBytes,
+            long remainingReadRecords,
+            long remainingReadBytes,
+            int maximumFrameBytes,
+            TargetCheckpointAdmissionInputs.Limits admissions,
+            TargetCheckpointOutcomeInputs.Limits outcomes,
+            com.nereusstream.delay.store.TargetCheckpointSemanticSnapshot.Limits semantics) {}
+
+    record OriginalAdmission(AdmissionImage original, TargetPublishAdmissionVerifier.Authorization authority) {}
+
+    /** A rejected first retains its original frame without an issuer grant. */
+    record OriginalOutcome(OutcomeImage original, TargetPublishOutcomeVerifier.Authorization authority) {}
+
+    /** Frozen by the opening before use. The charge includes all material retained for this cut. */
+    record OutcomeCut(
+            SourcePosition source,
+            long sequence,
+            long retainedBytes,
+            List<OriginalAdmission> admissions,
+            List<OriginalOutcome> outcomes) {}
 
     long retainedBytes();
     /**

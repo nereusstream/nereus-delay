@@ -30,6 +30,7 @@ final class TargetClaimTakeoverCoordinator {
     private final Runnable protection;
     private final PulsarAttemptJournal journal;
     private final Runnable journalProtection;
+    private final TargetRecoveryOutcomeHistory outcomeHistory;
     private final Supplier<BoundedReadBudget> reads;
     private final TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits;
     private final TargetSourceApplyRuntime.Limits limits;
@@ -51,6 +52,7 @@ final class TargetClaimTakeoverCoordinator {
             Runnable protection,
             PulsarAttemptJournal journal,
             Runnable journalProtection,
+            TargetRecoveryOutcomeHistory outcomeHistory,
             Supplier<BoundedReadBudget> reads,
             TargetCheckpointRootVerifier.LedgerAuditLimits ledgerLimits,
             TargetSourceApplyRuntime.Limits limits,
@@ -65,6 +67,7 @@ final class TargetClaimTakeoverCoordinator {
         this.protection = Objects.requireNonNull(protection, "Source/fencing/lineage protection");
         this.journal = journal;
         this.journalProtection = journalProtection;
+        this.outcomeHistory = outcomeHistory;
         this.reads = Objects.requireNonNull(reads, "reads");
         this.ledgerLimits = Objects.requireNonNull(ledgerLimits, "ledgerLimits");
         this.limits = Objects.requireNonNull(limits, "limits");
@@ -100,13 +103,14 @@ final class TargetClaimTakeoverCoordinator {
                     }
                     completed = after == null
                             ? store.withReadView(initial.view(), () -> initial)
-                            : TargetStoreBootstrap.reopen(
+                            : TargetStoreBootstrap.reopenForRecovery(
                                     store,
                                     initial.root().scope(),
                                     new TargetStoreBackend.WriteLimits(limits.records(), limits.bytes()),
                                     readBudget(),
                                     (metadata, scope) -> heldGuard(),
-                                    ledgerLimits);
+                                    ledgerLimits,
+                                    TargetRecoveryOutcomeHistory.forAudit(outcomeHistory, store, assignment, lease));
                     requireExternal();
                     return true;
                 }

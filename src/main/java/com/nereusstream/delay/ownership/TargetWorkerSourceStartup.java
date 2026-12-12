@@ -33,6 +33,7 @@ public final class TargetWorkerSourceStartup {
         private final SourceAssignment assignment;
         private final OwnerLease owner;
         private final com.nereusstream.delay.protocol.SourcePosition cut;
+        private final long sequence;
 
         private FrameOpening(
                 TargetWorkerSourceStartup startup,
@@ -41,7 +42,8 @@ public final class TargetWorkerSourceStartup {
                 byte[] lineage,
                 SourceAssignment assignment,
                 OwnerLease owner,
-                com.nereusstream.delay.protocol.SourcePosition cut) {
+                com.nereusstream.delay.protocol.SourcePosition cut,
+                long sequence) {
             this.startup = startup;
             this.store = store;
             this.scope = scope;
@@ -49,6 +51,7 @@ public final class TargetWorkerSourceStartup {
             this.assignment = assignment;
             this.owner = owner;
             this.cut = cut;
+            this.sequence = sequence;
         }
 
         public SourceAssignment assignment() {
@@ -75,7 +78,11 @@ public final class TargetWorkerSourceStartup {
         public void requireLocalCurrent() {
             final var reserved = startup.sourcePlanReservation;
             final var sourceOwner = reserved == null ? null : reserved.localOwnerLease();
-            final var current = sourceOwner == null ? startup.lease : sourceOwner;
+            requireLocalBinding(sourceOwner == null ? startup.lease : sourceOwner);
+        }
+
+        // The original history hold outlives the replay reader and cannot grant frame access.
+        private void requireLocalBinding(OwnerLease current) {
             final var accepted = startup.assignment;
             if (startup.stopping
                     || startup.firstFailure != null
@@ -469,12 +476,16 @@ public final class TargetWorkerSourceStartup {
                         synchronized (this) {
                             opening.original = value;
                             opening.retainedBytes = value.retainedBytes();
+                            opening.history = value.outcomeHistory();
                         }
                         guard.run();
                         opening.requireValue();
                         guard.run();
                         scopeContent();
-                        captureSourceFrames();
+                        final var budget = graph.config().checkpoint().newReadBudget(nanos);
+                        final var frame = frameOpening(budget);
+                        final var frames = captureSourceFrames(frame);
+                        opening.loadHistory(frame, frames, budget, guard);
                         guard.run();
                         return value;
                     },
@@ -497,6 +508,8 @@ public final class TargetWorkerSourceStartup {
         private long retainedBytes;
         private OwnedCheckpointIo<TargetSourceRecoveryInputs> io;
         private TargetSourceRecoveryInputs original;
+        private TargetSourceRecoveryInputs.OutcomeHistory history;
+        private TargetRecoveryOutcomeHistory boundHistory;
         private boolean closed;
         private TargetSourceRecoveryInputs.JournalWriter writer;
         private JournalHandoff handoff;
@@ -518,6 +531,44 @@ public final class TargetWorkerSourceStartup {
             this.maximumBytes = maximumBytes;
             this.allocationBytes = allocationBytes;
             this.assignment = assignment;
+        }
+
+        private void loadHistory(
+                FrameOpening frame,
+                TargetWorkerSourceRuntimeFactory.SourceFrameContract frames,
+                com.nereusstream.delay.store.BoundedReadBudget budget,
+                Runnable guard) {
+            if (history == null) {
+                return;
+            }
+            final var config = startup.graph.config().checkpoint();
+            final var bound = new TargetRecoveryOutcomeHistory(
+                    frame.store,
+                    assignment,
+                    frame.owner,
+                    owner,
+                    frame.lineage,
+                    history,
+                    retainedBytes,
+                    (int) Math.min(original.maximumFrameBytes(), frames.maximumFrameBytes()),
+                    config.admissions(),
+                    config.outcomes(),
+                    config.semantics(),
+                    () -> {
+                        frame.requireLocalBinding(startup.lease);
+                        if (original.outcomeHistory() != history || original.retainedBytes() != retainedBytes) {
+                            throw new IllegalStateException("outcome history changed its original recovery hold");
+                        }
+                        original.requireSourceCurrent();
+                        if (original.journal() != null) {
+                            original.requireJournalCurrent();
+                        }
+                    });
+            bound.load(frame.cut(), frame.sequence, budget, guard);
+            synchronized (startup) {
+                requireValue();
+                boundHistory = bound;
+            }
         }
 
         public Optional<TargetSourceRecoveryInputs> ready() {
@@ -746,6 +797,7 @@ public final class TargetWorkerSourceStartup {
                         || value.maximumFrameBytes() > startup.graph.config().maximumSourceFrameBytes()
                         || value.retainedBytes() < 0
                         || value.retainedBytes() != retainedBytes
+                        || value.outcomeHistory() != history
                         || retainedBytes > allocationBytes
                         || value.journal() != null
                                 && (value.journalBackend() == null
@@ -755,6 +807,9 @@ public final class TargetWorkerSourceStartup {
                                         || writer.backend() != value.journalBackend())
                         || value.journal() == null && (writer != null || value.journalWriter() != null)) {
                     throw new IllegalStateException("provider changed its actual Owner/credential/frame/hold bound");
+                }
+                if (boundHistory != null) {
+                    boundHistory.requireHeld(history);
                 }
                 if (writer != null) {
                     writer.requireBinding(this);
@@ -789,7 +844,7 @@ public final class TargetWorkerSourceStartup {
                 long bytes = 0;
                 for (var input : startup.recoveryInputs) {
                     if (input.original != null) {
-                        if (input != this && input.original == value) {
+                        if (input != this && (input.original == value || history != null && input.history == history)) {
                             throw new IllegalStateException("Owner input hold was rebound");
                         }
                         bytes = Math.addExact(bytes, input.retainedBytes);
@@ -902,6 +957,24 @@ public final class TargetWorkerSourceStartup {
             startup.requireSloRecoveryByteBound();
         }
 
+        // The barrier can already be ahead of the opened image. A later captured tail can then
+        // advance the Store again. Read the actual paused frontier on each existing I/O flight.
+        private void refreshHistory(Runnable guard) {
+            if (input == null || input.boundHistory == null) {
+                return;
+            }
+            guard.run();
+            final var budget = startup.graph.config().checkpoint().newReadBudget(startup.nanos);
+            final var frame = startup.frameOpening(budget);
+            final var previous = TargetRecoveryOutcomeHistory.forAudit(
+                    input.boundHistory, frame.store, frame.assignment, frame.owner);
+            if (!Arrays.equals(previous.lineage(), frame.lineage)) {
+                throw new IllegalStateException("paused recovery changed the history lineage");
+            }
+            input.boundHistory.load(frame.cut(), frame.sequence, budget, guard);
+            guard.run();
+        }
+
         private void prepare() {
             synchronized (startup) {
                 requireCurrent();
@@ -925,6 +998,7 @@ public final class TargetWorkerSourceStartup {
                                         reserveFenceBytes();
                                     }
                                 }
+                                refreshHistory(guard);
                                 final var audit =
                                         coordinator.captureSloRecoveryAudit(startup.remainingSloRecoveryBytes(), false);
                                 synchronized (startup) {
@@ -1035,6 +1109,7 @@ public final class TargetWorkerSourceStartup {
                 completion = OwnedCheckpointIo.submit(
                         guard -> {
                             guard.run();
+                            refreshHistory(guard);
                             final var audit =
                                     coordinator.captureSloRecoveryAudit(startup.remainingSloRecoveryBytes(), true);
                             synchronized (startup) {
@@ -1642,7 +1717,7 @@ public final class TargetWorkerSourceStartup {
                 content.reads(),
                 owner.clock());
         final long sequence = store.latestSequenceNumber();
-        TargetStoreBootstrap.reopen(
+        TargetStoreBootstrap.reopenForRecovery(
                 store,
                 scope,
                 new TargetStoreBackend.WriteLimits(
@@ -1650,7 +1725,8 @@ public final class TargetWorkerSourceStartup {
                         graph.config().source().bytes()),
                 graph.config().checkpoint().newReadBudget(nanos),
                 reads,
-                graph.config().checkpoint().ledger());
+                graph.config().checkpoint().ledger(),
+                TargetRecoveryOutcomeHistory.forAudit(recoveryHistory(), store, assignment, lease));
         final var cut = Objects.requireNonNull(store.appliedShardLogPosition());
         if (!assignment.activationBarrier().reachedBy(cut)) {
             return Optional.empty();
@@ -2274,6 +2350,10 @@ public final class TargetWorkerSourceStartup {
 
     /** Actual fixed Root points under the original Source read authority, on its existing I/O flight. */
     public FrameOpening frameOpening() {
+        return frameOpening(graph.config().checkpoint().newReadBudget(nanos));
+    }
+
+    private FrameOpening frameOpening(com.nereusstream.delay.store.BoundedReadBudget budget) {
         final ShardStore actual;
         final SourceAssignment accepted;
         final OwnerLease ownerLease;
@@ -2283,7 +2363,6 @@ public final class TargetWorkerSourceStartup {
             ownerLease = Objects.requireNonNull(lease);
         }
         requireCurrent();
-        final var budget = graph.config().checkpoint().newReadBudget(nanos);
         try (final var guard = content.reads().acquire(actual.metadata(), scope)) {
             final var captured = actual.readWithBudget(budget, () -> {
                         guard.requireCurrent();
@@ -2340,7 +2419,8 @@ public final class TargetWorkerSourceStartup {
                                 root.recoveryLineage(),
                                 accepted,
                                 ownerLease,
-                                Objects.requireNonNull(actual.appliedShardLogPosition()));
+                                Objects.requireNonNull(actual.appliedShardLogPosition()),
+                                aggregate.mutation().sequence());
                     })
                     .value();
             requireCurrent();
@@ -2349,29 +2429,41 @@ public final class TargetWorkerSourceStartup {
         }
     }
 
+    private synchronized RecoveryInputsOpening assignedRecoveryOpening() {
+        return recoveryInputs.stream()
+                .filter(value -> value.original != null
+                        && value.assignment.sameIdentity(assignment)
+                        && lease.matchesTargetPublishOwner(value.owner))
+                .findFirst()
+                .orElse(null);
+    }
+
+    // The first reader audit precedes startRecovery. During P1 handoff currentRecoveryInputs can
+    // still refer to the previous Owner, whose hold is retained solely for its own cleanup.
+    private synchronized TargetRecoveryOutcomeHistory recoveryHistory() {
+        if (recoveryInputs.isEmpty()) {
+            return null;
+        }
+        final var input = assignedRecoveryOpening();
+        if (input == null || input.ready().isEmpty() || input.history != null && input.boundHistory == null) {
+            throw new IllegalStateException("recovery audit lacks this Owner's completed original input opening");
+        }
+        return input.boundHistory;
+    }
+
     TargetWorkerSourceRuntimeFactory.SourceFrameContract captureSourceFrames() {
-        final var opening = frameOpening();
+        return captureSourceFrames(frameOpening());
+    }
+
+    private TargetWorkerSourceRuntimeFactory.SourceFrameContract captureSourceFrames(FrameOpening opening) {
         final var retained = sourceFrames;
         if (retained != null) {
             retained.requireOpening(opening);
             return retained;
         }
         TargetWorkerSourceRuntimeFactory.SourceFrameContract actual = null;
-        final RecoveryInputsOpening input;
-        synchronized (this) {
-            input = recoveryInputs.stream()
-                    .filter(value -> value.original != null
-                            && value.assignment.sameIdentity(assignment)
-                            && value.owner.ownerEpoch() == lease.ownerEpoch()
-                            && Arrays.equals(value.owner.leaseFencingDigest(), lease.leaseToken()))
-                    .findFirst()
-                    .orElse(null);
-        }
-        if (input != null
-                && input.original != null
-                && input.assignment.sameIdentity(assignment)
-                && input.owner.ownerEpoch() == lease.ownerEpoch()
-                && Arrays.equals(input.owner.leaseFencingDigest(), lease.leaseToken())) {
+        final var input = assignedRecoveryOpening();
+        if (input != null) {
             try {
                 actual = input.original.sourceFrames();
             } catch (TargetSourceAuthorityPreparation.InputUnavailable missing) {
@@ -3040,13 +3132,14 @@ public final class TargetWorkerSourceStartup {
                         config.checkpoint().newReadBudget(nanos),
                         reads,
                         config.checkpoint().ledger())
-                : com.nereusstream.delay.runtime.TargetStoreBootstrap.reopen(
+                : TargetStoreBootstrap.reopenForRecovery(
                         store,
                         scope,
                         writes,
                         config.checkpoint().newReadBudget(nanos),
                         reads,
-                        config.checkpoint().ledger());
+                        config.checkpoint().ledger(),
+                        TargetRecoveryOutcomeHistory.forAudit(recoveryHistory(), store, assignment, lease));
         requireRecoveryReaderCurrent();
         return audited;
     }
@@ -3579,49 +3672,29 @@ public final class TargetWorkerSourceStartup {
             source.replayCursor().requireGuarded();
             final var sourceContent = scopeContent();
             captureSourceFrames();
-            recovery = checkpointCatalog == null
-                    ? TargetWorkerSourceRuntimeFactory.reopen(
-                            graph.oxia(),
-                            graph.config(),
-                            graph.classes(),
-                            graph.resources(),
-                            store,
-                            scope,
-                            owner.tenant(),
-                            publication,
-                            owner.workerId(),
-                            lease,
-                            source.replayCursor(),
-                            source.successorAfter(store.appliedShardLogPosition()),
-                            sourceContent,
-                            identity,
-                            journal,
-                            sourceProtection,
-                            journalProtection,
-                            owner.clock(),
-                            nanos)
-                    : TargetWorkerSourceRuntimeFactory.recoverInstalled(
-                            graph.oxia(),
-                            graph.config(),
-                            graph.classes(),
-                            graph.resources(),
-                            store,
-                            scope,
-                            owner.tenant(),
-                            publication,
-                            owner.workerId(),
-                            lease,
-                            source.replayCursor(),
-                            source.successorAfter(store.appliedShardLogPosition()),
-                            sourceContent,
-                            identity,
-                            journal,
-                            sourceProtection,
-                            journalProtection,
-                            owner.clock(),
-                            nanos,
-                            checkpointCatalog,
-                            checkpointPin);
+            recovery = TargetWorkerSourceRuntimeFactory.reopenInternal(
+                    graph.oxia(),
+                    graph.config(),
+                    graph.classes(),
+                    graph.resources(),
+                    store,
+                    scope,
+                    owner.tenant(),
+                    publication,
+                    owner.workerId(),
+                    lease,
+                    source.replayCursor(),
+                    source.successorAfter(store.appliedShardLogPosition()),
+                    sourceContent,
+                    identity,
+                    journal,
+                    sourceProtection,
+                    journalProtection,
+                    owner.clock(),
+                    nanos,
+                    checkpointCatalog,
+                    checkpointPin,
+                    recoveryHistory());
             if (localInput != null) {
                 recovery.coordinator().configureLocalRecoveryProtection(source, localInput);
             }

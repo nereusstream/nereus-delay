@@ -191,6 +191,15 @@ public final class TargetSloSourceRecoveryInputs implements TargetSourceRecovery
     }
 
     @Override
+    public OutcomeHistory outcomeHistory() {
+        final var history = original.outcomeHistory();
+        if (history != null && history.reservedBytes() > originalBytes) {
+            throw new IllegalStateException("outcome history cannot spend the SLO authority or Fence reservation");
+        }
+        return history;
+    }
+
+    @Override
     public PulsarAttemptJournal journal() {
         return original.journal();
     }

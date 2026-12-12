@@ -5,10 +5,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
+import com.nereusstream.delay.protocol.OwnerIdentity;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.runtime.TargetPublishRecoveryDiscovery;
+import com.nereusstream.delay.runtime.TargetStoreBootstrap;
 import com.nereusstream.delay.store.BoundedReadBudget;
 import com.nereusstream.delay.store.ShardStore;
+import com.nereusstream.delay.store.TargetCheckpointCandidateTestBridge;
 import com.nereusstream.delay.store.TargetCheckpointDependencies;
 import com.nereusstream.delay.store.TargetCheckpointDependencies.AdmissionImage;
 import com.nereusstream.delay.store.TargetCheckpointDependencies.ControlImage;
@@ -29,6 +32,156 @@ import java.util.function.Supplier;
 /** The actual Source component under the acquired lease. No Worker, frame reservation or publication capability. */
 public final class CheckpointHistoryTestBridge {
     private CheckpointHistoryTestBridge() {}
+
+    public static TargetStoreBootstrap.RecoveryHistory recoveryHistory(
+            ShardStore store,
+            TargetCheckpointCandidateTestBridge.PublishedRecovery recovery,
+            OwnerIdentity identity,
+            OwnerLease retired,
+            TargetCheckpointDependencies dependencies,
+            TargetCheckpointSemanticSnapshot.Limits semantics,
+            Supplier<BoundedReadBudget> budgets,
+            Runnable current,
+            Supplier<TargetSourceRecoveryInputs.OutcomeCut> originals) {
+        final var proof = dependencies.root();
+        final var lease = recovery.acquiring();
+        final var assignment = recovery.assignment();
+        final long reserved = 4L << 20;
+        final var supplied = new java.util.concurrent.atomic.AtomicReference<TargetSourceRecoveryInputs.OutcomeCut>();
+        final var history = new TargetSourceRecoveryInputs.OutcomeHistory() {
+            public long reservedBytes() {
+                return reserved;
+            }
+
+            public TargetSourceRecoveryInputs.OutcomeCut load(
+                    TargetSourceRecoveryInputs.HistoryRequest request, Runnable guard) {
+                assertFalse(Thread.holdsLock(store));
+                guard.run();
+                assertEquals(proof.source(), request.source());
+                assertEquals(proof.mutationSequence(), request.sequence());
+                assertEquals(reserved, request.remainingBytes());
+                assertTrue(request.remainingReadRecords() >= 4);
+                assertTrue(request.remainingReadBytes() >= request.maximumFrameBytes());
+                final var cut = originals.get();
+                assertTrue(supplied.compareAndSet(null, cut));
+                guard.run();
+                return cut;
+            }
+        };
+        final var admissions = new TargetCheckpointAdmissionInputs.Limits(1, semantics.maximumAdmissionFrameBytes());
+        final var outcomes = new TargetCheckpointOutcomeInputs.Limits(3, semantics.maximumBytes());
+        final var lineage = proof.root().recoveryLineage();
+        final var shortHold = assertThrows(
+                IllegalArgumentException.class,
+                () -> new TargetRecoveryOutcomeHistory(
+                        store,
+                        assignment,
+                        lease,
+                        identity,
+                        lineage,
+                        history,
+                        reserved - 1,
+                        1 << 20,
+                        admissions,
+                        outcomes,
+                        semantics,
+                        current));
+        assertTrue(shortHold.getMessage().contains("reserved input bytes"));
+        final var bound = new TargetRecoveryOutcomeHistory(
+                store,
+                assignment,
+                lease,
+                identity,
+                lineage,
+                history,
+                reserved,
+                1 << 20,
+                admissions,
+                outcomes,
+                semantics,
+                current);
+        final var empty = new BoundedReadBudget(1, reserved, 60_000_000_000L, System::nanoTime);
+        assertTrue(empty.tryCharge(1, 1));
+        assertThrows(
+                com.nereusstream.delay.store.ReadIncompleteException.class,
+                () -> bound.load(proof.source(), proof.mutationSequence(), empty, current));
+        assertTrue(supplied.get() == null);
+        bound.load(proof.source(), proof.mutationSequence(), budgets.get(), current);
+        final var held = TargetRecoveryOutcomeHistory.forAudit(bound, store, assignment, lease);
+        assertThrows(
+                IllegalStateException.class,
+                () -> TargetRecoveryOutcomeHistory.forAudit(bound, store, assignment, retired));
+        bound.load(proof.source(), proof.mutationSequence(), budgets.get(), current);
+        assertEquals(held, TargetRecoveryOutcomeHistory.forAudit(bound, store, assignment, lease));
+        assertEquals(1, held.originals().admissions().size());
+        assertEquals(3, held.originals().outcomes().size());
+
+        // Exercise only the provider's cumulative reservation at the actual historical first stamps.
+        // Neither prefix is the installed image. Only the complete @8 cut above enters its live audit.
+        final var verified = supplied.get();
+        final var stamps = dependencies.outcomeResults().stream()
+                .map(first -> first.mutation())
+                .sorted(java.util.Comparator.comparing(stamp -> stamp.source()))
+                .toList();
+        final var opened = stamps.get(0);
+        final var barrier = stamps.get(1);
+        assertEquals(6, ((KafkaSourcePosition) opened.source()).offset());
+        assertEquals(7, ((KafkaSourcePosition) barrier.source()).offset());
+        final long charge = verified.retainedBytes();
+        for (boolean missingBarrier : new boolean[] {true, false}) {
+            final var requested = new ArrayList<Long>();
+            final var retained = new TargetSourceRecoveryInputs.OutcomeHistory() {
+                public long reservedBytes() {
+                    return 2 * charge;
+                }
+
+                public TargetSourceRecoveryInputs.OutcomeCut load(
+                        TargetSourceRecoveryInputs.HistoryRequest request, Runnable guard) {
+                    guard.run();
+                    requested.add(request.remainingBytes());
+                    // Simulate a holder which can only supply the earlier cut when @7 is requested.
+                    final var through = missingBarrier || request.sequence() == opened.sequence() ? opened : barrier;
+                    return new TargetSourceRecoveryInputs.OutcomeCut(
+                            through.source(),
+                            through.sequence(),
+                            charge,
+                            verified.admissions(),
+                            verified.outcomes().stream()
+                                    .filter(row -> row.original().source().compareTo(through.source()) <= 0)
+                                    .toList());
+                }
+            };
+            final var prefix = new TargetRecoveryOutcomeHistory(
+                    store,
+                    assignment,
+                    lease,
+                    identity,
+                    lineage,
+                    retained,
+                    reserved,
+                    1 << 20,
+                    admissions,
+                    outcomes,
+                    semantics,
+                    current);
+            prefix.load(opened.source(), opened.sequence(), budgets.get(), current);
+            if (missingBarrier) {
+                final var missing = assertThrows(
+                        IllegalStateException.class,
+                        () -> prefix.load(barrier.source(), barrier.sequence(), budgets.get(), current));
+                assertTrue(missing.getMessage().contains("requested cut"));
+            } else {
+                prefix.load(barrier.source(), barrier.sequence(), budgets.get(), current);
+                prefix.load(barrier.source(), barrier.sequence(), budgets.get(), current);
+                final var full = assertThrows(
+                        IllegalStateException.class,
+                        () -> prefix.load(proof.source(), proof.mutationSequence(), budgets.get(), current));
+                assertTrue(full.getMessage().contains("no retained history bytes"));
+            }
+            assertEquals(List.of(2 * charge, charge), requested);
+        }
+        return held;
+    }
 
     public record Captured(
             TargetCheckpointDependencies dependencies,
