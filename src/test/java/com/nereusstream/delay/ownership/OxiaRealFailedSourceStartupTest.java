@@ -91,18 +91,7 @@ class OxiaRealFailedSourceStartupTest {
         final var connection = OxiaRealManagedRegistryLifecycleTest.connection(endpoint, namespace, prefix);
         final KeyPair routeKeys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         final var registries = OxiaRealManagedRegistryLifecycleTest.registries(prefix, routeKeys);
-        final var configuration = new TargetWorkerProcessRuntime.Configuration(
-                worker,
-                new TargetWorkerProcessRuntime.Limits(
-                        2, 16, MIB, MIB, new BoundedAsyncMetricExporter.Limits(16, 16 << 10)),
-                connection,
-                new TargetWorkerProcessRuntime.ResourceMonitoring(
-                        Duration.ofSeconds(1),
-                        Duration.ofSeconds(1),
-                        new RocksDbUsageLimits(
-                                MIB, 2 * MIB, 16, 32, MIB, 2 * MIB, 16, 32, MIB, 2 * MIB, 16, 32, 4 * MIB, 16 * MIB,
-                                MIB, 2 * MIB, 16),
-                        64 << 10));
+        final var configuration = configuration(worker, connection);
         final var drain = new TargetOwnerDrainCoordinator.Request(
                 System.currentTimeMillis() + 60_000, new SchedulerBudget(16, MIB, TimeUnit.SECONDS.toNanos(1)));
         System.out.println(
@@ -340,6 +329,22 @@ class OxiaRealFailedSourceStartupTest {
                 assertTrue(capabilities.withdraw(declaration));
             }
         }
+    }
+
+    static TargetWorkerProcessRuntime.Configuration configuration(
+            TargetWorkerRuntimeConfig worker, TargetWorkerOxiaRuntime.Connection connection) {
+        return new TargetWorkerProcessRuntime.Configuration(
+                worker,
+                new TargetWorkerProcessRuntime.Limits(
+                        2, 16, MIB, MIB, new BoundedAsyncMetricExporter.Limits(16, 16 << 10)),
+                connection,
+                new TargetWorkerProcessRuntime.ResourceMonitoring(
+                        Duration.ofSeconds(1),
+                        Duration.ofSeconds(1),
+                        new RocksDbUsageLimits(
+                                MIB, 2 * MIB, 16, 32, MIB, 2 * MIB, 16, 32, MIB, 2 * MIB, 16, 32, 4 * MIB, 16 * MIB,
+                                MIB, 2 * MIB, 16),
+                        64 << 10));
     }
 
     static RouteWorkerAssignmentCoordinator.PlacementRequest placement(String workerId, KafkaSourcePosition at) {

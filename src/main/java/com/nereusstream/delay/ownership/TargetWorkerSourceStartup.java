@@ -2362,70 +2362,74 @@ public final class TargetWorkerSourceStartup {
             accepted = Objects.requireNonNull(assignment);
             ownerLease = Objects.requireNonNull(lease);
         }
+        if (Thread.holdsLock(actual)) {
+            throw new IllegalStateException(
+                    "Source frame capture requires an external authority check outside the Store");
+        }
         requireCurrent();
         try (final var guard = content.reads().acquire(actual.metadata(), scope)) {
-            final var captured = actual.readWithBudget(budget, () -> {
-                        guard.requireCurrent();
-                        final byte[] bookKey =
-                                com.nereusstream.delay.protocol.TargetQuotaBookkeeping.keyFor(scope.shard());
-                        final byte[] bookPayload = com.nereusstream.delay.store.TargetValueEnvelope.decode(
-                                        actual.get(com.nereusstream.delay.store.ColumnFamily.META, bookKey),
-                                        com.nereusstream.delay.protocol.TargetQuotaBookkeeping.VALUE_TYPE)
-                                .payload();
-                        // The encoded owner only selects the Root; the same payload is fully checked against that
-                        // actual Root below.
-                        final byte[] rootKey = com.nereusstream.delay.protocol.TargetQuotaBookkeeping.decode(
-                                        bookPayload)
-                                .owner()
-                                .key();
-                        rootKey[0] = com.nereusstream.delay.store.TargetKeyCodec.QUOTA_INCARNATION_TAG;
-                        final var root = com.nereusstream.delay.protocol.TargetQuotaIncarnation.decodeForStore(
-                                rootKey,
-                                com.nereusstream.delay.store.TargetValueEnvelope.decode(
-                                                actual.get(com.nereusstream.delay.store.ColumnFamily.META, rootKey),
-                                                com.nereusstream.delay.protocol.TargetQuotaIncarnation.VALUE_TYPE)
-                                        .payload(),
-                                scope.shard(),
-                                scope.tenantScope());
-                        final var book = com.nereusstream.delay.protocol.TargetQuotaBookkeeping.decodeForStore(
-                                bookKey, bookPayload, root.identity(), scope.tenantScope());
-                        final byte[] aggregateKey = com.nereusstream.delay.protocol.TargetQuotaAggregate.genesis(
-                                        scope.shard(), root.identity().accountingIncarnation())
-                                .key();
-                        final var aggregate = com.nereusstream.delay.protocol.TargetQuotaAggregate.decodeForStore(
-                                aggregateKey,
-                                com.nereusstream.delay.store.TargetValueEnvelope.decode(
-                                                actual.get(
-                                                        com.nereusstream.delay.store.ColumnFamily.META, aggregateKey),
-                                                com.nereusstream.delay.protocol.TargetQuotaAggregate.VALUE_TYPE)
-                                        .payload(),
-                                scope.shard());
-                        if (!root.identity().equals(book.owner())
-                                || !Arrays.equals(
-                                        root.identity().accountingIncarnation(), aggregate.accountingIncarnation())
-                                || !Arrays.equals(
-                                        root.accounting().canonicalBytes(),
-                                        book.accounting().canonicalBytes())) {
-                            throw new IllegalStateException(
-                                    "Source frame capture changed its actual Root/accounting binding");
-                        }
-                        root.latestMutation().requireAtOrBefore(aggregate.mutation());
-                        book.mutation().requireAtOrBefore(aggregate.mutation());
-                        guard.requireCurrent();
-                        return new FrameOpening(
-                                this,
-                                actual,
-                                scope,
-                                root.recoveryLineage(),
-                                accepted,
-                                ownerLease,
-                                Objects.requireNonNull(actual.appliedShardLogPosition()),
-                                aggregate.mutation().sequence());
-                    })
-                    .value();
+            guard.requireCurrent();
+            final var plan = actual.readWithBudget(budget, () -> {
+                final byte[] bookKey = com.nereusstream.delay.protocol.TargetQuotaBookkeeping.keyFor(scope.shard());
+                final byte[] bookPayload = com.nereusstream.delay.store.TargetValueEnvelope.decode(
+                                actual.get(com.nereusstream.delay.store.ColumnFamily.META, bookKey),
+                                com.nereusstream.delay.protocol.TargetQuotaBookkeeping.VALUE_TYPE)
+                        .payload();
+                // The encoded owner only selects the Root; the same payload is fully checked against that
+                // actual Root below.
+                final byte[] rootKey = com.nereusstream.delay.protocol.TargetQuotaBookkeeping.decode(bookPayload)
+                        .owner()
+                        .key();
+                rootKey[0] = com.nereusstream.delay.store.TargetKeyCodec.QUOTA_INCARNATION_TAG;
+                final var root = com.nereusstream.delay.protocol.TargetQuotaIncarnation.decodeForStore(
+                        rootKey,
+                        com.nereusstream.delay.store.TargetValueEnvelope.decode(
+                                        actual.get(com.nereusstream.delay.store.ColumnFamily.META, rootKey),
+                                        com.nereusstream.delay.protocol.TargetQuotaIncarnation.VALUE_TYPE)
+                                .payload(),
+                        scope.shard(),
+                        scope.tenantScope());
+                final var book = com.nereusstream.delay.protocol.TargetQuotaBookkeeping.decodeForStore(
+                        bookKey, bookPayload, root.identity(), scope.tenantScope());
+                final byte[] aggregateKey = com.nereusstream.delay.protocol.TargetQuotaAggregate.genesis(
+                                scope.shard(), root.identity().accountingIncarnation())
+                        .key();
+                final var aggregate = com.nereusstream.delay.protocol.TargetQuotaAggregate.decodeForStore(
+                        aggregateKey,
+                        com.nereusstream.delay.store.TargetValueEnvelope.decode(
+                                        actual.get(com.nereusstream.delay.store.ColumnFamily.META, aggregateKey),
+                                        com.nereusstream.delay.protocol.TargetQuotaAggregate.VALUE_TYPE)
+                                .payload(),
+                        scope.shard());
+                if (!root.identity().equals(book.owner())
+                        || !Arrays.equals(root.identity().accountingIncarnation(), aggregate.accountingIncarnation())
+                        || !Arrays.equals(
+                                root.accounting().canonicalBytes(),
+                                book.accounting().canonicalBytes())) {
+                    throw new IllegalStateException("Source frame capture changed its actual Root/accounting binding");
+                }
+                root.latestMutation().requireAtOrBefore(aggregate.mutation());
+                book.mutation().requireAtOrBefore(aggregate.mutation());
+                return new FrameOpening(
+                        this,
+                        actual,
+                        scope,
+                        root.recoveryLineage(),
+                        accepted,
+                        ownerLease,
+                        Objects.requireNonNull(actual.appliedShardLogPosition()),
+                        aggregate.mutation().sequence());
+            });
+            guard.requireCurrent();
             requireCurrent();
-            captured.requireLocalCurrent();
-            return captured;
+            // Only the acquisition must match this exact Native view. Later frames may advance the same Source.
+            return actual.withReadView(plan.view(), () -> {
+                plan.value().requireLocalCurrent();
+                if (!budget.beforeTimedWork()) {
+                    throw budget.incomplete();
+                }
+                return plan.value();
+            });
         }
     }
 
