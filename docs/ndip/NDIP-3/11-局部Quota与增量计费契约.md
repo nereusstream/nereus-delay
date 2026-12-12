@@ -1687,6 +1687,23 @@ Claim/revoke 自动使用 gate；有界 targets/business 数和所有额外点�
 任何 grant/Store 变化均使 Prepared 失效。此 gate 不替代 source 业务角色校验、
 first-seen/dedupe、费用所有权/原 reserve、签名/完整 grant 分配保护或物理权限。
 
+已激活的导入存量可能有原 C 分配和完整 total，却没有普通 grant。此时只有相应 Store
+已核实的本次业务可以按 EXISTING_WORK_DRAIN 结算。凭据只在本次有界 Reader 内生效，
+绑定原 A 和 first/POS、实际绑定与 Native66、适用的 Native68、物理目标、dispatch、
+控制、付款方及原 C 分配。最终计费仍须匹配本次操作和完整 stamp、原 Shard descriptor、
+唯一原 Target 的 prior/next total、两级 aggregate 及对应 counter 和镜像。已存在的
+grant 和首次分配沿原门校验。损坏、缺少实体、无原 total 或仅有操作标签均不授予资格。
+
+- Cancel 的适用范围见 §32。普通 Claim 先核实际可发送的 Message、队首、控制与域、
+  费用及原授权。撤销从实库 Claim 和原 charge 重新取证，接管撤销另需原恢复授权。
+  两者保留 LocalClaimAuthority，只递增同一 Source 前沿的本地 ordinal。
+- 普通物化 v4 Admission 以实际 current Claim、slot、凭据、时窗及其签名决定为准。
+  对应当前代的首次 Outcome 依实际 Admission first/POS、attempt budget、原发布义务、
+  历史和对象付款方结算。UNKNOWN 仍受原保留义务和费用约束。原本地读取共用实际预算，
+  Source 读取包络含原 C 付款依据和 Outcome 的新增历史读取。
+- 该凭据不能替代物理准入、Owner、签发和 Source 保护。它不授予新入口、补发额度、
+  未物化发送、Native、独立证据结算或提前释放资格。
+
 一项实际 RocksDB 开发检查使用真实计费 bootstrap 和 activation/descriptor records，
 证明 Target limit 拒绝不写结果、existing-work 策略分支可准备、后续 grant 变更使旧
 计划拒绝且未写结果。activation/operation label/CommitGuard 是明确测试输入，该
@@ -1809,10 +1826,8 @@ payload 长度重建。逻辑首结果沿已有 Message 的 payload owner，NOT_
 拒绝沿 Shard root；RESULT 沿 COMMAND，物理 POSITION 沿 root。CANCEL grant 策略允许
 已有工作收敛，完整 first-command physical/Route/closure commit provider 仍是必要输入。
 
-已激活的迁移库可能有原 C 的分配与完整 total，却没有普通 grant。仅当实际 Cancel 命中
-已持久的导入 Message 时，原 Reader 以 A 及 first/POS、Native66、实际绑定与控制、
-原 C 分配及当前付款方证明收敛资格。普通 grant 如已存在仍须完整校验。缺普通 grant
-时，逻辑门仅对该次 Cancel 及其结果应用 EXISTING_WORK_DRAIN，初次与 SLO 计费
+仅当实际 Cancel 命中已持久的导入 Message 时，才可按 §26 验证其原 C 分配与
+当前付款方。此项凭据只适用于该次 Cancel 及其结果，初次与 SLO 计费
 均核同一 Source stamp、原 Target total 和 Shard/Target 及对应镜像的实际变动。
 CANCEL 操作标签、缺 grant 或仅有 A 均不足以取得资格。普通拒绝、未绑定实体、新
 ingress、首次正授权及物理权限仍按原门处理。

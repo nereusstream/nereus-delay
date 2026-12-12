@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nereusstream.delay.adapter.FilesystemPayloadObjectStore;
+import com.nereusstream.delay.ownership.SourceReplaySuccessor;
 import com.nereusstream.delay.protocol.ActiveLaneState;
 import com.nereusstream.delay.protocol.AdapterMetadata;
 import com.nereusstream.delay.protocol.AuthorIdentity;
@@ -13,12 +14,14 @@ import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalLaneTuple;
 import com.nereusstream.delay.protocol.CanonicalProtobuf;
 import com.nereusstream.delay.protocol.CanonicalScheduleIntent;
+import com.nereusstream.delay.protocol.CanonicalTargetPartition;
 import com.nereusstream.delay.protocol.CommitLargeScheduleBody;
 import com.nereusstream.delay.protocol.CompatibleControlSnapshot;
 import com.nereusstream.delay.protocol.ControlRef;
 import com.nereusstream.delay.protocol.DelayMessageId;
 import com.nereusstream.delay.protocol.DeliveryMode;
 import com.nereusstream.delay.protocol.DestinationLaneId;
+import com.nereusstream.delay.protocol.DestinationProfileSemantic;
 import com.nereusstream.delay.protocol.KafkaMetadata;
 import com.nereusstream.delay.protocol.KafkaSourcePosition;
 import com.nereusstream.delay.protocol.OpaquePayloadUploadHandle;
@@ -42,9 +45,12 @@ import com.nereusstream.delay.protocol.ScheduleBinding;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
 import com.nereusstream.delay.protocol.SourcePosition;
+import com.nereusstream.delay.protocol.SourcePositionCodec;
 import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
+import com.nereusstream.delay.protocol.TargetDispatchCompatibility;
+import com.nereusstream.delay.protocol.TargetPartitionPolicy;
 import com.nereusstream.delay.protocol.UploadHandleKind;
 import com.nereusstream.delay.runtime.AdmissionGate;
 import com.nereusstream.delay.runtime.ApplyStatus;
@@ -63,7 +69,6 @@ import com.nereusstream.delay.runtime.ScheduleResolver;
 import com.nereusstream.delay.runtime.SystemMutationResult;
 import com.nereusstream.delay.runtime.TimelineWorkRef;
 import java.nio.file.Path;
-import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.PublicKey;
@@ -81,26 +86,38 @@ record LegacyLargeSchedule(
         KafkaSourcePosition activationSource,
         PublicKey controlKey,
         FilesystemPayloadObjectStore objects,
-        OpaquePayloadUploadHandle handle) {
+        OpaquePayloadUploadHandle handle,
+        boolean physicalLog) {
     // A seven-byte object takes the real large-payload path with this local three-byte inline limit.
     private static final DelayShardConfig CONFIG =
             new DelayShardConfig(10_000, 1, 20_000, 10, 65_536, 1, 3, 65_536, 10_000);
+    private static final DelayShardConfig BROKER_CONFIG =
+            new DelayShardConfig(10_000, 1, 60_000, 10, 65_536, 1, 3, 65_536, 45_000);
 
     static LegacyLargeSchedule prepare(
             Path dir,
             ShardStore store,
-            KafkaSourcePosition cut,
+            KafkaSourcePosition fixedCut,
             ProfileSemanticEnvelope destination,
             ProfileSemanticEnvelope capability,
             ProfileSemanticEnvelope objectStore,
             RetryPolicyRef retry,
             byte[] tuple,
             byte[] tenant,
-            OrderingMode order)
-            throws GeneralSecurityException {
+            OrderingMode order,
+            LegacyCheckpointImageInspectorTest.MigrationLog log)
+            throws Exception {
         final var shard = store.shardId();
-        assertEquals(shard, cut.shardId());
-        assertEquals(1, cut.offset());
+        final boolean physicalLog = log != null;
+        if (physicalLog) {
+            assertNull(fixedCut);
+            assertEquals(shard, log.shard());
+            assertEquals(
+                    TargetPartitionPolicy.EXPLICIT_ONLY,
+                    ((DestinationProfileSemantic) destination.body()).targetPartitionPolicy());
+            TargetDispatchCompatibility.fromProfiles(
+                    CanonicalTargetPartition.fromLaneTuple(tuple), destination, capability);
+        }
         final var projection = CanonicalLaneTuple.project(tuple);
         assertEquals(destination.ref(), projection.destinationProfile());
         assertEquals(capability.ref(), projection.capabilityProfile());
@@ -112,21 +129,27 @@ record LegacyLargeSchedule(
         if (order == OrderingMode.DELIVERY_TIME_FIFO) {
             assertArrayEquals(Bytes.sha256(orderingKey), ordering.orderingDomainHash());
         }
-        final long now = cut.brokerLogAppendTimeEpochMs();
-        final long deadline = now + 20_000;
+        final long now = physicalLog ? System.currentTimeMillis() : fixedCut.brokerLogAppendTimeEpochMs();
+        final long deadline = now + (physicalLog ? BROKER_CONFIG : CONFIG).maxMessageLifetimeMs();
         final var generator = KeyPairGenerator.getInstance("Ed25519");
         final var signing = generator.generateKeyPair();
         final var control = generator.generateKeyPair();
         final var trust = new PayloadProofTrustSetSemantic(
-                4, List.of(PayloadProofVerifierKey.fromPublicKey(7, signing.getPublic(), now - 1, deadline)));
-        final var before =
-                new KafkaSourcePosition(shard, cut.authenticatedClusterId(), cut.nativeTopicUuid(), 0, null, now - 1);
+                4,
+                List.of(PayloadProofVerifierKey.fromPublicKey(
+                        7, signing.getPublic(), now - (physicalLog ? 1_000 : 1), deadline)));
         final var activation = activate(shard, trust, control, deadline, tenant);
+        final var before = physicalLog
+                ? log.append(activation)
+                : new KafkaSourcePosition(
+                        shard, fixedCut.authenticatedClusterId(), fixedCut.nativeTopicUuid(), 0, null, now - 1);
+        assertEquals(0, before.offset());
+        final long scheduleTime = physicalLog ? System.currentTimeMillis() : now;
         final var intent = CanonicalScheduleIntent.forPrepare(
                 destination.ref(),
                 retry,
-                now + 1_000,
-                now + 10_000,
+                scheduleTime + 1_000,
+                scheduleTime + (physicalLog ? 50_000 : 10_000),
                 DeliveryMode.MANAGED,
                 order,
                 orderingKey,
@@ -135,8 +158,19 @@ record LegacyLargeSchedule(
                 null);
         final var payload = Bytes.utf8("payload");
         final var prepare = PreparedCommand.prepareLarge(
-                shard, intent, payload.length, Bytes.sha256(payload), 5_000, trust.ref(), objectStore.ref(), deadline);
+                shard,
+                intent,
+                payload.length,
+                Bytes.sha256(payload),
+                physicalLog ? BROKER_CONFIG.maxReservationTtlMs() : 5_000,
+                trust.ref(),
+                objectStore.ref(),
+                deadline);
         final var binding = ScheduleBinding.fromCommand(prepare, DestinationLaneId.derive(tuple), tuple);
+        final var cut = physicalLog ? log.append(prepare) : fixedCut;
+        assertEquals(shard, cut.shardId());
+        assertEquals(1, cut.offset());
+        SourceReplaySuccessor.strictKafka().validate(before, cut);
         store.recordControlSnapshot(new CompatibleControlSnapshot(
                 new ShardSubject(shard),
                 List.of(prepare.protocolTuple(), new ProtocolTuple(1, 1, ProtocolTuple.SYSTEM_MUTATION, 1, 1)),
@@ -163,7 +197,7 @@ record LegacyLargeSchedule(
                 return new ResolvedPrepare(binding.laneId(), binding.canonicalLaneTuple());
             }
         };
-        final var applier = applier(store, resolver, trust);
+        final var applier = applier(store, resolver, trust, physicalLog);
         assertEquals(
                 StableCode.OK,
                 applier.applySystemMutation(activation, before, control.getPublic())
@@ -178,10 +212,11 @@ record LegacyLargeSchedule(
         final var objects = new FilesystemPayloadObjectStore(dir, objectStore, tenant, trust, 7, signing.getPrivate());
         objects.register(reserved, trust.ref(), objectStore.ref());
         final var receipt = objects.reservationReceipt(reserved);
-        final var response = objects.issueUploadHandle(receipt, UploadHandleKind.OPAQUE_SINGLE_PUT, now);
+        final long preparedAt = cut.brokerLogAppendTimeEpochMs();
+        final var response = objects.issueUploadHandle(receipt, UploadHandleKind.OPAQUE_SINGLE_PUT, preparedAt);
         assertEquals(PayloadUploadHandleOutcome.ISSUED, response.outcome());
-        objects.upload(receipt, response.issued(), payload, now);
-        final var attestation = objects.attest(receipt, response.issued(), now);
+        objects.upload(receipt, response.issued(), payload, preparedAt);
+        final var attestation = objects.attest(receipt, response.issued(), preparedAt);
         assertEquals(PayloadAttestationOutcome.ATTESTED, attestation.outcome());
         final var commit =
                 PreparedCommand.commitLarge(shard, prepare.delayMessageId(), id, attestation.proof(), deadline);
@@ -197,7 +232,8 @@ record LegacyLargeSchedule(
                 before,
                 control.getPublic(),
                 objects,
-                response.issued());
+                response.issued(),
+                physicalLog);
     }
 
     private static SystemMutation activate(
@@ -230,14 +266,15 @@ record LegacyLargeSchedule(
                 control.getPrivate());
     }
 
-    private static DelayShard applier(ShardStore store, ScheduleResolver resolver, PayloadProofTrustSetSemantic trust) {
+    private static DelayShard applier(
+            ShardStore store, ScheduleResolver resolver, PayloadProofTrustSetSemantic trust, boolean physicalLog) {
         final var catalog = new InMemoryPayloadProofTrustSetCatalog();
         catalog.publish(trust);
-        return new DelayShard(store, CONFIG, null, null, resolver, catalog);
+        return new DelayShard(store, physicalLog ? BROKER_CONFIG : CONFIG, null, null, resolver, catalog);
     }
 
     DelayShard reopen(ShardStore copy) {
-        return applier(copy, null, trust);
+        return applier(copy, null, trust, physicalLog);
     }
 
     void requirePrepared(ShardStore store) {
@@ -301,7 +338,7 @@ record LegacyLargeSchedule(
         assertEquals(1, active.laneUsage().activeMessages());
         assertEquals(0, active.laneUsage().reservationMessages());
 
-        final var at = commitPosition();
+        final var at = commitPosition(shard.getReservation(receipt.reservationId()));
         assertEquals(at, store.appliedShardLogPosition());
         assertTrue(shard.matchesCommandPosition(commit.commandId(), at));
         final var message = shard.getMessage(id);
@@ -329,8 +366,15 @@ record LegacyLargeSchedule(
         return active;
     }
 
-    private KafkaSourcePosition commitPosition() {
+    private KafkaSourcePosition commitPosition(PayloadReservation original) {
         final var cut = (KafkaSourcePosition) receipt.appliedSourcePosition();
+        if (physicalLog) {
+            assertEquals(PayloadReservationStatus.COMMITTED, original.status());
+            final var committed = (KafkaSourcePosition) SourcePositionCodec.decode(original.sourcePosition());
+            assertEquals(2, committed.offset());
+            SourceReplaySuccessor.strictKafka().validate(cut, committed);
+            return committed;
+        }
         return new KafkaSourcePosition(
                 cut.shardId(),
                 cut.authenticatedClusterId(),
@@ -344,7 +388,9 @@ record LegacyLargeSchedule(
         assertArrayEquals(receipt.frame(), actualReceipt.frame());
         assertEquals(receipt, objects.reservationReceipt(reserved));
         assertArrayEquals(reserved.encode(), original.receiptAnchor().encode());
-        final var position = commitPosition();
+        final var position = physicalLog && original.status() == PayloadReservationStatus.RESERVED
+                ? (KafkaSourcePosition) receipt.appliedSourcePosition()
+                : commitPosition(original);
         final long now = position.brokerLogAppendTimeEpochMs();
         // The filesystem adapter re-reads and hashes the immutable object before returning its cached signature.
         final var observed = objects.attest(receipt, handle, now);

@@ -164,43 +164,13 @@ public final class TargetCommandStore {
     }
 
     /** Private to the validated first Cancel on an actual imported Message. Reused for the SLO assembly. */
-    static final class ImportedCancellation {
-        private final TargetStoreBackend.Reader original;
-        private final TargetQuotaIncarnation root;
-        private final TargetQuotaIncarnation payer;
-        private final TargetQuotaMutation stamp;
-
+    static final class ImportedCancellation extends TargetQuotaStoreGate.ImportedWork {
         private ImportedCancellation(
-                TargetStoreBackend.Reader original,
+                TargetStoreBackend.Reader reader,
                 TargetQuotaIncarnation root,
                 TargetQuotaIncarnation payer,
                 TargetQuotaMutation stamp) {
-            this.original = original;
-            this.root = root;
-            this.payer = payer;
-            this.stamp = stamp;
-        }
-
-        void require(TargetStoreBackend.Reader reader, TargetQuotaIncarnation actual, TargetQuotaTotalsDelta charges) {
-            if (reader != original
-                    || !Arrays.equals(root.canonicalBytes(), actual.canonicalBytes())
-                    || !stamp.equals(charges.counters().mutation())
-                    || charges.changes().size() != 1) {
-                throw new IllegalStateException("imported Cancel changed its Store, root or Source billing scope");
-            }
-            final var total = charges.changes().getFirst();
-            if (total.prior() == null || !payer.scope().equals(total.next().scope())) {
-                throw new IllegalStateException("imported Cancel lacks the original Target total");
-            }
-            total.prior().requireAggregate(charges.counters().priorAggregate());
-            total.next().requireAggregate(charges.counters().nextAggregate());
-            final var expected =
-                    Set.of(root.identity(), root.tenantIdentity(), payer.identity(), payer.tenantIdentity());
-            for (var change : charges.counters().changes()) {
-                if (change.prior() == null || !expected.contains(change.next().identity())) {
-                    throw new IllegalStateException("imported Cancel borrowed a different quota incarnation");
-                }
-            }
+            super(reader, root, payer, stamp, TargetQuotaGrantGate.Operation.CANCEL);
         }
     }
 

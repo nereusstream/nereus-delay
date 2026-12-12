@@ -140,6 +140,67 @@ class TargetSourceOperationEnvelopeTest {
         assertEquals(0, countReads(withClaim, "NATIVE_SNAPSHOT"));
     }
 
+    @Test
+    void importedOrdinaryAttemptsPayForTheOriginalPayerAndCurrentAdmissionProof() throws ReflectiveOperationException {
+        final var ordinary = attemptReads(false);
+        final var migrated = attemptReads(true);
+        final String admission = "admission-1-strict-false-new-artifacts-0";
+        assertEquals(6, countReads(migrated.get(admission), "MIGRATION_ORIGIN"));
+        assertEquals(1, countReads(migrated.get(admission), "MIGRATION_PREFIX"));
+        assertEquals(17, records(migrated.get(admission)) - records(ordinary.get(admission)));
+        for (int transport : List.of(2, 3)) {
+            final var reads = migrated.get("admission-" + transport + "-strict-false-new-artifacts-0");
+            assertEquals(5, countReads(reads, "MIGRATION_ORIGIN"));
+        }
+
+        for (int phase : List.of(0, 1, 2)) {
+            final var definitive = "outcome-definitive-" + phase + "-strict-false-transport-0-recovery-false";
+            final var unknown = "outcome-unknown-" + phase + "-strict-false";
+            // Binding proof, Admission POS/root and Target descriptor. UNKNOWN also reads the v2 owner
+            // and both aggregate frontiers.
+            assertEquals(21, records(migrated.get(definitive)) - records(ordinary.get(definitive)));
+            assertEquals(24, records(migrated.get(unknown)) - records(ordinary.get(unknown)));
+            assertEquals(2, countReads(migrated.get(definitive), "POSITION"));
+            assertEquals(6, countReads(migrated.get(unknown), "MIGRATION_ORIGIN"));
+        }
+        for (var path : List.of(
+                "admission-0-strict-false-new-artifacts-0",
+                "outcome-unknown-3-strict-false",
+                "outcome-definitive-3-strict-false-transport-0-recovery-false",
+                "outcome-definitive-0-strict-false-transport-1-recovery-false",
+                "outcome-definitive-0-strict-false-transport-2-recovery-false",
+                "resolution-0-strict-false-transport-0-recovery-false")) {
+            assertEquals(0, countReads(migrated.get(path), "MIGRATION_ORIGIN"), path);
+        }
+    }
+
+    private static Map<String, Object> attemptReads(boolean migrated) throws ReflectiveOperationException {
+        final var envelope = TargetSourceOperationEnvelope.class;
+        final var type = Class.forName(envelope.getName() + "$Capabilities");
+        final var constructor = type.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        final var capabilities = constructor.newInstance();
+        final var migration = type.getDeclaredField("migration");
+        migration.setAccessible(true);
+        migration.setBoolean(capabilities, migrated);
+        final var summary = type.getDeclaredField("payloadV2");
+        summary.setAccessible(true);
+        summary.setBoolean(capabilities, true);
+        final var families = envelope.getDeclaredMethod("attemptFamilies", type);
+        families.setAccessible(true);
+        final var plans = new HashMap<String, Object>();
+        for (var plan : (List<?>) families.invoke(null, capabilities)) {
+            plans.put((String) member(plan, "source"), member(plan, "direct"));
+        }
+        return plans;
+    }
+
+    private static long records(Object reads) throws ReflectiveOperationException {
+        final var records = reads.getClass().getDeclaredMethod("records");
+        records.setAccessible(true);
+        return (long) records.invoke(reads);
+    }
+
     private static long historyReads(Object plan, Object capabilities) throws ReflectiveOperationException {
         return countReads(planReads(plan, capabilities), "HISTORY");
     }

@@ -14,9 +14,11 @@ import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
 import com.nereusstream.delay.protocol.TargetMessageLocator;
+import com.nereusstream.delay.protocol.TargetMigrationRoot;
 import com.nereusstream.delay.protocol.TargetPublishAdmissionBody;
 import com.nereusstream.delay.protocol.TargetQueueState;
 import com.nereusstream.delay.protocol.TargetQuotaAttemptBudget;
+import com.nereusstream.delay.protocol.TargetQuotaIdentity;
 import com.nereusstream.delay.protocol.TargetQuotaIncarnation;
 import com.nereusstream.delay.protocol.TargetQuotaMutation;
 import com.nereusstream.delay.protocol.TargetQuotaPayloadOwner;
@@ -34,6 +36,17 @@ import java.util.Objects;
 
 /** Applies initial Target outcomes, including retained terminal generations, in one accounted source batch. */
 public final class TargetPublishOutcomeStore {
+    /** Only the actual admitted ordinary attempt can charge its original imported Message's allocation. */
+    static final class ImportedOutcome extends TargetQuotaStoreGate.ImportedWork {
+        private ImportedOutcome(
+                TargetStoreBackend.Reader reader,
+                TargetMigrationRoot root,
+                TargetQuotaIncarnation payer,
+                TargetQuotaMutation stamp) {
+            super(reader, root.owner(), payer, stamp, TargetQuotaGrantGate.Operation.OUTCOME);
+        }
+    }
+
     public static final class Prepared {
         private final TargetPublishOutcomeStore owner;
         private final TargetStoreBackend.Prepared batch;
@@ -109,6 +122,7 @@ public final class TargetPublishOutcomeStore {
             throw new IllegalArgumentException("Target Outcome mutation/source differs from its Shard scope");
         }
         final SystemMutationResult[] applied = new SystemMutationResult[1];
+        final var imported = new ImportedOutcome[1];
         final com.nereusstream.delay.protocol.EvidenceCursor[] acceptedCursor =
                 new com.nereusstream.delay.protocol.EvidenceCursor[1];
         final var sourceAccounting = new TargetSourceAccounting(
@@ -127,7 +141,8 @@ public final class TargetPublishOutcomeStore {
                         null,
                         acceptedCursor[0] == null ? null : reader.advanceEvidenceCursor(acceptedCursor[0])),
                 TargetQuotaGrantGate.Operation.OUTCOME,
-                null);
+                null,
+                () -> imported[0]);
         final var batch = messages.prepareAccounted(
                 budget,
                 reader -> {
@@ -163,6 +178,7 @@ public final class TargetPublishOutcomeStore {
                         rejection = projection.rejection();
                         appliedCode = projection.appliedCode();
                         if (rejection == null) {
+                            imported[0] = projection.imported();
                             if (projection.before() != null) {
                                 transitions = List.of(
                                         new TargetMessageStore.Transition(projection.before(), projection.after()));
@@ -786,15 +802,9 @@ public final class TargetPublishOutcomeStore {
         if (generation.runtime().terminal() && !typed) {
             throw new IllegalStateException("late terminal Target result requires its typed Admission history");
         }
-        if (typed) {
-            requireRetryContext(reader, generation, budget, outcome, authorization);
-        }
-        final boolean admittedWriter = typed
-                ? TargetPublishAdmissionBody.decode(
-                                authorization.retryContext().admission().canonicalBody())
-                        .owner()
-                        .equals(writer)
-                : obligation.ownerEpoch() == writer.ownerEpoch();
+        final var history = typed ? requireRetryContext(reader, generation, budget, outcome, authorization) : null;
+        final boolean admittedWriter =
+                typed ? history.admission().owner().equals(writer) : obligation.ownerEpoch() == writer.ownerEpoch();
         if (!admittedWriter && !(writer.equals(authorization.activeOwner()) && isRecoveryUnknown(outcome))) {
             return OutcomeProjection.stale(StableCode.UNAUTHORIZED_SYSTEM_MUTATION);
         }
@@ -829,7 +839,8 @@ public final class TargetPublishOutcomeStore {
                         : strictOrder(reader, before, after, outcome.publishAttemptId(), false),
                 extra,
                 null,
-                null);
+                null,
+                importedOutcome(reader, generation, history, budget, stamp, null));
     }
 
     private OutcomeProjection definitive(
@@ -904,7 +915,7 @@ public final class TargetPublishOutcomeStore {
                         || !Arrays.equals(before.runtime().publishAttemptId(), outcome.publishAttemptId()))) {
             throw new IllegalStateException("Target definitive outcome differs from current PUBLISHING work");
         }
-        requireRetryContext(reader, generation, budget, outcome, authorization);
+        final var history = requireRetryContext(reader, generation, budget, outcome, authorization);
         if (outcome.retryDecision().cause() != outcome.stableCode()) {
             throw new IllegalArgumentException("Target definitive retry decision changes its observed cause");
         }
@@ -1114,6 +1125,8 @@ public final class TargetPublishOutcomeStore {
                     TargetQuotaPayloadOwner.VALUE_TYPE,
                     nextOwner.canonicalBytes()));
         }
+        final var imported =
+                resolution ? null : importedOutcome(reader, generation, history, budget, stamp, payloadOwner);
         if (generation.runtime().terminal()) {
             final var terminalAfter = terminalEdits(
                     reader,
@@ -1142,7 +1155,8 @@ public final class TargetPublishOutcomeStore {
                             : definitiveOrder(reader, before, after, outcome, resolution, permanent, retryAt, claim),
                     extra,
                     null,
-                    null);
+                    null,
+                    imported);
         }
         if (!after.runtime().terminal()) {
             return new OutcomeProjection(
@@ -1151,7 +1165,8 @@ public final class TargetPublishOutcomeStore {
                     definitiveOrder(reader, before, after, outcome, resolution, permanent, retryAt, claim),
                     extra,
                     null,
-                    null);
+                    null,
+                    imported);
         }
         final var terminal = new TargetTerminalGenerationRecord(
                 after.locator(), after.stateVersion(), terminalCode, after.runtime(), stamp, lineage);
@@ -1174,7 +1189,8 @@ public final class TargetPublishOutcomeStore {
                 definitiveOrder(reader, before, after, outcome, resolution, permanent, retryAt, claim),
                 extra,
                 null,
-                closed ? terminalCode : null);
+                closed ? terminalCode : null,
+                imported);
     }
 
     private void requireUnknownProof(final TargetStoreBackend.Reader reader, final TargetQuotaAttemptBudget budget) {
@@ -1375,7 +1391,10 @@ public final class TargetPublishOutcomeStore {
         return raw;
     }
 
-    private void requireRetryContext(
+    private record RetryHistory(
+            TargetPublishAdmissionBody admission, TargetResultRecord result, TargetScheduleBinding binding) {}
+
+    private RetryHistory requireRetryContext(
             final TargetStoreBackend.Reader reader,
             final Generation generation,
             final TargetQuotaAttemptBudget budget,
@@ -1446,6 +1465,59 @@ public final class TargetPublishOutcomeStore {
                 first,
                 policy,
                 outcome);
+        return new RetryHistory(current, currentResult, binding);
+    }
+
+    private ImportedOutcome importedOutcome(
+            TargetStoreBackend.Reader reader,
+            Generation generation,
+            RetryHistory history,
+            TargetQuotaAttemptBudget budget,
+            TargetQuotaMutation stamp,
+            TargetQuotaPayloadOwner priorOwner) {
+        if (history == null
+                || generation.historical()
+                || !history.binding().imported()
+                || history.admission().bodyVersion() != TargetPublishAdmissionBody.MATERIALIZED_BODY_VERSION) {
+            return null;
+        }
+        final var admission = history.admission();
+        final var message = generation.current();
+        final var binding = history.binding();
+        binding.requireMessageSource(message.scheduleSource());
+        admission.claimProof().work().requireScheduleProjection(message.scheduleSource());
+        requireAdmissionPosition(reader, history.result());
+        if (!Arrays.equals(admission.publishAttemptId(), budget.publishAttemptId())
+                || admission.executionBytes() != budget.executionBytes()
+                || !admission.commitment().equals(budget.commitment())
+                || !admission.allocated().equals(budget.allocated())) {
+            throw new IllegalStateException("imported Outcome changed the original Admission budget");
+        }
+        final var payer = descriptor(reader, budget.primaryIdentity());
+        payer.requireAttemptBudget(budget);
+        final var migration =
+                TargetMembershipStoreAuthority.requireImportedBinding(reader, scope, lineage, binding, payer);
+        budget.mutation().requireAfter(migration.activatedAt());
+        stamp.requireAfter(budget.mutation());
+        // UNKNOWN retains the original obligation and reserve, so there is no payload-owner edit to reuse.
+        final var owner = priorOwner != null
+                ? priorOwner
+                : TargetPayloadObligationSource.owner(
+                        reader, scope, lineage, message.locator().messageId());
+        owner.requireMessagePayload(message);
+        if (owner.mutation().sequence() == payer.allocation().sequence()) {
+            payer.requireImportedPayloadOwner(owner, binding, migration.plan());
+        } else {
+            owner.requireInitialBinding(binding);
+            payer.requirePayloadOwner(owner);
+        }
+        if (owner.phase() != TargetQuotaPayloadOwner.Phase.ACTIVE
+                || owner.summaryQualified() && owner.unresolvedCount() == 0
+                || owner.length() != admission.publication().payloadLength()
+                || !Arrays.equals(owner.payloadSha256(), admission.publication().payloadSha256())) {
+            throw new IllegalStateException("imported Outcome lost its original active payload obligation");
+        }
+        return new ImportedOutcome(reader, migration, payer, stamp);
     }
 
     static void requireRetryDecision(
@@ -1624,28 +1696,34 @@ public final class TargetPublishOutcomeStore {
     }
 
     private TargetQuotaIncarnation root(final TargetStoreBackend.Reader reader) {
-        final var identity = new com.nereusstream.delay.protocol.TargetQuotaIdentity(
-                com.nereusstream.delay.protocol.TargetQuotaIdentity.Kind.SHARD,
-                scope.shard(),
-                reader.aggregate().accountingIncarnation(),
-                null,
-                null);
+        return descriptor(
+                reader,
+                new TargetQuotaIdentity(
+                        TargetQuotaIdentity.Kind.SHARD,
+                        scope.shard(),
+                        reader.aggregate().accountingIncarnation(),
+                        null,
+                        null));
+    }
+
+    private TargetQuotaIncarnation descriptor(
+            final TargetStoreBackend.Reader reader, final TargetQuotaIdentity identity) {
         final byte[] key = identity.key();
         key[0] = TargetKeyCodec.QUOTA_INCARNATION_TAG;
         final byte[] raw = reader.get(ColumnFamily.META, key);
         if (raw == null) {
             throw new IllegalStateException("Target Outcome quota incarnation is missing");
         }
-        final var root = TargetQuotaIncarnation.decodeForStore(
+        final var descriptor = TargetQuotaIncarnation.decodeForStore(
                 key,
                 TargetValueEnvelope.decode(raw, TargetQuotaIncarnation.VALUE_TYPE)
                         .payload(),
                 scope.shard(),
                 scope.tenantScope());
-        if (!Arrays.equals(root.recoveryLineage(), lineage)) {
-            throw new IllegalStateException("Target Outcome quota root belongs to another lineage");
+        if (!descriptor.identity().equals(identity) || !Arrays.equals(descriptor.recoveryLineage(), lineage)) {
+            throw new IllegalStateException("Target Outcome quota descriptor identity/lineage mismatch");
         }
-        return root;
+        return descriptor;
     }
 
     private static void requireFirstPosition(
@@ -1686,13 +1764,14 @@ public final class TargetPublishOutcomeStore {
             TargetMessageStore.OrderTransition order,
             List<TargetStoreBackend.Edit> extra,
             StableCode rejection,
-            StableCode appliedCode) {
+            StableCode appliedCode,
+            ImportedOutcome imported) {
         private OutcomeProjection {
             extra = List.copyOf(extra);
         }
 
         private static OutcomeProjection stale(final StableCode rejection) {
-            return new OutcomeProjection(null, null, null, List.of(), rejection, null);
+            return new OutcomeProjection(null, null, null, List.of(), rejection, null, null);
         }
     }
 }

@@ -78,15 +78,26 @@ public final class ProtocolTestFixtures {
 
     public static byte[] canonicalKafkaLaneTuple(
             final ProfileRef destination, final ProfileRef capability, final OrderingMode ordering) {
-        final byte[] topicUuid = uuidBytes(UUID.nameUUIDFromBytes(Bytes.utf8("fixture-lane-topic")));
+        final var resource = BrokerResourceIdentity.kafka(new KafkaBrokerResourceIdentity(
+                "fixture-target-cluster", UUID.nameUUIDFromBytes(Bytes.utf8("fixture-lane-topic"))));
+        return canonicalKafkaLaneTuple(destination, capability, ordering, new CanonicalTargetPartition(resource, 3));
+    }
+
+    public static byte[] canonicalKafkaLaneTuple(
+            final ProfileRef destination,
+            final ProfileRef capability,
+            final OrderingMode ordering,
+            final CanonicalTargetPartition physical) {
+        final var resource = physical.resource().kafka();
+        final byte[] topicUuid = uuidBytes(resource.nativeTopicUuid());
         return Bytes.concat(
                 Bytes.sha256(Bytes.utf8("fixture-tenant-routing-scope")),
                 Bytes.u8(AdapterKind.KAFKA.wireValue()),
-                Bytes.lp32(Bytes.utf8("fixture-target-cluster")),
+                Bytes.lp32(Bytes.utf8(resource.authenticatedClusterId())),
                 Bytes.u8(1),
                 topicUuid,
                 Bytes.lp32(topicUuid),
-                Bytes.u32be(3),
+                Bytes.u32be(physical.physicalPartition()),
                 Bytes.lp32(destination.profileId()),
                 Bytes.u64beBits(destination.version()),
                 destination.semanticHash(),

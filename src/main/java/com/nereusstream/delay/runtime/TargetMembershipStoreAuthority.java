@@ -130,7 +130,7 @@ public final class TargetMembershipStoreAuthority {
                     || !payer.scope().equals(shardScope.forTarget(binding.target()))
                     || !Arrays.equals(payer.recoveryLineage(), lineage)
                     || !payer.accounting().equals(original.accounting())) {
-                throw new IllegalStateException("imported cancellation changed the original C allocation");
+                throw new IllegalStateException("imported work changed the original C allocation");
             }
             TargetMigrationStore.requireBaselineRow(
                     view,

@@ -1915,7 +1915,7 @@ public final class TargetSourceOperationEnvelope {
                     .add(Row.CHANNEL_SLOT, 1)
                     .add(Row.QUEUE, 1);
             if (c.migration) {
-                reads.add(attemptImportedBindingReads());
+                reads.add(attemptImportedBindingReads(transport == 1));
             }
         }
         if (nativeHandoff) {
@@ -1972,19 +1972,29 @@ public final class TargetSourceOperationEnvelope {
         return new Reads().add(Row.MIGRATION, 1, c.migration).add(Row.MIGRATION_GUARD, 1, c.migration);
     }
 
-    private static Reads attemptImportedBindingReads() {
-        // MembershipStoreAuthority: actual A/first/POS, the immutable binding and the four complete mapped execution
-        // objects.
+    private static Reads attemptImportedBindingReads(boolean verifyPayer) {
+        // A and an imported prefix each read the aggregate. An ordinary materialized attempt also
+        // authenticates the original C payer alongside the binding and four mapped execution objects.
         return new Reads()
+                .add(Row.AGGREGATE, 2)
                 .add(Row.MIGRATION, 1)
                 .add(Row.FIRST, 1)
                 .add(Row.POSITION, 1)
                 .add(Row.BINDING, 1)
-                .add(Row.MIGRATION_ORIGIN, 5)
+                .add(Row.MIGRATION_ORIGIN, verifyPayer ? 6 : 5)
                 .add(Row.MIGRATION_PREFIX, 1)
                 .add(Row.IDENTITY, 1)
                 .add(Row.DISPATCH, 2)
                 .add(Row.CONTROL, 1);
+    }
+
+    private static Reads attemptImportedOutcomeReads() {
+        // Retry verification already loaded the binding and Admission first. Verify its POS with
+        // the actual shard root, then read the Target payer and prove the imported allocation.
+        return attemptImportedBindingReads(true)
+                .add(Row.POSITION, 1)
+                .add(Row.AGGREGATE, 1)
+                .add(Row.DESCRIPTOR, 2);
     }
 
     private static Reads attemptNativeTrustReads() {
@@ -2041,6 +2051,10 @@ public final class TargetSourceOperationEnvelope {
                 .add(Row.ATTEMPT, 1)
                 .add(attemptGenerationReads(strict, terminal, historical))
                 .add(attemptRetryReads());
+        if (c.migration && !historical) {
+            // UNKNOWN additionally authenticates the payload owner and its applicable mutation frontiers.
+            reads.add(attemptImportedOutcomeReads()).add(attemptPayload(c), 1).add(Row.AGGREGATE, c.payloadV2 ? 2 : 1);
+        }
         if (retry) {
             reads.add(Row.QUEUE, 1);
         }
@@ -2110,6 +2124,8 @@ public final class TargetSourceOperationEnvelope {
                 .add(Row.DESCRIPTOR, 1); // evidence Admission plus current/first retry Admission proofs
         if (resolution) {
             reads.add(Row.POSITION, 1).add(Row.FIRST, 1).add(Row.DESCRIPTOR, 1);
+        } else if (c.migration && !historical && transport == 0) {
+            reads.add(attemptImportedOutcomeReads());
         }
         if (transport == 1) {
             reads.add(attemptNativeTrustReads());

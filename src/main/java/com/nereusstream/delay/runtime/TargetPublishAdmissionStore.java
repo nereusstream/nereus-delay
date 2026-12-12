@@ -8,6 +8,7 @@ import com.nereusstream.delay.protocol.StableCode;
 import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
 import com.nereusstream.delay.protocol.TargetMessageLocator;
+import com.nereusstream.delay.protocol.TargetMigrationRoot;
 import com.nereusstream.delay.protocol.TargetPublishAdmissionBody;
 import com.nereusstream.delay.protocol.TargetQueueState;
 import com.nereusstream.delay.protocol.TargetQuotaAttemptBudget;
@@ -29,6 +30,18 @@ import java.util.Objects;
 
 /** Source-ordered Target Admission: Message, strict barrier, attempt budget, result and position commit together. */
 public final class TargetPublishAdmissionStore {
+    /** Only a successful ordinary v4 Admission can consume its imported Claim's original allocation. */
+    static final class ImportedAdmission extends TargetQuotaStoreGate.ImportedWork {
+        private ImportedAdmission(
+                TargetStoreBackend.Reader reader,
+                TargetMigrationRoot root,
+                TargetQuotaIncarnation payer,
+                TargetQuotaMutation stamp) {
+            super(reader, root.owner(), payer, stamp, TargetQuotaGrantGate.Operation.ADMISSION);
+            stamp.requireAfter(root.activatedAt());
+        }
+    }
+
     /** Actual bounded Store read, not a caller-created assertion that Admission was applied. */
     public static final class Applied {
         private final SystemMutation image;
@@ -729,6 +742,7 @@ public final class TargetPublishAdmissionStore {
             throw new IllegalArgumentException("Target Admission mutation/source differs from its Shard scope");
         }
         final SystemMutationResult[] applied = new SystemMutationResult[1];
+        final ImportedAdmission[] imported = new ImportedAdmission[1];
         final Runnable[] sampleQualification = {() -> {}};
         final var sourceAccounting = new TargetSourceAccounting(
                         scope,
@@ -762,7 +776,8 @@ public final class TargetPublishAdmissionStore {
                     return mutationPlan;
                 },
                 TargetQuotaGrantGate.Operation.ADMISSION,
-                null);
+                null,
+                () -> imported[0]);
         final var batch = messages.prepareAccounted(
                 budget,
                 reader -> {
@@ -786,6 +801,7 @@ public final class TargetPublishAdmissionStore {
                                     List.of(new TargetMessageStore.Transition(projection.before(), projection.after()));
                             orders = projection.order() == null ? List.of() : List.of(projection.order());
                             extra.addAll(projection.extra());
+                            imported[0] = projection.imported();
                         } catch (StaleAdmission stale) {
                             rejection = StableCode.STALE_SYSTEM_MUTATION;
                         }
@@ -828,9 +844,18 @@ public final class TargetPublishAdmissionStore {
         return prepared.result;
     }
 
-    private record CurrentClaim(TargetMessageRecord message, TargetClaimRecord claim) {}
+    private record CurrentClaim(
+            TargetMessageRecord message,
+            TargetClaimRecord claim,
+            TargetMigrationRoot migration,
+            TargetQuotaIncarnation payer) {}
 
     private CurrentClaim currentClaim(final TargetStoreBackend.Reader reader, final TargetPublishAdmissionBody body) {
+        return currentClaim(reader, body, false);
+    }
+
+    private CurrentClaim currentClaim(
+            TargetStoreBackend.Reader reader, TargetPublishAdmissionBody body, boolean applying) {
         final TargetMessageLocator locator = body.locator();
         TargetMigrationStore.requireSendAllowed(reader, locator.messageId(), locator.generation());
         final byte[] messageKey = TargetKeyCodec.message(locator.messageId());
@@ -869,6 +894,8 @@ public final class TargetPublishAdmissionStore {
             throw new StaleAdmission();
         }
         TargetClaimStore.current(reader, before);
+        TargetMigrationRoot migration = null;
+        TargetQuotaIncarnation payer = null;
         if (body.materialized()) {
             if (!Arrays.equals(claim.canonicalBytes(), body.claimProof().canonicalBytes())) {
                 throw new StaleAdmission();
@@ -892,7 +919,15 @@ public final class TargetPublishAdmissionStore {
                                     bindingRaw, com.nereusstream.delay.protocol.TargetScheduleBinding.VALUE_TYPE)
                             .payload(),
                     scope.shard());
-            TargetMembershipStoreAuthority.requireImportedBinding(reader, scope, lineage, binding);
+            if (applying
+                    && body.bodyVersion() == TargetPublishAdmissionBody.MATERIALIZED_BODY_VERSION
+                    && binding.imported()) {
+                payer = target(reader, locator);
+                migration =
+                        TargetMembershipStoreAuthority.requireImportedBinding(reader, scope, lineage, binding, payer);
+            } else {
+                TargetMembershipStoreAuthority.requireImportedBinding(reader, scope, lineage, binding);
+            }
             final var identity = com.nereusstream.delay.protocol.CanonicalTargetPartition.decodeForStore(
                     identityKey,
                     TargetValueEnvelope.decode(
@@ -934,7 +969,7 @@ public final class TargetPublishAdmissionStore {
                 throw new StaleAdmission();
             }
         }
-        return new CurrentClaim(before, claim);
+        return new CurrentClaim(before, claim, migration, payer);
     }
 
     private AdmissionProjection admission(
@@ -945,7 +980,7 @@ public final class TargetPublishAdmissionStore {
             final TargetQuotaMutation stamp,
             final TargetPayloadSummaryLegacyPrefix.EventPermit legacyPrefix) {
         final var body = decision.body();
-        final var current = currentClaim(reader, body);
+        final var current = currentClaim(reader, body, true);
         final var before = current.message();
         final var claim = current.claim();
         final var locator = body.locator();
@@ -1009,13 +1044,7 @@ public final class TargetPublishAdmissionStore {
             }
         }
         final var root = root(reader);
-        final var targetIdentity = new TargetQuotaIdentity(
-                TargetQuotaIdentity.Kind.TARGET,
-                scope.shard(),
-                locator.accountingIncarnation(),
-                locator.target(),
-                null);
-        final var target = descriptor(reader, targetIdentity);
+        final var target = current.payer() == null ? target(reader, locator) : current.payer();
         final var attemptBudget = TargetQuotaAttemptBudget.admit(
                 locator,
                 scope.tenantScope(),
@@ -1112,7 +1141,11 @@ public final class TargetPublishAdmissionStore {
                     nextOwner.canonicalBytes()));
         }
         return new AdmissionProjection(
-                before, admitted, order.isEmpty() ? null : order.getFirst(), List.copyOf(receiptEdits));
+                before,
+                admitted,
+                order.isEmpty() ? null : order.getFirst(),
+                List.copyOf(receiptEdits),
+                current.migration() == null ? null : new ImportedAdmission(reader, current.migration(), target, stamp));
     }
 
     private List<TargetMessageStore.OrderTransition> strictOrder(
@@ -1201,6 +1234,16 @@ public final class TargetPublishAdmissionStore {
         return stamp;
     }
 
+    private TargetQuotaIncarnation target(TargetStoreBackend.Reader reader, TargetMessageLocator locator) {
+        final var identity = new TargetQuotaIdentity(
+                TargetQuotaIdentity.Kind.TARGET,
+                scope.shard(),
+                locator.accountingIncarnation(),
+                locator.target(),
+                null);
+        return descriptor(reader, identity);
+    }
+
     private TargetQuotaIncarnation root(final TargetStoreBackend.Reader reader) {
         final var identity = new TargetQuotaIdentity(
                 TargetQuotaIdentity.Kind.SHARD,
@@ -1255,5 +1298,6 @@ public final class TargetPublishAdmissionStore {
             TargetMessageRecord before,
             TargetMessageRecord after,
             TargetMessageStore.OrderTransition order,
-            List<TargetStoreBackend.Edit> extra) {}
+            List<TargetStoreBackend.Edit> extra,
+            ImportedAdmission imported) {}
 }

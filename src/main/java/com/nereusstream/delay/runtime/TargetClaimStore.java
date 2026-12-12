@@ -52,6 +52,17 @@ public final class TargetClaimStore {
         }
     }
 
+    static final class ImportedClaim extends TargetQuotaStoreGate.ImportedWork {
+        private ImportedClaim(
+                TargetStoreBackend.Reader reader,
+                TargetQuotaIncarnation root,
+                TargetQuotaIncarnation payer,
+                TargetQuotaMutation stamp,
+                TargetQuotaGrantGate.Operation operation) {
+            super(reader, root, payer, stamp, operation);
+        }
+    }
+
     private final TargetStoreBackend backend;
     private final TargetMessageStore messages;
     private final TargetQuotaScope scope;
@@ -115,6 +126,7 @@ public final class TargetClaimStore {
                         operationDigest,
                         policyHead.canonicalBytes());
         final var result = new TargetClaimRecord[1];
+        final var imported = new ImportedClaim[1];
         final var prepared = messages.prepareAccounted(
                 budget,
                 reader -> {
@@ -129,16 +141,8 @@ public final class TargetClaimStore {
                         throw new IllegalStateException("Target Claim lacks eligible current work");
                     }
                     final var queue = queue(reader, message);
-                    final byte[] bindingKey =
-                            TargetKeyCodec.scheduleBinding(message.locator().scheduleBindingDigest());
-                    final var binding = TargetScheduleBinding.decodeForStore(
-                            bindingKey,
-                            payload(reader, ColumnFamily.ID, bindingKey, TargetScheduleBinding.VALUE_TYPE),
-                            reader.shardId());
-                    binding.requireLocator(message.locator());
-                    binding.requireMessageSource(message.scheduleSource());
+                    final var binding = binding(reader, message);
                     binding.requireQueueProjection(queue);
-                    TargetMembershipStoreAuthority.requireImportedBinding(reader, scope, lineage, binding);
                     if (selected.nativeCandidate()
                             && nowEpochMs < Math.max(0, message.deliverAtEpochMs() - queue.nativeIndexLeadCapMs())) {
                         throw new IllegalStateException("Target native Claim precedes its pinned maximum lead");
@@ -176,13 +180,7 @@ public final class TargetClaimStore {
                             locator.accountingIncarnation(),
                             locator.target(),
                             null);
-                    final byte[] descriptorKey = identity.key();
-                    descriptorKey[0] = TargetKeyCodec.QUOTA_INCARNATION_TAG;
-                    final var descriptor = TargetQuotaIncarnation.decodeForStore(
-                            descriptorKey,
-                            payload(reader, ColumnFamily.META, descriptorKey, TargetQuotaIncarnation.VALUE_TYPE),
-                            scope.shard(),
-                            scope.tenantScope());
+                    final var descriptor = descriptor(reader, identity);
                     final var metadata = binding.intent().adapterMetadata();
                     final var adapter =
                             switch (metadata.kind()) {
@@ -216,6 +214,14 @@ public final class TargetClaimStore {
                         throw new IllegalStateException("Target Claim identity has already been used");
                     }
                     final var next = claim.claimed(message);
+                    if (binding.imported() && !selected.nativeCandidate()) {
+                        final var migration = TargetMembershipStoreAuthority.requireImportedBinding(
+                                reader, scope, lineage, binding, descriptor);
+                        imported[0] = new ImportedClaim(
+                                reader, migration.owner(), descriptor, operation, TargetQuotaGrantGate.Operation.CLAIM);
+                    } else {
+                        TargetMembershipStoreAuthority.requireImportedBinding(reader, scope, lineage, binding);
+                    }
                     result[0] = claim;
                     return new TargetMessageStore.Input(
                             List.of(new TargetMessageStore.Transition(message, next)),
@@ -232,7 +238,7 @@ public final class TargetClaimStore {
                                             TargetQuotaClaimCharge.VALUE_TYPE,
                                             charge.canonicalBytes())));
                 },
-                accounting(exactDigest, TargetQuotaDelta.LocalClaimKind.CLAIM));
+                accounting(exactDigest, TargetQuotaDelta.LocalClaimKind.CLAIM, imported));
         return new Prepared(this, prepared, result[0]);
     }
 
@@ -307,6 +313,7 @@ public final class TargetClaimStore {
             final OwnerIdentity currentOwner,
             final byte[] operationDigest) {
         Objects.requireNonNull(expected, "expected");
+        final var imported = new ImportedClaim[1];
         final var prepared = messages.prepareAccounted(
                 budget,
                 reader -> {
@@ -322,9 +329,11 @@ public final class TargetClaimStore {
                     final var charge = TargetQuotaClaimCharge.decode(
                             payload(reader, ColumnFamily.META, claim.chargeKey(), TargetQuotaClaimCharge.VALUE_TYPE));
                     claim.requireCharge(charge);
-                    localOperation(reader, operationDigest).requireStoreSuccessorOf(claim.creation());
+                    final var operation = localOperation(reader, operationDigest);
+                    operation.requireStoreSuccessorOf(claim.creation());
                     final var message = message(reader, claim.selected());
                     final var next = claim.revoked(message);
+                    imported[0] = importedRevoke(reader, message, claim, charge, operation);
                     return new TargetMessageStore.Input(
                             List.of(new TargetMessageStore.Transition(message, next)),
                             order(reader, message, next, false),
@@ -337,7 +346,7 @@ public final class TargetClaimStore {
                                             TargetQuotaClaimCharge.VALUE_TYPE,
                                             null)));
                 },
-                accounting(operationDigest, TargetQuotaDelta.LocalClaimKind.REVOKE));
+                accounting(operationDigest, TargetQuotaDelta.LocalClaimKind.REVOKE, imported));
         return new Prepared(this, prepared, expected);
     }
 
@@ -363,6 +372,7 @@ public final class TargetClaimStore {
         Objects.requireNonNull(recoveryOwner, "recoveryOwner");
         Objects.requireNonNull(authority, "recoveryAuthority");
         final byte[][] currentStore = new byte[1][];
+        final var imported = new ImportedClaim[1];
         final var prepared = messages.prepareAccounted(
                 budget,
                 reader -> {
@@ -405,6 +415,7 @@ public final class TargetClaimStore {
                     operation.requireStoreSuccessorOf(claim.creation());
                     authority.requireAuthorized(reader, claim, charge, message, operation);
                     final var next = claim.revoked(message);
+                    imported[0] = importedRevoke(reader, message, claim, charge, operation);
                     currentStore[0] = reader.metadata().storeIncarnation();
                     return new TargetMessageStore.Input(
                             List.of(new TargetMessageStore.Transition(message, next)),
@@ -418,7 +429,7 @@ public final class TargetClaimStore {
                                             TargetQuotaClaimCharge.VALUE_TYPE,
                                             null)));
                 },
-                accounting(operationDigest, TargetQuotaDelta.LocalClaimKind.REVOKE));
+                accounting(operationDigest, TargetQuotaDelta.LocalClaimKind.REVOKE, imported));
         return new Prepared(this, prepared, expected, Objects.requireNonNull(currentStore[0], "recovery Store"));
     }
 
@@ -513,14 +524,56 @@ public final class TargetClaimStore {
         });
     }
 
+    private ImportedClaim importedRevoke(
+            TargetStoreBackend.Reader reader,
+            TargetMessageRecord message,
+            TargetClaimRecord claim,
+            TargetQuotaClaimCharge charge,
+            TargetQuotaMutation operation) {
+        if (claim.selected().nativeCandidate()) {
+            return null;
+        }
+        final var binding = binding(reader, message);
+        if (!binding.imported()) {
+            return null;
+        }
+        final var payer = descriptor(reader, charge.primaryIdentity());
+        charge.requireDescriptor(payer);
+        final var migration =
+                TargetMembershipStoreAuthority.requireImportedBinding(reader, scope, lineage, binding, payer);
+        claim.creation().requireStoreSuccessorOf(migration.activatedAt());
+        return new ImportedClaim(
+                reader, migration.owner(), payer, operation, TargetQuotaGrantGate.Operation.CLAIM_REVOKE);
+    }
+
+    private static TargetScheduleBinding binding(TargetStoreBackend.Reader reader, TargetMessageRecord message) {
+        final byte[] key = TargetKeyCodec.scheduleBinding(message.locator().scheduleBindingDigest());
+        final var binding = TargetScheduleBinding.decodeForStore(
+                key, payload(reader, ColumnFamily.ID, key, TargetScheduleBinding.VALUE_TYPE), reader.shardId());
+        binding.requireLocator(message.locator());
+        binding.requireMessageSource(message.scheduleSource());
+        return binding;
+    }
+
+    private TargetQuotaIncarnation descriptor(TargetStoreBackend.Reader reader, TargetQuotaIdentity identity) {
+        final byte[] key = identity.key();
+        key[0] = TargetKeyCodec.QUOTA_INCARNATION_TAG;
+        return TargetQuotaIncarnation.decodeForStore(
+                key,
+                payload(reader, ColumnFamily.META, key, TargetQuotaIncarnation.VALUE_TYPE),
+                scope.shard(),
+                scope.tenantScope());
+    }
+
     private TargetMessageStore.AccountingAssembler accounting(
-            final byte[] digest, final TargetQuotaDelta.LocalClaimKind kind) {
+            final byte[] digest, final TargetQuotaDelta.LocalClaimKind kind, final ImportedClaim[] imported) {
         return grants.wrap(
                 new TargetLocalClaimAccounting(scope, lineage, digest, kind, quotaAuthority, maximumDomains),
                 kind == TargetQuotaDelta.LocalClaimKind.CLAIM
                         ? TargetQuotaGrantGate.Operation.CLAIM
                         : TargetQuotaGrantGate.Operation.CLAIM_REVOKE,
-                null);
+                null,
+                () -> imported[0]);
     }
 
     private static TargetQuotaMutation localOperation(final TargetStoreBackend.Reader reader, final byte[] digest) {

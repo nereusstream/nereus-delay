@@ -5,6 +5,7 @@ import com.nereusstream.delay.protocol.TargetQuotaAccounting;
 import com.nereusstream.delay.protocol.TargetQuotaGrantActivation;
 import com.nereusstream.delay.protocol.TargetQuotaIdentity;
 import com.nereusstream.delay.protocol.TargetQuotaIncarnation;
+import com.nereusstream.delay.protocol.TargetQuotaMutation;
 import com.nereusstream.delay.protocol.TargetQuotaScope;
 import com.nereusstream.delay.store.ColumnFamily;
 import com.nereusstream.delay.store.TargetKeyCodec;
@@ -14,6 +15,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.Supplier;
 
 /** Applies logical grant policy to actual activations and all-incarnation totals in the bounded mutation view. */
 public final class TargetQuotaStoreGate {
@@ -39,6 +42,75 @@ public final class TargetQuotaStoreGate {
     }
 
     public record Evaluation(TargetQuotaScope scope, TargetQuotaGrantGate.Decision decision) {}
+
+    /**
+     * Minted only by a Store's private, successful business decision for one imported entity. The same
+     * read view must still own every billed incarnation when the final (including SLO) edits are assembled.
+     */
+    abstract static sealed class ImportedWork
+            permits TargetCommandStore.ImportedCancellation,
+                    TargetClaimStore.ImportedClaim,
+                    TargetPublishAdmissionStore.ImportedAdmission,
+                    TargetPublishOutcomeStore.ImportedOutcome {
+        private final TargetStoreBackend.Reader original;
+        private final TargetQuotaIncarnation root;
+        private final TargetQuotaIncarnation payer;
+        private final TargetQuotaMutation stamp;
+        private final TargetQuotaGrantGate.Operation operation;
+
+        ImportedWork(
+                TargetStoreBackend.Reader reader,
+                TargetQuotaIncarnation root,
+                TargetQuotaIncarnation payer,
+                TargetQuotaMutation stamp,
+                TargetQuotaGrantGate.Operation operation) {
+            this.original = reader;
+            this.root = root;
+            this.payer = payer;
+            this.stamp = stamp;
+            this.operation = operation;
+        }
+
+        private void require(
+                TargetStoreBackend.Reader reader,
+                TargetQuotaIncarnation actual,
+                TargetQuotaGrantGate.Operation requested,
+                TargetQuotaTotalsDelta charges) {
+            if (reader != original
+                    || operation != requested
+                    || isIngress(operation)
+                    || !Arrays.equals(root.canonicalBytes(), actual.canonicalBytes())
+                    || !stamp.equals(charges.counters().mutation())
+                    || charges.changes().size() != 1) {
+                throw new IllegalStateException("imported work changed its Store, operation, root or billing scope");
+            }
+            final var prior = charges.counters().priorAggregate();
+            if (stamp.isLocalClaim()) {
+                stamp.requireStoreSuccessorOf(prior.mutation());
+                // The exact Claim and Delta stamps already agree on the ordinal. A Source-only
+                // advance may leave the aggregate behind and restart the local ordinal at one.
+                if (stamp.sequence() != reader.sourceSequence()
+                        || !stamp.source().equals(reader.source())) {
+                    throw new IllegalStateException("imported Claim changed its Source frontier");
+                }
+            } else {
+                stamp.requireAfter(prior.mutation());
+            }
+            final var total = charges.changes().getFirst();
+            if (total.prior() == null || !payer.scope().equals(total.next().scope())) {
+                throw new IllegalStateException("imported work lacks the original Target total");
+            }
+            total.prior().requireAggregate(prior);
+            total.next().requireAggregate(charges.counters().nextAggregate());
+            final var expected =
+                    Set.of(root.identity(), root.tenantIdentity(), payer.identity(), payer.tenantIdentity());
+            for (var change : charges.counters().changes()) {
+                if (change.prior() == null || !expected.contains(change.next().identity())) {
+                    throw new IllegalStateException("imported work borrowed a different quota incarnation");
+                }
+            }
+        }
+    }
 
     private final TargetQuotaScope scope;
     private final byte[] lineage;
@@ -72,7 +144,7 @@ public final class TargetQuotaStoreGate {
             final TargetStoreBackend.Mutation mutation,
             final TargetQuotaGrantGate.Operation operation,
             final TargetQuotaAccounting ingressAccounting,
-            final TargetCommandStore.ImportedCancellation cancellation) {
+            final ImportedWork imported) {
         Objects.requireNonNull(reader, "reader");
         Objects.requireNonNull(mutation, "mutation");
         Objects.requireNonNull(operation, "operation");
@@ -136,17 +208,17 @@ public final class TargetQuotaStoreGate {
             throw new IllegalStateException("logical gate has no applied mutation frontier");
         }
         root.latestMutation().requireAtOrBefore(frontier);
-        if (cancellation != null) {
-            if (operation != TargetQuotaGrantGate.Operation.CANCEL || ingressAccounting != null) {
-                throw new IllegalStateException("imported cancellation cannot authorize another operation");
+        if (imported != null) {
+            if (ingressAccounting != null) {
+                throw new IllegalStateException("imported work cannot authorize ingress");
             }
-            cancellation.require(reader, root, quota);
+            imported.require(reader, root, operation, quota);
         }
-        final var shardGrant = activation(reader, scope, cancellation);
+        final var shardGrant = activation(reader, scope, imported);
         final var evaluations = new ArrayList<Evaluation>();
         for (var change : quota.changes()) {
             final var targetScope = change.next().scope();
-            final var targetGrant = activation(reader, targetScope, cancellation);
+            final var targetGrant = activation(reader, targetScope, imported);
             if (targetGrant != null && change.prior() != null && targetGrant.allocation() == null) {
                 throw new IllegalStateException("existing Target total lacks its first grant allocation");
             }
@@ -179,6 +251,14 @@ public final class TargetQuotaStoreGate {
             final TargetMessageStore.AccountingAssembler accounting,
             final TargetQuotaGrantGate.Operation operation,
             final TargetQuotaAccounting ingressAccounting) {
+        return wrap(accounting, operation, ingressAccounting, () -> null);
+    }
+
+    TargetMessageStore.AccountingAssembler wrap(
+            final TargetMessageStore.AccountingAssembler accounting,
+            final TargetQuotaGrantGate.Operation operation,
+            final TargetQuotaAccounting ingressAccounting,
+            final Supplier<? extends ImportedWork> imported) {
         Objects.requireNonNull(accounting, "accounting");
         Objects.requireNonNull(operation, "operation");
         if (isIngress(operation) && ingressAccounting == null) {
@@ -186,7 +266,7 @@ public final class TargetQuotaStoreGate {
         }
         return (reader, business) -> {
             final var mutation = accounting.assemble(reader, business);
-            check(reader, mutation, operation, ingressAccounting);
+            check(reader, mutation, operation, ingressAccounting, imported.get());
             return mutation;
         };
     }
@@ -198,15 +278,13 @@ public final class TargetQuotaStoreGate {
     }
 
     private TargetQuotaGrantActivation activation(
-            final TargetStoreBackend.Reader reader,
-            final TargetQuotaScope expected,
-            final TargetCommandStore.ImportedCancellation cancellation) {
+            final TargetStoreBackend.Reader reader, final TargetQuotaScope expected, final ImportedWork imported) {
         final byte[] key = Bytes.concat(
                 new byte[] {TargetKeyCodec.QUOTA_GRANT_ACTIVATION_TAG, TargetKeyCodec.KEY_FORMAT},
                 expected.keySuffix());
         final byte[] raw = reader.get(ColumnFamily.META, key);
         if (raw == null) {
-            if (cancellation != null) {
+            if (imported != null) {
                 return null;
             }
             throw new IllegalStateException("logical grant activation is absent");
