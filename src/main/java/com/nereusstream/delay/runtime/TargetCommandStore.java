@@ -174,6 +174,18 @@ public final class TargetCommandStore {
         }
     }
 
+    /** Only a proven, still-RESERVED import can pay for the actual Commit decision and its result. */
+    static final class ImportedCommit extends TargetQuotaStoreGate.ImportedWork {
+        private ImportedCommit(
+                TargetStoreBackend.Reader reader,
+                com.nereusstream.delay.protocol.TargetMigrationRoot root,
+                TargetQuotaIncarnation payer,
+                TargetQuotaMutation stamp) {
+            super(reader, root.owner(), payer, stamp, TargetQuotaGrantGate.Operation.RESERVATION_COMMIT);
+            stamp.requireAfter(root.activatedAt());
+        }
+    }
+
     private final TargetStoreBackend backend;
     private final TargetMessageStore messages;
     private final TargetQuotaScope scope;
@@ -351,7 +363,7 @@ public final class TargetCommandStore {
         }
         final var result = new CommandResult[1];
         final var ingress = new TargetQuotaAccounting[1];
-        final var cancellation = new ImportedCancellation[1];
+        final var imported = new TargetQuotaStoreGate.ImportedWork[1];
         final Runnable[] sampleQualification = {() -> {}};
         final byte[] digest = command.canonicalFrameDigest();
         final var batch = messages.prepareAccountedWithQuotaRejection(
@@ -456,7 +468,7 @@ public final class TargetCommandStore {
                                     legacyPrefix);
                         }
                         decision = commitReservation(
-                                reader, command, body, stamp, root, reservationControls, payloadProofs);
+                                reader, command, body, stamp, root, reservationControls, payloadProofs, imported);
                     } else if (command.type() == CommandType.CANCEL) {
                         final CancelCommandBody body;
                         try {
@@ -480,7 +492,7 @@ public final class TargetCommandStore {
                                 command,
                                 body.precondition(),
                                 null,
-                                cancellation,
+                                imported,
                                 stamp,
                                 root,
                                 controls,
@@ -537,14 +549,15 @@ public final class TargetCommandStore {
                                     ? TargetQuotaGrantGate.Operation.PREPARE
                                     : TargetQuotaGrantGate.Operation.FIRST_SCHEDULE
                             : command.type() == CommandType.COMMIT_LARGE_SCHEDULE
-                                            && result[0].stableCode() == StableCode.SCHEDULED
+                                            && (result[0].stableCode() == StableCode.SCHEDULED
+                                                    || imported[0] instanceof ImportedCommit)
                                     ? TargetQuotaGrantGate.Operation.RESERVATION_COMMIT
                                     : command.type() == CommandType.RESCHEDULE
                                             ? TargetQuotaGrantGate.Operation.RESCHEDULE
                                             : TargetQuotaGrantGate.Operation.CANCEL;
                     // Preserve the original business capacity decision before charging mandatory certification.
                     final var baseline = accounting.assemble(reader, business);
-                    gate.check(reader, baseline, operation, ingress[0], cancellation[0]);
+                    gate.check(reader, baseline, operation, ingress[0], imported[0]);
                     final var sample = TargetSloObservationSamples.command(
                             reader, scope, lineage, command, stamp, business, samples);
                     sampleQualification[0] = sample.qualification();
@@ -556,7 +569,7 @@ public final class TargetCommandStore {
                     final var assembled =
                             accounting.withScopeFees(sample.scopeFees()).assemble(reader, observed);
                     try {
-                        gate.check(reader, assembled, operation, ingress[0], cancellation[0]);
+                        gate.check(reader, assembled, operation, ingress[0], imported[0]);
                     } catch (TargetQuotaStoreGate.Rejected capacity) {
                         throw new IllegalStateException(
                                 ("required Target certification evidence cannot downgrade the original "
@@ -943,7 +956,8 @@ public final class TargetCommandStore {
             TargetQuotaMutation stamp,
             TargetQuotaIncarnation root,
             TargetReservationControls.Authority closures,
-            PayloadProofControls proofs) {
+            PayloadProofControls proofs,
+            TargetQuotaStoreGate.ImportedWork[] imported) {
         final var source = stamp.source();
         final byte[] lookupKey =
                 Bytes.concat(new byte[] {TargetKeyCodec.RESERVATION_LOOKUP_TAG, 1}, body.reservationId());
@@ -988,7 +1002,6 @@ public final class TargetCommandStore {
                     reader.aggregate().mutation());
         }
         final var owner = descriptor(reader, payloadOwner.primaryIdentity());
-        requirePayloadAttribution(reader, owner, payloadOwner);
         final byte[] bindingKey =
                 TargetKeyCodec.scheduleBinding(reservation.locator().scheduleBindingDigest());
         final var binding = TargetScheduleBinding.decodeForStore(
@@ -996,7 +1009,15 @@ public final class TargetCommandStore {
                 payload(reader, ColumnFamily.ID, bindingKey, TargetScheduleBinding.VALUE_TYPE),
                 scope.shard());
         reservation.requireBinding(binding);
-        TargetMembershipStoreAuthority.requireImportedReservation(reader, scope, lineage, reservation, binding);
+        final var migration = TargetMembershipStoreAuthority.requireImportedReservation(
+                reader, scope, lineage, reservation, binding, owner);
+        if (migration != null
+                && binding.schemaVersion() == 2
+                && payloadOwner.mutation().sequence() == owner.allocation().sequence()) {
+            owner.requireImportedPayloadOwner(payloadOwner, binding, migration.plan());
+        } else {
+            owner.requirePayloadOwner(payloadOwner);
+        }
         payloadOwner.requireInitialBinding(binding);
         final var prepare = PrepareLargeScheduleBody.decode(binding.canonicalBody());
         final byte[] queueKey = TargetKeyCodec.state(binding.target());
@@ -1017,6 +1038,13 @@ public final class TargetCommandStore {
             }
             if (reader.get(ColumnFamily.ID, TargetKeyCodec.message(command.delayMessageId())) != null) {
                 throw new IllegalStateException("uncommitted reservation already owns a Message");
+            }
+            if (migration != null
+                    && reservation.migrationOrigin().originalStatus() == PayloadReservationStatus.RESERVED
+                    && reservation
+                            .mutation()
+                            .equals(reservation.migrationOrigin().importedAt())) {
+                imported[0] = new ImportedCommit(reader, migration, owner, stamp);
             }
             if (effectiveStatus == PayloadReservationStatus.ABANDONED) {
                 return unchanged(rejected(StableCode.PAYLOAD_RESERVATION_CLOSED, source), owner);
@@ -1284,7 +1312,7 @@ public final class TargetCommandStore {
             PreparedCommand command,
             MessagePrecondition precondition,
             RescheduleCommandBody reschedule,
-            ImportedCancellation[] cancellation,
+            TargetQuotaStoreGate.ImportedWork[] imported,
             TargetQuotaMutation stamp,
             TargetQuotaIncarnation root,
             CancellationControls controls,
@@ -1353,7 +1381,7 @@ public final class TargetCommandStore {
             final var migration =
                     TargetMembershipStoreAuthority.requireImportedBinding(reader, scope, lineage, binding, owner);
             stamp.requireAfter(migration.activatedAt());
-            cancellation[0] = new ImportedCancellation(reader, migration.owner(), owner, stamp);
+            imported[0] = new ImportedCancellation(reader, migration.owner(), owner, stamp);
         }
         if ((precondition.expectedGeneration() != null
                         && precondition.expectedGeneration()

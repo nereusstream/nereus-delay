@@ -1117,6 +1117,8 @@ public final class TargetSourceOperationEnvelope {
         final var ownerChoices = new Row[] {Row.PAYLOAD_V1, Row.PAYLOAD};
         for (var owner : ownerChoices) {
             final var commitReads = new Reads()
+                    // Beyond commandPrelude's root ID, both descriptors, reservation and owner check the frontier.
+                    .add(Row.AGGREGATE, 4)
                     .add(Row.RESERVATION, 4)
                     .add(owner, 1)
                     .add(Row.DESCRIPTOR, 1)
@@ -1125,7 +1127,12 @@ public final class TargetSourceOperationEnvelope {
                     .add(Row.MESSAGE, 1, false)
                     .add(commandReservationControls());
             if (c.migration) {
-                commitReads.add(commandPayloadAttribution(c)).add(commandImportedReservation(c));
+                // Commit shares the authenticated binding, payer and A with payload attribution.
+                // A RESERVED import also checks all four stored projections against their own origins.
+                commitReads
+                        .add(importedBindingReads(true))
+                        .add(Row.RESERVATION, 4)
+                        .add(Row.MIGRATION_ORIGIN, 4);
             }
             // A terminal reservation can read its released history (or its retained Message) and
             // still write only the Command results. The successful reservation transition is a different path.
@@ -1137,7 +1144,9 @@ public final class TargetSourceOperationEnvelope {
                     new Reads()
                             .add(commitReads)
                             .add(Reads.either(
-                                    new Reads(), new Reads().add(Row.MESSAGE, 1), retirementPayloadReclaim(c))),
+                                    new Reads(),
+                                    new Reads().add(Row.MESSAGE, 1),
+                                    retirementPayloadReclaim(c).add(Row.AGGREGATE, 1))),
                     2,
                     0,
                     1,

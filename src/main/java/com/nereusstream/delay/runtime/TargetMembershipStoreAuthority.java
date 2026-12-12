@@ -192,12 +192,21 @@ public final class TargetMembershipStoreAuthority {
             byte[] lineage,
             TargetReservationRecord reservation,
             TargetScheduleBinding binding) {
+        requireImportedReservation(reader, scope, lineage, reservation, binding, null);
+    }
+
+    /** Reuse the same authenticated A, binding and reservation origins when Commit needs the original payer. */
+    static com.nereusstream.delay.protocol.TargetMigrationRoot requireImportedReservation(
+            TargetStoreBackend.Reader reader,
+            TargetQuotaScope scope,
+            byte[] lineage,
+            TargetReservationRecord reservation,
+            TargetScheduleBinding binding,
+            com.nereusstream.delay.protocol.TargetQuotaIncarnation payer) {
         if (reservation.migrationOrigin() == null) {
-            return;
+            return null;
         }
-        requireImportedBinding(reader, scope, lineage, binding);
-        final var root = Objects.requireNonNull(TargetMigrationStore.decodeRoot(reader.get(
-                ColumnFamily.META, com.nereusstream.delay.protocol.TargetMigrationRoot.keyFor(scope.shard()))));
+        final var root = requireImportedBinding(reader, scope, lineage, binding, payer);
         reservation.migrationOrigin().requirePlan(root.plan(), binding);
         if (reservation.status() == PayloadReservationStatus.RESERVED
                 || reservation.mutation().equals(reservation.migrationOrigin().importedAt())) {
@@ -231,6 +240,7 @@ public final class TargetMembershipStoreAuthority {
                         .requireRow(location.getKey(), location.getValue(), raw);
             }
         }
+        return root;
     }
 
     public static TargetMembershipAuthority.AppliedGrant resolve(

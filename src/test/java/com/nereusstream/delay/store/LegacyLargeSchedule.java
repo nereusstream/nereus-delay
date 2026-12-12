@@ -2,6 +2,7 @@ package com.nereusstream.delay.store;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -12,9 +13,11 @@ import com.nereusstream.delay.protocol.AdapterMetadata;
 import com.nereusstream.delay.protocol.AuthorIdentity;
 import com.nereusstream.delay.protocol.Bytes;
 import com.nereusstream.delay.protocol.CanonicalLaneTuple;
+import com.nereusstream.delay.protocol.CanonicalPayloadCommitProof;
 import com.nereusstream.delay.protocol.CanonicalProtobuf;
 import com.nereusstream.delay.protocol.CanonicalScheduleIntent;
 import com.nereusstream.delay.protocol.CanonicalTargetPartition;
+import com.nereusstream.delay.protocol.CommandId;
 import com.nereusstream.delay.protocol.CommitLargeScheduleBody;
 import com.nereusstream.delay.protocol.CompatibleControlSnapshot;
 import com.nereusstream.delay.protocol.ControlRef;
@@ -42,6 +45,7 @@ import com.nereusstream.delay.protocol.PublishAdmissionBody;
 import com.nereusstream.delay.protocol.QuotaGrantRef;
 import com.nereusstream.delay.protocol.RetryPolicyRef;
 import com.nereusstream.delay.protocol.ScheduleBinding;
+import com.nereusstream.delay.protocol.SelfRoutingId;
 import com.nereusstream.delay.protocol.ShardId;
 import com.nereusstream.delay.protocol.ShardSubject;
 import com.nereusstream.delay.protocol.SourcePosition;
@@ -51,6 +55,7 @@ import com.nereusstream.delay.protocol.SystemMutation;
 import com.nereusstream.delay.protocol.SystemMutationType;
 import com.nereusstream.delay.protocol.TargetDispatchCompatibility;
 import com.nereusstream.delay.protocol.TargetPartitionPolicy;
+import com.nereusstream.delay.protocol.TargetScheduleBinding;
 import com.nereusstream.delay.protocol.UploadHandleKind;
 import com.nereusstream.delay.runtime.AdmissionGate;
 import com.nereusstream.delay.runtime.ApplyStatus;
@@ -67,12 +72,16 @@ import com.nereusstream.delay.runtime.PayloadReservationStatus;
 import com.nereusstream.delay.runtime.RuntimeReadiness;
 import com.nereusstream.delay.runtime.ScheduleResolver;
 import com.nereusstream.delay.runtime.SystemMutationResult;
+import com.nereusstream.delay.runtime.TargetCommandStore;
 import com.nereusstream.delay.runtime.TimelineWorkRef;
 import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
 import java.security.PublicKey;
+import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 
 /** Original Registry Prepare and immutable object evidence. The caller chooses the checkpoint cut around Commit. */
 record LegacyLargeSchedule(
@@ -87,7 +96,12 @@ record LegacyLargeSchedule(
         PublicKey controlKey,
         FilesystemPayloadObjectStore objects,
         OpaquePayloadUploadHandle handle,
+        DifferentAddressProof differentAddress,
         boolean physicalLog) {
+    private interface DifferentAddressProof {
+        CanonicalPayloadCommitProof sign();
+    }
+
     // A seven-byte object takes the real large-payload path with this local three-byte inline limit.
     private static final DelayShardConfig CONFIG =
             new DelayShardConfig(10_000, 1, 20_000, 10, 65_536, 1, 3, 65_536, 10_000);
@@ -233,7 +247,31 @@ record LegacyLargeSchedule(
                 control.getPublic(),
                 objects,
                 response.issued(),
+                () -> signDifferentAddress(attestation.proof(), signing.getPrivate()),
                 physicalLog);
+    }
+
+    private static CanonicalPayloadCommitProof signDifferentAddress(CanonicalPayloadCommitProof proof, PrivateKey key) {
+        final byte[] otherKey = proof.objectKey();
+        final int last = otherKey.length - 1;
+        otherKey[last] = (byte) (otherKey[last] == '0' ? '1' : '0');
+        return CanonicalPayloadCommitProof.signed(
+                proof.reservationId(),
+                proof.tenantRoutingScope(),
+                proof.routeIncarnationUuid(),
+                proof.partition(),
+                proof.delayMessageId(),
+                proof.objectStoreProfile(),
+                proof.trustSetVersion(),
+                proof.proofKeyVersion(),
+                proof.container(),
+                otherKey,
+                proof.immutableObjectVersion(),
+                proof.etag(),
+                proof.length(),
+                proof.payloadSha256(),
+                proof.notAfterEpochMs(),
+                key);
     }
 
     private static SystemMutation activate(
@@ -277,11 +315,7 @@ record LegacyLargeSchedule(
         return applier(copy, null, trust, physicalLog);
     }
 
-    void requirePrepared(ShardStore store) {
-        final var shard = reopen(store);
-        final var cut = receipt.appliedSourcePosition();
-        assertEquals(cut, store.appliedShardLogPosition());
-        assertEquals(2, store.shardMutationSequence());
+    private void requireTrustActivation(DelayShard shard) {
         assertTrue(activation.verifySignature(controlKey));
         assertEquals(
                 SystemMutationResult.from(
@@ -292,7 +326,72 @@ record LegacyLargeSchedule(
                 shard.payloadProofTrustSetControlState()
                         .activeTrustSetPosition()
                         .orElseThrow());
-        assertTrue(shard.payloadProofTrustSetControlState().activatedAt(trust.ref(), cut));
+        assertTrue(shard.payloadProofTrustSetControlState().activatedAt(trust.ref(), receipt.appliedSourcePosition()));
+    }
+
+    PreparedCommand targetCommit(DelayShard old, SourcePosition at) {
+        return targetCommit(old, at, false);
+    }
+
+    PreparedCommand differentAddressCommit(DelayShard old, SourcePosition at) {
+        return targetCommit(old, at, true);
+    }
+
+    /** Read the still-reserved old identity and the immutable upload before entering Target preparation. */
+    private PreparedCommand targetCommit(DelayShard old, SourcePosition at, boolean wrongAddress) {
+        final var prior = old.lastAppliedSourcePosition();
+        SourceReplaySuccessor.strictKafka().validate(prior, at);
+        assertTrue(at.compareTo(prior) > 0);
+        final var cut = receipt.appliedSourcePosition();
+        requireTrustActivation(old);
+        assertTrue(old.matchesCommandHash(prepare.commandId(), prepare.commandHash()));
+        assertTrue(old.matchesCommandPosition(prepare.commandId(), cut));
+        assertEquals(
+                new CommandResult(ApplyStatus.APPLIED, StableCode.OK, -1, 0, null, cut.canonicalBytes()),
+                old.getCommandResult(prepare.commandId()));
+        assertEquals(binding, old.getScheduleBinding(prepare.delayMessageId()));
+        assertNull(old.getMessage(prepare.delayMessageId()));
+        assertArrayEquals(
+                reserved.encode(), old.getReservation(receipt.reservationId()).encode());
+        final long now = at.brokerPersistenceTimeEpochMs();
+        final var original = verifiedProof(now);
+        final var proof = wrongAddress ? differentAddress.sign() : original;
+        if (wrongAddress) {
+            assertFalse(Arrays.equals(receipt.objectKey(), proof.objectKey()));
+            assertTrue(PayloadProofTrustSet.fromSemantic(trust).verifies(proof, now));
+        }
+        assertTrue(
+                old.payloadProofTrustSetControlState().firstSeenIssuanceOpen(trust.ref(), proof.proofKeyVersion(), at));
+        final int suffix = wrongAddress ? 3 : 2;
+        final var id = new CommandId(SelfRoutingId.fromLogicalUuid(
+                        at.shardId(), new UUID((now << 16) | 0x7000L | suffix, 0x8000000000000000L | suffix))
+                .bytes());
+        assertNull(old.getCommandResult(id));
+        return PreparedCommand.commitLarge(
+                at.shardId(), id, prepare.delayMessageId(), receipt.reservationId(), proof, Math.addExact(now, 1000));
+    }
+
+    TargetCommandStore.PayloadProofAuthority targetProofs(
+            DelayShard old, TargetScheduleBinding target, SourcePosition at) {
+        assertTrue(target.imported());
+        assertEquals(prepare.delayMessageId(), target.messageId());
+        assertEquals(prepare.type(), target.commandType());
+        assertArrayEquals(prepare.canonicalBody(), target.canonicalBody());
+        assertEquals(receipt.appliedSourcePosition(), target.bindingSource());
+        final var controls = old.payloadProofTrustSetControlState();
+        assertEquals(activationSource, controls.activeTrustSetPosition().orElseThrow());
+        assertTrue(controls.activatedAt(trust.ref(), target.bindingSource()));
+        final var proof = CommitLargeScheduleBody.decode(commit.canonicalBody()).proof();
+        assertTrue(controls.firstSeenIssuanceOpen(trust.ref(), proof.proofKeyVersion(), at));
+        return new TargetCommandStore.PayloadProofAuthority(trust, controls);
+    }
+
+    void requirePrepared(ShardStore store) {
+        final var shard = reopen(store);
+        final var cut = receipt.appliedSourcePosition();
+        assertEquals(cut, store.appliedShardLogPosition());
+        assertEquals(2, store.shardMutationSequence());
+        requireTrustActivation(shard);
         // Same-position replay checks the original first record, hash, tuple and POSITION without a new write.
         final long sequence = store.latestSequenceNumber();
         final var first = shard.apply(prepare, cut);
@@ -386,12 +485,23 @@ record LegacyLargeSchedule(
 
     void requireCustody(PayloadReservation original, PayloadReservationReceipt actualReceipt) {
         assertArrayEquals(receipt.frame(), actualReceipt.frame());
-        assertEquals(receipt, objects.reservationReceipt(reserved));
         assertArrayEquals(reserved.encode(), original.receiptAnchor().encode());
         final var position = physicalLog && original.status() == PayloadReservationStatus.RESERVED
                 ? (KafkaSourcePosition) receipt.appliedSourcePosition()
                 : commitPosition(original);
-        final long now = position.brokerLogAppendTimeEpochMs();
+        verifiedProof(position.brokerLogAppendTimeEpochMs());
+        if (original.status() == PayloadReservationStatus.RESERVED) {
+            assertArrayEquals(reserved.encode(), original.encode());
+            return;
+        }
+        final var reference = committedPayload();
+        final var expected = reserved.withLifecycle(
+                PayloadReservationStatus.COMMITTED, reserved.stateVersion() + 1, position.canonicalBytes(), reference);
+        assertArrayEquals(expected.encode(), original.encode());
+    }
+
+    private CanonicalPayloadCommitProof verifiedProof(long now) {
+        assertEquals(receipt, objects.reservationReceipt(reserved));
         // The filesystem adapter re-reads and hashes the immutable object before returning its cached signature.
         final var observed = objects.attest(receipt, handle, now);
         if (observed.outcome() == PayloadAttestationOutcome.OBJECT_IDENTITY_CONFLICT) {
@@ -412,14 +522,7 @@ record LegacyLargeSchedule(
         assertArrayEquals(
                 CanonicalLaneTuple.project(binding.canonicalLaneTuple()).tenantRouteScopeDigest(),
                 proof.tenantRoutingScope());
-        if (original.status() == PayloadReservationStatus.RESERVED) {
-            assertArrayEquals(reserved.encode(), original.encode());
-            return;
-        }
-        final var reference = committedPayload();
-        final var expected = reserved.withLifecycle(
-                PayloadReservationStatus.COMMITTED, reserved.stateVersion() + 1, position.canonicalBytes(), reference);
-        assertArrayEquals(expected.encode(), original.encode());
+        return observed.proof();
     }
 
     PayloadReference committedPayload() {

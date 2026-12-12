@@ -94,6 +94,29 @@ class TargetSourceOperationEnvelopeTest {
     }
 
     @Test
+    void importedCommitSharesTheBindingProofAcrossAllReservationProjections() throws ReflectiveOperationException {
+        final var ordinary = directReads("commandFamilies", false);
+        final var migrated = directReads("commandFamilies", true);
+        for (var path : List.of(
+                "command/commit/PAYLOAD/1/no-sample",
+                "command/commit/PAYLOAD_V1/1/retained-other-barrier/no-sample",
+                "command/commit-strict-rejected-after-reservation-projection/PAYLOAD/no-sample",
+                "command/commit-existing-reservation-result/PAYLOAD/no-sample")) {
+            final var reads = migrated.get(path);
+            final var base = ordinary.get(path);
+            assertEquals(25, records(reads) - records(base), path);
+            assertEquals(1, countReads(reads, "MIGRATION"), path);
+            assertEquals(1, countReads(reads, "MIGRATION_PREFIX"), path);
+            assertEquals(2, countReads(reads, "BINDING"), path);
+            assertEquals(10, countReads(reads, "MIGRATION_ORIGIN"), path);
+            assertEquals(4, countReads(reads, "RESERVATION") - countReads(base, "RESERVATION"), path);
+            final boolean releasedHistory = path.startsWith("command/commit-existing-reservation-result/");
+            assertEquals(releasedHistory ? 6 : 5, countReads(base, "AGGREGATE"), path);
+            assertEquals(2, countReads(reads, "AGGREGATE") - countReads(base, "AGGREGATE"), path);
+        }
+    }
+
+    @Test
     void importedCancellationBudgetsTheAllocationAndPrefixProofEvenForAnExistingTerminal() throws Exception {
         final var envelope = TargetSourceOperationEnvelope.class;
         final var type = Class.forName(envelope.getName() + "$Capabilities");

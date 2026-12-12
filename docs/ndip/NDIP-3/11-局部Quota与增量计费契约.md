@@ -1694,6 +1694,11 @@ first-seen/dedupe、费用所有权/原 reserve、签名/完整 grant 分配保�
 唯一原 Target 的 prior/next total、两级 aggregate 及对应 counter 和镜像。已存在的
 grant 和首次分配沿原门校验。损坏、缺少实体、无原 total 或仅有操作标签均不授予资格。
 
+- 对 A 后首次 Commit，只有命中真实导入的 RESERVED 预约并验证原分配、四份投影、
+  绑定、原回执和全部关闭依据，才能按 RESERVATION_COMMIT 结算。成功与确定性
+  证明拒绝均由原 Target 支付 COMMAND 和 RESULT，Shard 支付 POSITION。拒绝时
+  预约和对象占用保持，外部授权读取不完整仍中止。未命中、历史 COMMITTED 及
+  非迁移命令不能借此获得资格。
 - Cancel 的适用范围见 §32。普通 Claim 先核实际可发送的 Message、队首、控制与域、
   费用及原授权。撤销从实库 Claim 和原 charge 重新取证，接管撤销另需原恢复授权。
   两者保留 LocalClaimAuthority，只递增同一 Source 前沿的本地 ordinal。
