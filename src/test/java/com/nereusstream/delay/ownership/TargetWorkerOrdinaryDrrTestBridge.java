@@ -31,6 +31,28 @@ public final class TargetWorkerOrdinaryDrrTestBridge {
             final TargetWorkerOrdinaryDrr.Limits limits,
             final SchedulerBudget turnBudget,
             final Function<TargetHeadCostProbe.Cost, Supplier<TargetClaimRecord>> select) {
+        return eligibleClaimTurns(
+                shard,
+                queues,
+                costs,
+                authority,
+                budgets,
+                now,
+                limits,
+                turnBudget,
+                cost -> Optional.of(select.apply(cost)));
+    }
+
+    public static Supplier<TargetWorkerOrdinaryDrr.Turn<TargetClaimRecord>> eligibleClaimTurns(
+            final ShardId shard,
+            final TargetQueueSnapshotReader queues,
+            final TargetHeadCostProbe costs,
+            final TargetStoreBackend.ReadAuthority authority,
+            final Supplier<BoundedReadBudget> budgets,
+            final long now,
+            final TargetWorkerOrdinaryDrr.Limits limits,
+            final SchedulerBudget turnBudget,
+            final Function<TargetHeadCostProbe.Cost, Optional<Supplier<TargetClaimRecord>>> select) {
         final var page = queues.scan(budgets.get(), null, 2, authority);
         assertTrue(page.complete());
         assertEquals(1, page.entries().size());
@@ -66,7 +88,7 @@ public final class TargetWorkerOrdinaryDrrTestBridge {
         final var drr = new TargetWorkerOrdinaryDrr(view, limits, reads, System::nanoTime, true);
         final TargetWorkerOrdinaryDrr.Selector<TargetClaimRecord> selector = (source, cost) -> {
             assertEquals(shard, source);
-            return Optional.of(select.apply(cost)::get);
+            return select.apply(cost).map(action -> action::get);
         };
         final var frozen = drr.freezeFirstPass(now, turnBudget, selector);
         assertEquals(TargetWorkerOrdinaryDrr.FreezeStop.READY, frozen.stop());

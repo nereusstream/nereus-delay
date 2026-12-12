@@ -300,6 +300,10 @@ public final class TargetBaselineKafkaBroker implements AutoCloseable {
                 + " partition=0 offset=" + offset + " sourceRecords=" + sourceRecords);
     }
 
+    public void requireOnlyPublished(TargetOrdinaryPublishRequest request) {
+        requireBusinessRecord(request, requireSingleCommitted(targetTopic, targetId, 0, 0));
+    }
+
     public void requireCommittedTransaction(
             TargetOrdinaryPublishRequest request, KafkaClientArtifactTargetReceiptReader.Observation observation)
             throws Exception {

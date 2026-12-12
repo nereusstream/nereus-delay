@@ -186,6 +186,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     private final OwnerIdentity owner;
     private final TargetChannelIdentity channel;
     private final Queue queue;
+    private final int maximumDomains;
     private final KafkaSourcePosition rootSource;
     private final List<OriginalControl> originalControls = new ArrayList<>();
     private final List<OriginalProfileUse> originalProfileUses = new ArrayList<>();
@@ -403,6 +404,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         this.artifacts = artifacts;
         this.source = source;
         this.nativePolicy = nativePolicy;
+        maximumDomains = seed.maximumDomains();
         final var profiles = queueProfiles(
                 physical,
                 fixture.scope.shard(),
@@ -410,7 +412,13 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 member,
                 nativePolicy == null ? 0 : TargetNativePublicationTestPolicy.LEAD_CAP);
         dispatch = profiles.dispatch();
-        controls = profiles.controls();
+        controls = seed.previous() == null
+                ? profiles.controls()
+                : new TargetControlScope(
+                        physical.id(),
+                        fixture.scope.shard(),
+                        List.of(),
+                        List.of(Bytes.sha256(Bytes.utf8("independent-permit-group"), physical.canonicalBytes())));
         destination = profiles.destination();
         capability = profiles.capability();
         final var actor = new ControlAuthorizationContext(
@@ -435,7 +443,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 rootSource,
                 System.currentTimeMillis(),
                 WINDOW_MS,
-                nativePolicy == null ? 1_000 : TargetNativePublicationTestPolicy.LEAD,
+                nativePolicy != null ? TargetNativePublicationTestPolicy.LEAD : seed.previous() == null ? 1_000 : 1_200,
                 WINDOW_MS,
                 retryPolicy.ref(),
                 seed,
@@ -448,7 +456,14 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             originalControls.addAll(nativePolicy.originalControls());
         }
         originalProfileUses.addAll(queue.profileUses());
-        final var templateChannel = channel(fixture, destination, dispatch, controls, queue.allocation(), 1);
+        final var templateChannel = channel(
+                fixture,
+                destination,
+                dispatch,
+                controls,
+                queue.allocation(),
+                1,
+                message().locator().domain());
         final var oldLease = templateChannel.credentialLease();
         channel = channelOpening == null
                 ? new TargetChannelIdentity(
@@ -494,7 +509,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 channelInputs.activatedChannelSlots(),
                 owner);
         apply(
-                new TargetChannelControlStore(backend, fixture.scope, fixture.lineage, 16, 1),
+                new TargetChannelControlStore(backend, fixture.scope, fixture.lineage, 16, maximumDomains),
                 store,
                 created,
                 at,
@@ -627,7 +642,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 next,
                 now + WINDOW_MS);
         final var at = source.append(command);
-        commitSchedule(fixture, backend, command, at, queue.commandPolicy(), queue.schedules());
+        commitSchedule(fixture, backend, command, at, queue.commandPolicy(), queue.schedules(), maximumDomains);
         assertEquals(at, store.appliedShardLogPosition());
         assertEquals(GenerationAggregateState.SCHEDULED, message(store, command).aggregateState());
         originalProfileUses.add(new OriginalProfileUse(destination, at, queue.profiles()));
@@ -836,18 +851,20 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                                 TargetQueueState.VALUE_TYPE)
                         .payload()),
                 (a, b) -> guard());
-        final var domain = queueState.domains().getFirst();
+        final var domain = queueState.domains().get(channel.context().domain().slot());
         final var head = nativePolicy == null ? domain.ordinaryHead() : domain.nativeHead();
         assertNotNull(head);
-        final var cost = new TargetHeadCostProbe(backend, fixture.scope, 1).probe(budget(), head, (a, b) -> guard());
+        final var cost = new TargetHeadCostProbe(backend, fixture.scope, maximumDomains)
+                .probe(budget(), head, (a, b) -> guard());
         final var priorSource = store.appliedShardLogPosition();
-        final var claims = new TargetClaimStore(backend, fixture.scope, fixture.lineage, 1, (kind, delta) -> {
-            assertEquals(TargetQuotaDelta.LocalClaimKind.CLAIM, kind);
-            assertEquals(priorSource, delta.mutation().source());
-            if (!delta.mutation().isLocalClaim()) {
-                throw new IllegalStateException("Claim must retain the original Source frontier");
-            }
-        });
+        final var claims =
+                new TargetClaimStore(backend, fixture.scope, fixture.lineage, maximumDomains, (kind, delta) -> {
+                    assertEquals(TargetQuotaDelta.LocalClaimKind.CLAIM, kind);
+                    assertEquals(priorSource, delta.mutation().source());
+                    if (!delta.mutation().isLocalClaim()) {
+                        throw new IllegalStateException("Claim must retain the original Source frontier");
+                    }
+                });
         final var time = clock(now);
         final var currentPolicy = nativePolicy == null ? null : nativePolicy.currentPolicy();
         final var publication = nativePolicy == null
@@ -865,6 +882,25 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                         bytes(32, 0x95),
                         nativeDecision(cost, publication, priorSource, time).policyHeadRef());
         claims.commit(claim, (a, b, c) -> guard());
+        return admitClaim(claim.claim(), time, kafka, currentPolicy, publication, priorSource);
+    }
+
+    TargetPublishAdmissionStore.Applied admitOrdinaryClaim(TargetClaimRecord claim) throws Exception {
+        if (admission != null || nativePolicy != null || !owner.equals(claim.owner())) {
+            throw new IllegalStateException("expected the original ordinary Claim of this Owner");
+        }
+        claim.requireCurrent(message());
+        return admitClaim(claim, clock(System.currentTimeMillis()), null, null, null, store.appliedShardLogPosition());
+    }
+
+    private TargetPublishAdmissionStore.Applied admitClaim(
+            TargetClaimRecord claim,
+            TrustedUtcIntervalEvidence time,
+            KafkaReceiptPreparation kafka,
+            com.nereusstream.delay.semantic.TargetNativePolicyAuthority currentPolicy,
+            com.nereusstream.delay.semantic.TargetNativePolicyAuthority.Publication publication,
+            SourcePosition priorSource)
+            throws Exception {
         assertEquals(CurrentSendWorkKind.CLAIMED, message().runtime().currentWorkKind());
         final long[] reserve = new long[CapacityDimension.COUNT];
         reserve[CapacityDimension.RESULT_BYTES.wireValue() - 1] = 64 << 10;
@@ -872,7 +908,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         final var admissions = admissions();
         final var body = admissions.prepareBody(
                 budget(),
-                claim.claim(),
+                claim,
                 channel,
                 capability.ref(),
                 artifacts.setDigest(),
@@ -1098,7 +1134,8 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                                             assertEquals(originalOutcomeSource, outcomeAt);
                                             evidence.requireOrdinaryTargetPublishedBinding(publication);
                                         }));
-        final var outcomes = new TargetPublishOutcomeStore(backend, fixture.scope, fixture.lineage, 16, 1, 1);
+        final var outcomes =
+                new TargetPublishOutcomeStore(backend, fixture.scope, fixture.lineage, 16, 1, maximumDomains);
         final var result = outcomes.commit(
                 outcomes.prepareFirst(budget(), signed, outcomeSource, (scope, writer, image, at) -> {
                     requireWriter(scope, writer, image, signed, at, outcomeSource);
@@ -1207,7 +1244,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
     }
 
     private TargetPublishAdmissionStore admissions() {
-        return new TargetPublishAdmissionStore(backend, fixture.scope, fixture.lineage, 16, 1, 1);
+        return new TargetPublishAdmissionStore(backend, fixture.scope, fixture.lineage, 16, 1, maximumDomains);
     }
 
     private void requireWriter(
@@ -1240,7 +1277,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                 null);
     }
 
-    private static TargetMessageRecord message(ShardStore store, PreparedCommand command) {
+    static TargetMessageRecord message(ShardStore store, PreparedCommand command) {
         return TargetMessageRecord.decode(TargetValueEnvelope.decode(
                         store.get(ColumnFamily.ID, TargetKeyCodec.message(command.delayMessageId())),
                         TargetMessageRecord.VALUE_TYPE)
@@ -1487,7 +1524,18 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             byte[] grantId,
             byte[] grantOperation,
             byte[] membershipOperation,
-            long messageSuffix) {}
+            long messageSuffix,
+            int maximumDomains,
+            TargetBaselinePublicationFixture previous) {
+        QueueSeed(
+                TargetQuotaUsage limit,
+                byte[] grantId,
+                byte[] grantOperation,
+                byte[] membershipOperation,
+                long messageSuffix) {
+            this(limit, grantId, grantOperation, membershipOperation, messageSuffix, 1, null);
+        }
+    }
 
     static Queue createQueue(
             TargetProtocolStoreTestFixture fixture,
@@ -1550,6 +1598,176 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             TargetNativePublicationTestPolicy nativePolicy)
             throws Exception {
         final long sequenceBefore = store.shardMutationSequence();
+        final var targetControl = seed.previous() == null
+                ? grantTarget(fixture, backend, actor, physical, source, seed)
+                : seed.previous().queue.targetControl();
+        final var policy = new TargetMembershipPolicy(
+                fixture.scope.tenantScope(),
+                destination.ref(),
+                dispatch.digest(),
+                dispatch,
+                controls,
+                actor.tenantResourceScopeHash());
+        final byte[] operation = seed.membershipOperation();
+        final byte[] registration = TargetMembershipGrant.prepareRegistration(
+                fixture.scope.tenantScope(),
+                destination.ref(),
+                dispatch,
+                dispatch,
+                controls,
+                policy.digest(),
+                operation);
+        final var request = TargetMembershipControlRequest.issue(policy, registration);
+        final var memberScope = controlScope(request.operationRequest(), fixture.scope.shard());
+        final var signed = signMembership(fixture, request, operation, actor);
+        fixture.registrations.register(signed.control());
+        final var membershipAuthorization = controlAuthorization(signed.control(), actor, memberScope);
+        final var memberAt = source.append(signed.mutation());
+        final var membershipControl = new OriginalControl(
+                new TargetCheckpointDependencies.ControlImage(memberAt, signed.mutation()),
+                signed.control(),
+                membershipAuthorization);
+        final var profiles = seed.previous() == null
+                ? ProfileBindingControlState.empty()
+                        .activate(destination.ref(), rootAt)
+                        .activate(capability.ref(), memberAt)
+                : seed.previous().queue.profiles();
+        final var profileUses = new ArrayList<OriginalProfileUse>();
+        profileUses.add(new OriginalProfileUse(destination, memberAt, profiles));
+        profileUses.add(new OriginalProfileUse(capability, memberAt, profiles));
+        final var originalProfiles = profiles(destination, capability);
+        final var memberships =
+                new TargetMembershipControlStore(backend, fixture.scope, fixture.lineage, 16, seed.maximumDomains());
+        final var authority = new TargetMembershipControlVerifier.Authority(
+                fixture.registrations,
+                (ref, at, kind) -> {
+                    assertArrayEquals(policy.digest(), ref);
+                    assertEquals(memberAt, at);
+                    assertEquals(request.operationKind(), kind);
+                    return policy;
+                },
+                (version, at) -> version == 1 && memberAt.equals(at) ? fixture.keys.getPublic() : null,
+                originalProfiles,
+                actor,
+                membershipAuthorization.scope());
+        assertEquals(
+                StableCode.OK,
+                memberships
+                        .commit(
+                                memberships.prepareFirst(
+                                        budget(), signed.control(), signed.mutation(), memberAt, physical, authority),
+                                (a, b, c) -> guard())
+                        .stableCode());
+        final var membership = TargetMembershipGrant.fromRegistration(
+                registration, signed.mutation().mutationHash(), memberAt);
+        final byte[] activationKey = Bytes.concat(
+                new byte[] {TargetKeyCodec.QUOTA_GRANT_ACTIVATION_TAG, TargetKeyCodec.KEY_FORMAT},
+                fixture.scope.forTarget(physical.id()).keySuffix());
+        final var activation = TargetQuotaGrantActivation.decode(TargetValueEnvelope.decode(
+                        store.get(ColumnFamily.META, activationKey), TargetQuotaGrantActivation.VALUE_TYPE)
+                .payload());
+        final byte[] allocation = activation.allocation().identity().accountingIncarnation();
+        final var nativeScope = nativePolicy == null
+                ? null
+                : nativePolicy.install(
+                        fixture, backend, store, actor, source, physical, allocation, dispatch, controls, membership);
+        final var sample = TargetScheduleBinding.decode(vector("target-binding-channel", "binding.best"))
+                .intent();
+        final var metadata =
+                switch (dispatch.capability().adapterKind()) {
+                    case KAFKA -> AdapterMetadata.kafka(new KafkaMetadata(null, List.of()));
+                    case PULSAR ->
+                        AdapterMetadata.pulsar(new PulsarMetadata(
+                                null,
+                                null,
+                                null,
+                                List.of(new PulsarMetadata.Property("application", "baseline-component"))));
+                };
+        final var intent = CanonicalScheduleIntent.create(
+                destination.ref(),
+                retry == null ? sample.retryPolicy() : retry,
+                time + deliverDelay,
+                time + lifetime,
+                sample.deliveryMode(),
+                OrderingMode.BEST_EFFORT,
+                sample.orderingKey(),
+                bytes(4, 0x31),
+                null,
+                metadata,
+                null,
+                null,
+                nativeScope == null ? NativeDeliveryPolicy.FORBID : NativeDeliveryPolicy.ALLOW_MANAGED_HANDOFF);
+        final var command = PreparedCommand.schedule(
+                fixture.scope.shard(),
+                new UUID((time << 16) | 0x7001L, 0x8000000000000000L | seed.messageSuffix()),
+                new UUID((time << 16) | 0x7002L, 0x8000000000000000L | (seed.messageSuffix() + 1)),
+                intent,
+                time + commandWindow);
+        final var scheduleAt = source.append(command);
+        profileUses.add(new OriginalProfileUse(destination, scheduleAt, profiles));
+        profileUses.add(new OriginalProfileUse(capability, scheduleAt, profiles));
+        final var retryUse = new OriginalRetryUse(intent.retryPolicy(), scheduleAt);
+        final var commandPolicy = new TargetCommandStore.Policy(
+                fixture.scope,
+                commandWindow,
+                commandWindow,
+                10,
+                Set.of(ProtocolTuple.managedCommand()),
+                new TargetCommandStore.DeliveryWindow(Math.max(100_000, lifetime), 1, Math.max(100_000, lifetime)));
+        final var domain = seed.maximumDomains() == 1
+                ? new TargetKeyCodec.Domain(0, 1)
+                : planDomain(fixture, backend, physical, allocation, dispatch, controls, seed);
+        final TargetCommandStore.Schedules schedules = (incoming, at) -> new TargetCommandStore.ScheduleAdmission(
+                StableCode.OK,
+                new TargetScheduleRegistration.Authority(
+                        new TargetScheduleBinding(
+                                incoming.delayMessageId(),
+                                incoming.type(),
+                                incoming.canonicalBody(),
+                                at,
+                                physical.id(),
+                                domain,
+                                allocation,
+                                membership.required().digest(),
+                                membership.offered().digest(),
+                                membership.controls().digest(),
+                                membership.digest(),
+                                nativeScope == null ? null : nativeScope.digest(),
+                                null),
+                        physical,
+                        destination,
+                        capability,
+                        profiles,
+                        nativeScope == null ? 0 : nativeScope.fixedLeadCapMs()),
+                TargetOrderState.OrderingContract.ADMISSION_WATERMARK);
+        commitSchedule(fixture, backend, command, scheduleAt, commandPolicy, schedules, seed.maximumDomains());
+        assertEquals(scheduleAt, store.appliedShardLogPosition());
+        assertEquals(
+                sequenceBefore + (nativeScope != null ? 6 : seed.previous() == null ? 3 : 2),
+                store.shardMutationSequence());
+        return new Queue(
+                allocation,
+                command,
+                scheduleAt,
+                targetControl,
+                membershipControl,
+                profiles,
+                profileUses,
+                retryUse,
+                memberAt,
+                originalProfiles,
+                commandPolicy,
+                schedules);
+    }
+
+    private static OriginalControl grantTarget(
+            TargetProtocolStoreTestFixture fixture,
+            TargetStoreBackend backend,
+            ControlAuthorizationContext actor,
+            CanonicalTargetPartition physical,
+            Source source,
+            QueueSeed seed)
+            throws Exception {
         final var target = new TargetQuotaGrantControlRequest(
                 new TargetQuotaGrant(
                         fixture.scope.forTarget(physical.id()),
@@ -1602,155 +1820,40 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
                                         grantAuthority),
                                 (a, b, c) -> guard())
                         .stableCode());
-        final var policy = new TargetMembershipPolicy(
-                fixture.scope.tenantScope(),
-                destination.ref(),
-                dispatch.digest(),
-                dispatch,
-                controls,
-                actor.tenantResourceScopeHash());
-        final byte[] operation = seed.membershipOperation();
-        final byte[] registration = TargetMembershipGrant.prepareRegistration(
-                fixture.scope.tenantScope(),
-                destination.ref(),
-                dispatch,
-                dispatch,
-                controls,
-                policy.digest(),
-                operation);
-        final var request = TargetMembershipControlRequest.issue(policy, registration);
-        final var memberScope = controlScope(request.operationRequest(), fixture.scope.shard());
-        final var signed = signMembership(fixture, request, operation, actor);
-        fixture.registrations.register(signed.control());
-        final var membershipAuthorization = controlAuthorization(signed.control(), actor, memberScope);
-        final var memberAt = source.append(signed.mutation());
-        final var membershipControl = new OriginalControl(
-                new TargetCheckpointDependencies.ControlImage(memberAt, signed.mutation()),
-                signed.control(),
-                membershipAuthorization);
-        final var profiles = ProfileBindingControlState.empty()
-                .activate(destination.ref(), rootAt)
-                .activate(capability.ref(), memberAt);
-        final var profileUses = new ArrayList<OriginalProfileUse>();
-        profileUses.add(new OriginalProfileUse(destination, memberAt, profiles));
-        profileUses.add(new OriginalProfileUse(capability, memberAt, profiles));
-        final var originalProfiles = profiles(destination, capability);
-        final var memberships = new TargetMembershipControlStore(backend, fixture.scope, fixture.lineage, 16, 1);
-        final var authority = new TargetMembershipControlVerifier.Authority(
-                fixture.registrations,
-                (ref, at, kind) -> {
-                    assertArrayEquals(policy.digest(), ref);
-                    assertEquals(memberAt, at);
-                    assertEquals(request.operationKind(), kind);
-                    return policy;
-                },
-                (version, at) -> version == 1 && memberAt.equals(at) ? fixture.keys.getPublic() : null,
-                originalProfiles,
-                actor,
-                membershipAuthorization.scope());
-        assertEquals(
-                StableCode.OK,
-                memberships
-                        .commit(
-                                memberships.prepareFirst(
-                                        budget(), signed.control(), signed.mutation(), memberAt, physical, authority),
-                                (a, b, c) -> guard())
-                        .stableCode());
-        final var membership = TargetMembershipGrant.fromRegistration(
-                registration, signed.mutation().mutationHash(), memberAt);
-        final byte[] activationKey = Bytes.concat(
-                new byte[] {TargetKeyCodec.QUOTA_GRANT_ACTIVATION_TAG, TargetKeyCodec.KEY_FORMAT},
-                target.next().scope().keySuffix());
-        final var activation = TargetQuotaGrantActivation.decode(TargetValueEnvelope.decode(
-                        store.get(ColumnFamily.META, activationKey), TargetQuotaGrantActivation.VALUE_TYPE)
-                .payload());
-        final byte[] allocation = activation.allocation().identity().accountingIncarnation();
-        final var nativeScope = nativePolicy == null
-                ? null
-                : nativePolicy.install(
-                        fixture, backend, store, actor, source, physical, allocation, dispatch, controls, membership);
-        final var sample = TargetScheduleBinding.decode(vector("target-binding-channel", "binding.best"))
-                .intent();
-        final var metadata =
-                switch (dispatch.capability().adapterKind()) {
-                    case KAFKA -> AdapterMetadata.kafka(new KafkaMetadata(null, List.of()));
-                    case PULSAR ->
-                        AdapterMetadata.pulsar(new PulsarMetadata(
-                                null,
-                                null,
-                                null,
-                                List.of(new PulsarMetadata.Property("application", "baseline-component"))));
-                };
-        final var intent = CanonicalScheduleIntent.create(
-                destination.ref(),
-                retry == null ? sample.retryPolicy() : retry,
-                time + deliverDelay,
-                time + lifetime,
-                sample.deliveryMode(),
-                OrderingMode.BEST_EFFORT,
-                sample.orderingKey(),
-                bytes(4, 0x31),
-                null,
-                metadata,
-                null,
-                null,
-                nativeScope == null ? NativeDeliveryPolicy.FORBID : NativeDeliveryPolicy.ALLOW_MANAGED_HANDOFF);
-        final var command = PreparedCommand.schedule(
+        return targetControl;
+    }
+
+    private static TargetKeyCodec.Domain planDomain(
+            TargetProtocolStoreTestFixture fixture,
+            TargetStoreBackend backend,
+            CanonicalTargetPartition physical,
+            byte[] allocation,
+            TargetDispatchCompatibility dispatch,
+            TargetControlScope controls,
+            QueueSeed seed) {
+        final var previous = seed.previous();
+        // Membership installs the physical identity before the first Schedule creates a queue.
+        final var queue = previous == null
+                ? new TargetQueueState(
+                        physical.id(), 1, 1, TargetQueueState.AdmissionState.OPEN, allocation, 0, List.of())
+                : new TargetQueueSnapshotReader(backend, seed.maximumDomains())
+                        .readTarget(budget(), physical.id(), (metadata, scope) -> guard())
+                        .orElseThrow()
+                        .queue();
+        final List<TargetDomainRegistration.BoundDomain> bound = previous == null
+                ? List.of()
+                : List.of(new TargetDomainRegistration.BoundDomain(
+                        previous.message().locator().domain(),
+                        new TargetDomainRegistration.Requirements(previous.dispatch, previous.controls, null)));
+        final var plan = TargetDomainRegistration.plan(
+                physical,
+                queue,
                 fixture.scope.shard(),
-                new UUID((time << 16) | 0x7001L, 0x8000000000000000L | seed.messageSuffix()),
-                new UUID((time << 16) | 0x7002L, 0x8000000000000000L | (seed.messageSuffix() + 1)),
-                intent,
-                time + commandWindow);
-        final var scheduleAt = source.append(command);
-        profileUses.add(new OriginalProfileUse(destination, scheduleAt, profiles));
-        profileUses.add(new OriginalProfileUse(capability, scheduleAt, profiles));
-        final var retryUse = new OriginalRetryUse(intent.retryPolicy(), scheduleAt);
-        final var commandPolicy = new TargetCommandStore.Policy(
-                fixture.scope,
-                commandWindow,
-                commandWindow,
-                10,
-                Set.of(ProtocolTuple.managedCommand()),
-                new TargetCommandStore.DeliveryWindow(Math.max(100_000, lifetime), 1, Math.max(100_000, lifetime)));
-        final TargetCommandStore.Schedules schedules = (incoming, at) -> new TargetCommandStore.ScheduleAdmission(
-                StableCode.OK,
-                new TargetScheduleRegistration.Authority(
-                        new TargetScheduleBinding(
-                                incoming.delayMessageId(),
-                                incoming.type(),
-                                incoming.canonicalBody(),
-                                at,
-                                physical.id(),
-                                new TargetKeyCodec.Domain(0, 1),
-                                allocation,
-                                membership.required().digest(),
-                                membership.offered().digest(),
-                                membership.controls().digest(),
-                                membership.digest(),
-                                nativeScope == null ? null : nativeScope.digest(),
-                                null),
-                        physical,
-                        destination,
-                        capability,
-                        profiles,
-                        nativeScope == null ? 0 : nativeScope.fixedLeadCapMs()),
-                TargetOrderState.OrderingContract.ADMISSION_WATERMARK);
-        commitSchedule(fixture, backend, command, scheduleAt, commandPolicy, schedules);
-        assertEquals(scheduleAt, store.appliedShardLogPosition());
-        assertEquals(sequenceBefore + (nativeScope == null ? 3 : 6), store.shardMutationSequence());
-        return new Queue(
-                allocation,
-                command,
-                scheduleAt,
-                targetControl,
-                membershipControl,
-                profiles,
-                profileUses,
-                retryUse,
-                memberAt,
-                originalProfiles,
-                commandPolicy,
-                schedules);
+                bound,
+                new TargetDomainRegistration.Requirements(dispatch, controls, null),
+                seed.maximumDomains());
+        assertEquals(TargetDomainRegistration.Action.BIND_DOMAIN, plan.action());
+        return plan.domain();
     }
 
     private static void commitSchedule(
@@ -1759,8 +1862,9 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             PreparedCommand command,
             KafkaSourcePosition scheduleAt,
             TargetCommandStore.Policy policy,
-            TargetCommandStore.Schedules schedules) {
-        final var commands = new TargetCommandStore(backend, fixture.scope, fixture.lineage, 16, 1);
+            TargetCommandStore.Schedules schedules,
+            int maximumDomains) {
+        final var commands = new TargetCommandStore(backend, fixture.scope, fixture.lineage, 16, maximumDomains);
         assertEquals(
                 StableCode.SCHEDULED,
                 commands.commit(
@@ -1828,6 +1932,19 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
             byte[] allocation,
             long generation)
             throws Exception {
+        return channel(
+                fixture, destination, dispatch, controls, allocation, generation, new TargetKeyCodec.Domain(0, 1));
+    }
+
+    private static TargetChannelIdentity channel(
+            TargetProtocolStoreTestFixture fixture,
+            ProfileSemanticEnvelope destination,
+            TargetDispatchCompatibility dispatch,
+            TargetControlScope controls,
+            byte[] allocation,
+            long generation,
+            TargetKeyCodec.Domain domain)
+            throws Exception {
         final String baseline =
                 switch (dispatch.capability().adapterKind()) {
                     case KAFKA -> "kafka";
@@ -1843,7 +1960,7 @@ final class TargetBaselinePublicationFixture implements AutoCloseable {
         final var context = new TargetChannelIdentity.Context(
                 fixture.scope.shard(),
                 dispatch.target(),
-                new TargetKeyCodec.Domain(0, 1),
+                domain,
                 allocation,
                 dispatch.digest(),
                 controls.digest(),

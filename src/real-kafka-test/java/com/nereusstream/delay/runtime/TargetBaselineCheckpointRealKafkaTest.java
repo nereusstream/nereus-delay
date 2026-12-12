@@ -558,7 +558,7 @@ class TargetBaselineCheckpointRealKafkaTest {
                 broker::requireOpen);
     }
 
-    private static TargetCheckpointOutcomeAuthority outcomes(
+    static TargetCheckpointOutcomeAuthority outcomes(
             TargetCheckpointDependencies dependencies,
             TargetBaselinePublicationFixture state,
             TargetBaselineKafkaBroker broker,
@@ -584,7 +584,7 @@ class TargetBaselineCheckpointRealKafkaTest {
                 broker::requireOpen);
     }
 
-    private static void original(TargetBaselineKafkaBroker broker, SystemMutation image, KafkaSourcePosition source) {
+    static void original(TargetBaselineKafkaBroker broker, SystemMutation image, KafkaSourcePosition source) {
         try {
             broker.requireOriginal(image, source);
         } catch (Exception failure) {

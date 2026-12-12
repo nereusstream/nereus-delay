@@ -74,6 +74,13 @@ class TargetBaselinePublicationRealKafkaTest {
         }
     }
 
+    @Test
+    @Tag("real-service")
+    void publishesSecondDomainWhileFirstChannelIsFull() throws Exception {
+        requireSdk();
+        TwoDomainKafkaPublication.run(directory);
+    }
+
     record Delivered(TargetOrdinaryPublishRequest request, DestinationPublishResult actualResult) {
         Delivered {
             java.util.Objects.requireNonNull(request, "original actual SDK request");
@@ -139,8 +146,6 @@ class TargetBaselinePublicationRealKafkaTest {
             Runnable requireOwner,
             boolean appendOutcome)
             throws Exception {
-        final var io = new ThreadPoolExecutor(
-                1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4), new ThreadPoolExecutor.AbortPolicy());
         final var physical = new DestinationPhysicalAdmission(1, 1 << 20);
         final String cluster =
                 switch (target.resource().kind()) {
@@ -151,6 +156,20 @@ class TargetBaselinePublicationRealKafkaTest {
         physical.registerTargetChannel(
                 new DestinationPhysicalAdmission.TargetChannelSpec(state.channel(), target, 1, 1 << 20, 1, 1 << 20));
         physical.openTargetReady(state.channel());
+        return completePublication(state, opening, record, requireOwner, appendOutcome, physical);
+    }
+
+    static Delivered completePublication(
+            TargetBaselinePublicationFixture state,
+            Callable<DestinationPublishAdapter> opening,
+            PublishedRecord record,
+            Runnable requireOwner,
+            boolean appendOutcome,
+            DestinationPhysicalAdmission physical)
+            throws Exception {
+        final var initial = physical.workerSnapshot();
+        final var io = new ThreadPoolExecutor(
+                1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4), new ThreadPoolExecutor.AbortPolicy());
         final var first = new CompletableFuture<SystemMutationResult>();
         final var result = new AtomicReference<DestinationPublishResult>();
         final var originalRequest = new AtomicReference<TargetOrdinaryPublishRequest>();
@@ -163,6 +182,15 @@ class TargetBaselinePublicationRealKafkaTest {
                     request -> {
                         requireOwner.run();
                         state.requireCurrent(request);
+                        final var active = physical.targetChannelSnapshot(state.channel());
+                        assertEquals(1, active.activeRequests());
+                        assertEquals(request.physicalByteCharge(), active.activeBytes());
+                        assertEquals(
+                                initial.activeRequests() + 1,
+                                physical.workerSnapshot().activeRequests());
+                        assertEquals(
+                                initial.activeBytes() + request.physicalByteCharge(),
+                                physical.workerSnapshot().activeBytes());
                         return null;
                     },
                     (request, observed) -> {
@@ -222,8 +250,8 @@ class TargetBaselinePublicationRealKafkaTest {
                         .verifySignature(state.fixture().keys.getPublic()));
                 assertNull(state.outcome());
             }
-            assertEquals(0, physical.workerSnapshot().activeRequests());
-            assertEquals(0, physical.workerSnapshot().activeBytes());
+            assertEquals(initial, physical.workerSnapshot());
+            assertEquals(0, physical.targetChannelSnapshot(state.channel()).activeRequests());
             if (appendOutcome) {
                 System.out.println("Target real Source outcome APPLIED: Admission="
                         + state.admissionSource().offset() + " Outcome="
